@@ -55,7 +55,7 @@
       <button @click="rejectAll" x-text="i18n.approval.rejectAll"></button>
     </div>
     <div class="approval-actions" x-show="fourEyesApproval">
-      <button class="primary" @click="resumeApprovals()">刷新并继续</button>
+      <button class="primary" @click="resumeApprovals">刷新并继续</button>
     </div>
     <div class="note" x-text="approvalPosition"></div>
   </div>
@@ -165,7 +165,7 @@
             <button @click="resetLayout" x-text="i18n.settings.resetLayout"></button>
           </div>
           <label>
-            <input type="checkbox" :checked="showReasoning" @change="toggleReasoning" style="width:auto">
+            <input type="checkbox" :checked="showReasoning" @change="toggleReasoning">
             <span x-text="i18n.settings.showReasoning"></span>
           </label>
         </section>
@@ -192,7 +192,7 @@
                   <span x-text="p.model"></span>
                   <span class="note" x-text="p.base_url"></span>
                   <button data-action="profile" data-op="edit" :data-name="p.name" @click="onAction" x-text="i18n.settings.edit"></button>
-                  <button class="danger" data-action="profile" data-op="delete" :data-name="p.name" @click="onAction" x-text="i18n.settings.delete"></button>
+                  <button class="danger" data-action="profile" data-op="delete" :data-name="p.name" @click="onAction" x-text="i18n.settings.remove"></button>
                 </div>
               </div>
             </template>
@@ -290,11 +290,11 @@
           <h4 x-text="i18n.settings.budgetNotify"></h4>
           <div class="note" x-text="limitsText"></div>
           <label>
-            <input type="checkbox" :checked="notifyEnabled" @change="toggleNotify" style="width:auto">
+            <input type="checkbox" :checked="notifyEnabled" @change="toggleNotify">
             <span x-text="i18n.settings.notifyHint"></span>
           </label>
           <label>
-            <input type="checkbox" :checked="errorReportingEnabled" @change="toggleErrorReporting" style="width:auto">
+            <input type="checkbox" :checked="errorReportingEnabled" @change="toggleErrorReporting">
             <span x-text="i18n.settings.errorReporting"></span>
           </label>
           <div class="panel-actions">
@@ -322,7 +322,7 @@
           <div x-show="authLocalVisible">
             <h4 x-text="i18n.settings.sessions"></h4>
             <div class="panel-actions">
-              <button @click="loadSessions" :disabled="authSessionsLoading"
+              <button @click="loadAuthSessions" :disabled="authSessionsLoading"
                       x-text="i18n.settings.loadSessions"></button>
               <button class="danger" @click="revokeOtherSessions"
                       x-text="i18n.settings.revokeOthers"></button>
@@ -402,7 +402,7 @@
                 <span x-text="w._lastSent"></span>
                 <button class="danger" data-action="webhook" data-op="delete"
                         :data-id="w.id" @click="onAction"
-                        x-text="i18n.settings.delete"></button>
+                        x-text="i18n.settings.remove"></button>
               </div>
             </template>
             <div class="empty" x-show="noWebhooks" x-text="i18n.settings.noWebhooks"></div>

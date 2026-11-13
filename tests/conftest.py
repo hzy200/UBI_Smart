@@ -5,6 +5,7 @@ from collections.abc import Iterator
 import pytest
 
 from ubismart.config import Settings, get_settings
+from ubismart.control.write_guard import confirmed_writes
 from ubismart.sandbox.wsl_exec import WslSandbox
 
 
@@ -20,6 +21,25 @@ def _isolate_control_db(request, monkeypatch) -> None:
     if request.node.get_closest_marker("mysql"):
         return
     monkeypatch.delenv("AGENT_CONTROL_DB_URL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_token_calibration() -> Iterator[None]:
+    """token 估算会按 provider usage 做进程级 EWMA；用例间必须隔离。"""
+    from ubismart.llm.context import reset_token_calibration
+
+    reset_token_calibration()
+    yield
+    reset_token_calibration()
+
+
+@pytest.fixture(autouse=True)
+def _confirm_control_writes() -> Iterator[None]:
+    """测试里的控制面写入默认视为一次显式测试动作。"""
+    with confirmed_writes(
+        actor="pytest", action="test", source="test"
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)

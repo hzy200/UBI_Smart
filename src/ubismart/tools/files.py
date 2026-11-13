@@ -181,8 +181,16 @@ def build_file_tools(
         artifact = FileArtifact(path=path, action=action, ok=False, rejected=True)
         return pack(message, artifact)
 
-    def _error(path: str, action: str, message: str) -> str:
-        artifact = FileArtifact(path=path, action=action, ok=False)
+    def _error(
+        path: str,
+        action: str,
+        message: str,
+        *,
+        partial: bool = False,
+    ) -> str:
+        artifact = FileArtifact(
+            path=path, action=action, ok=False, partial=partial
+        )
         return pack(message, artifact)
 
     def _scope_allows_rel(relpath: str) -> bool:
@@ -514,12 +522,13 @@ def build_file_tools(
         """批量精确替换：先全量校验并算出结果，再用一次 write_many 落盘。"""
         states: dict[str, dict[str, Any]] = {}
 
-        def failure(message: str) -> str:
+        def failure(message: str, *, partial: bool = False) -> str:
             return pack(
                 message,
                 CallArtifact(
                     tool=EDIT_MANY_TOOL_NAME,
                     ok=False,
+                    partial=partial,
                     files=[
                         _relpath(item, root) for item in sorted(states)
                     ],
@@ -624,7 +633,11 @@ def build_file_tools(
         try:
             snapshot_ids = snapshots.write_many_with_snapshots(entries)
         except (SandboxFsError, SandboxPathError) as exc:
-            return failure(f"批量写入失败（已中止）：{exc}")
+            # 回滚失败意味着磁盘上可能留下半批改动；必须让调用方置 dirty。
+            return failure(
+                f"批量写入失败（已中止）：{exc}",
+                partial="ROLLBACK_FAILED=" in str(exc),
+            )
 
         blocks: list[str] = []
         artifact_files: list[str] = []
@@ -820,11 +833,27 @@ def build_file_tools(
                 # 源文件已经读过、确认是普通文件，跳过重复 stat。
                 fs.remove(src, known_file=True)
             except (SandboxFsError, SandboxPathError) as exc:
+                # 目标已经写入；删源失败时必须回滚目标，避免“复制成功了
+                # 却报告失败，同时源和目标都在”的半成品状态。
+                rollback_error = ""
+                try:
+                    if dst_info.exists:
+                        fs.write_text(dst, dst_text or "")
+                    else:
+                        fs.remove(dst, known_file=True)
+                except (SandboxFsError, SandboxPathError) as rollback_exc:
+                    rollback_error = str(rollback_exc)
+                detail = (
+                    f"已尝试回滚目标，但回滚失败：{rollback_error}"
+                    if rollback_error
+                    else "已回滚目标，未留下半成品"
+                )
                 return _error(
                     dst,
                     action,
-                    f"目标已写入，但删除源文件失败：{exc}。"
-                    f"源文件仍在 {_relpath(src, root)}，请手动确认。",
+                    f"删除源文件失败：{exc}；{detail}。"
+                    f"源文件仍在 {_relpath(src, root)}，请确认后重试。",
+                    partial=bool(rollback_error),
                 )
 
         diff = unified_diff("", src_text, _relpath(dst, root))

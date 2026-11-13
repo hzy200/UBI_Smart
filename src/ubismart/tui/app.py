@@ -43,6 +43,7 @@ from ubismart.events import (
     StepStarted,
     SubAgentFinished,
     SubAgentStarted,
+    TaskBlocked,
     TaskGraphCreated,
     TaskGraphExtended,
     ToolCallFinished,
@@ -278,6 +279,9 @@ class TaskPanel(Static):
             lines.append(f" {task_id}", style="bold")
             lines.append(f" {role} ", style="dim")
             lines.append(f"{status}{retry}\n", style=style)
+            reason = str(task.get("blocked_reason", ""))
+            if reason:
+                lines.append(f"   {reason[:80]}\n", style="dim")
         if len(tasks) > 8:
             lines.append(f" … 还有 {len(tasks) - 8} 个\n", style="dim")
         self.update(lines)
@@ -607,6 +611,7 @@ class AgentTuiApp(App[None]):
         TaskGraphExtended: "_on_task_graph_extended",
         WorkerStarted: "_on_worker_started",
         WorkerFinished: "_on_worker_finished",
+        TaskBlocked: "_on_task_blocked",
         OrchestrationFinished: "_on_orchestration_finished",
         RepairStarted: "_on_repair_started",
         SteeringApplied: "_on_steering_applied",
@@ -829,6 +834,19 @@ class AgentTuiApp(App[None]):
             f"  ← worker {event.role}/{event.task_id} {event.status}"
             f"{merge_note}  {event.summary}",
             style,
+        )
+
+    def _on_task_blocked(self, event: TaskBlocked) -> None:
+        task = self._tasks.setdefault(
+            event.task_id,
+            {"role": event.role, "goal": "", "attempt": 1},
+        )
+        task["status"] = "blocked"
+        task["blocked_reason"] = event.reason
+        self._task_panel.render_tasks(self._tasks)
+        self._write(
+            f"  ⊘ task {event.role}/{event.task_id} blocked: {event.reason}",
+            "red",
         )
 
     def _on_orchestration_finished(self, event: OrchestrationFinished) -> None:

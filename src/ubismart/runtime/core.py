@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from ubismart.agents.policy import (
     profile_workspace,
     should_orchestrate,
 )
+from ubismart.agents.width_prior import WidthPrior, load_prior
 from ubismart.audit import AuditLogger, AuditRecord
 from ubismart.audit import models as audit_models
 from ubismart.audit.logger import (
@@ -56,6 +58,7 @@ from ubismart.identity.access import (
     ACCESS_WRITE_AUTO,
     normalize_access_mode,
 )
+from ubismart.llm.prompts import bounded_memories
 from ubismart.llm.ratelimit import GLOBAL_LIMITER
 from ubismart.memory.checkpointer import CheckpointStore
 from ubismart.memory.semantic import SemanticMemory
@@ -186,6 +189,7 @@ class AgentRuntime(
         workspace_kind: str = "sandbox",
         host_fs: Any | None = None,
         host_snapshots: Any | None = None,
+        rich_text: bool = False,
     ) -> None:
         self.settings = apply_security_profile(settings or get_settings())
         # production/ops 是只读审计档：无论调用方传了什么，都强制关闭写能力
@@ -232,6 +236,8 @@ class AgentRuntime(
         self.workspace_kind = normalize_workspace_kind(workspace_kind)
         self.host_fs = host_fs
         self.host_snapshots = host_snapshots
+        # Web/Desktop 渲染 Markdown；CLI/TUI 保持纯文本（默认 False）。
+        self.rich_text = bool(rich_text)
         self.policy = SessionPolicy(
             allow_write=allow_write,
             approval_mode=approval_mode or self.settings.approval_mode,
@@ -243,6 +249,10 @@ class AgentRuntime(
         self._sandbox = build_sandbox(
             self.settings, slots=self.concurrency.wsl
         )
+        # 资料库始终按 WSL 路径存储，不能走 host 工作区的执行域；
+        # _wrap_execution 会把 _sandbox 换成 ExecutionSandbox，因此保留
+        # 未包装的本地沙箱供 LibraryMixin 使用。
+        self._base_sandbox = self._sandbox
         self._workspace = normalize_root(workspace) if workspace else None
         # Phase C：workspace 解析后把 sandbox 包成 ExecutionService 代理。
         self._execution: ExecutionService | None = None
@@ -253,6 +263,9 @@ class AgentRuntime(
         self.steering = SteeringController(self.settings.resolved_steering_dir)
         # 仓库画像每个 runtime 只探一次；工作区在本实例生命周期内固定。
         self._repo_profile_cache: RepoProfile | None = None
+        # 宽度先验只在首次 run 的准备线程里读一次；没有校准文件时保持规则。
+        self._width_prior: WidthPrior | None = None
+        self._width_prior_loaded = False
         self._snapshots: SnapshotStore | None = None
         self._memory: SemanticMemory | None = None
         self._fs: SandboxFs | None = None
@@ -454,6 +467,8 @@ class AgentRuntime(
                 policy=self.policy,
                 # 与 runtime 共用一份沙箱：探测缓存挂在实例上，各建一份就各探一遍
                 sandbox=self._sandbox,
+                # 资料库目录在 WSL；host 会话不能借宿主的执行代理去读。
+                library_sandbox=self._base_sandbox,
                 steering=self.steering,
                 governor=self.concurrency,
                 model_override=self.model_override,
@@ -464,6 +479,7 @@ class AgentRuntime(
                 host_fs=self.host_fs,
                 host_snapshots=self.host_snapshots,
                 host_exec=self.execution_targets.get("host"),
+                rich_text=self.rich_text,
             )
         return self._graph
 
@@ -521,6 +537,7 @@ class AgentRuntime(
         # 先占住进程内闸门，再进入可能 yield 的初始化；workspace_lock
         # 关闭时这是唯一的并发保护。
         self._stream_active = True
+        stream_failed = False
         try:
             # 锁获取保持同步：它是短小的 OS 锁操作；若放进线程后恰被取消，
             # 线程仍可能拿到锁而 finally 看不到，造成锁泄漏。
@@ -533,8 +550,17 @@ class AgentRuntime(
             async for event in self._run_unlocked(
                 prompt, thread_id=thread_id, plan_only=plan_only
             ):
+                if isinstance(event, RunFailed):
+                    stream_failed = True
                 yield event
+        except BaseException:
+            # 客户端断开/取消/超时时，同步工具线程可能仍在写工作区。
+            # 先终止它们，再释放工作区锁。
+            stream_failed = True
+            raise
         finally:
+            if stream_failed:
+                self._cancel_active_tools()
             self._stream_active = False
             self._release_workspace_lock()
 
@@ -544,7 +570,12 @@ class AgentRuntime(
         # 读记忆是增强信息：沙箱/文件异常时按空记忆继续，不能因此中断整轮。
         # 与 worker 的 `_memories()`、分层指令的降级策略保持一致。
         try:
-            memories = self.memory.search(prompt, self.settings.memory_top_k)
+            top_k = min(5, int(self.settings.memory_top_k or 0))
+            memories = (
+                bounded_memories(self.memory.search(prompt, top_k))
+                if top_k > 0
+                else []
+            )
         except Exception as exc:  # noqa: BLE001 - 记忆不是执行前提
             memories = []
             try:
@@ -617,7 +648,12 @@ class AgentRuntime(
         execution_mode = "direct"
         if (
             not plan_only
-            and should_orchestrate(prompt, profile, self.settings)
+            and should_orchestrate(
+                prompt,
+                profile,
+                self.settings,
+                prior=self._width_prior,
+            )
         ):
             execution_mode = "orchestrated"
         # 编排模式下探索已经由 worker 覆盖；再把 delegate_explore 绑给主模型
@@ -648,6 +684,11 @@ class AgentRuntime(
         instructions = self._load_project_instructions()
         profile = self._repo_profile() if want_profile else RepoProfile()
         attachments = self._attachment_inventory(thread_id)
+        if not self._width_prior_loaded:
+            self._width_prior = load_prior(
+                self.settings.resolved_audit_dir / "width_prior.json"
+            )
+            self._width_prior_loaded = True
         return memories, instructions, profile, attachments
 
     async def _run_unlocked(
@@ -710,12 +751,57 @@ class AgentRuntime(
             # 上一轮未正常收尾时的恢复提示；正常情况为空。
             "recovery_notice": recovery_notice,
             "run_status": "running",
+            # 总时限用 wall-clock 保存：monotonic 无法跨进程/重启复用。
+            "run_deadline_at": (
+                time.time() + float(self.settings.run_deadline_s)
+                if int(self.settings.run_deadline_s or 0) > 0
+                else 0.0
+            ),
             "cwd": self.workspace,
             "tool_rounds": 0,
             "transient_retries": 0,
             "budget_exhausted": False,
             "dirty": False,
             "run_dirty": False,
+            # checkpoint 会保留上一轮没有被覆盖的键。这些语义状态必须在
+            # 每轮显式归零，否则上一轮的契约未知/熔断/验证结论会串到下一轮
+            # （典型症状：direct 问答被追加“任务尚未执行/请先确认未知项”）。
+            "contract": {},
+            "contract_unknowns": [],
+            "contract_review": {},
+            "plan_review_failed": False,
+            "loop_abort": {},
+            "verification": {},
+            "review": {},
+            "last_verification": {},
+            "plan": [],
+            "plan_kinds": [],
+            "step_idx": 0,
+            "plan_degraded": False,
+            "replan_count": 0,
+            "tweak_count": 0,
+            "retry": 0,
+            "same_failure_count": 0,
+            "last_failure_signature": "",
+            "review_same_failure_count": 0,
+            "review_failure_signature": "",
+            "review_watermark": "",
+            "empty_step_nudged": False,
+            "delegate_calls": 0,
+            "prefetched_tasks": [],
+            "prefetched_contract": {},
+            "prefetched_degraded": False,
+            "steering_rollback_steps": 0,
+            "control_checkpoints": [],
+            "change_contract": {},
+            "wave_gates": [],
+            "scheduler_deadline": 0.0,
+            "worker_brief": "",
+            "orchestration_artifacts": [],
+            "budget_snapshot": {},
+            "budget_abort": {},
+            "estimation_card": {},
+            "context_trim": {},
             # 编排合并补丁后由 scheduler 置位；新一轮必须复位。
             "pending_verification": False,
             # 修复轮（RFC-0008）：每轮 run 从零开始。
@@ -748,8 +834,9 @@ class AgentRuntime(
             "orchestrator_round": 0,
             # 孤儿 worktree 每个 run 只清理一次；scheduler 边界会重入。
             "worktrees_pruned": False,
-            # 顺序写的基线：本 run 已合并到主工作区的文件。
+            # 顺序写的基线：本 run 已合并到主工作区的文件，以及对应的临时 commit。
             "merged_paths": [],
+            "worktree_base": "",
             "merge_batches": [],
             "orchestrator_degraded": False,
             "orchestrator_summary": "",
@@ -763,6 +850,9 @@ class AgentRuntime(
             # 每次 run 复位 steering；指令队列本身也清空（上一轮的迟到命令
             # 不该影响新一轮）。
             "steering_cancelled": False,
+            # 上一轮 /abort 的标记必须每轮归零；checkpoint 会保留未覆盖的键，
+            # 否则新任务会被 respond 误报“本次运行已被用户中止”。
+            "steering_aborted": False,
             "steering_replan": False,
             "steering_replans": 0,
             "steering_applied": [],
@@ -788,6 +878,58 @@ class AgentRuntime(
             f"{self.settings.max_resumes}，已停止。"
         )
 
+    def _cancel_active_tools(self) -> None:
+        """终止仍在运行的沙箱进程；失败只记审计，不覆盖原始错误。"""
+        cancel = getattr(self._sandbox, "cancel_active", None)
+        if not callable(cancel):
+            return
+        try:
+            cancel()
+        except Exception as exc:  # noqa: BLE001 - 取消失败不能掩盖原始错误
+            _swallow_audit("cancel_active", exc)
+
+    def _suspended_seconds(
+        self, thread_id: str, prior: dict[str, Any]
+    ) -> float:
+        """本次挂起持续了多久（审批/steering pause 都适用）。
+
+        同进程优先用执行期间记录的 monotonic 时间；进程重启后 progress
+        已丢失，退回 checkpoint 的 wall-clock ts。
+        """
+        progress = self._progress.get(thread_id) or {}
+        recent = progress.pop("suspended_monotonic", None)
+        if recent is not None:
+            try:
+                return max(0.0, time.monotonic() - float(recent))
+            except (TypeError, ValueError):
+                return 0.0
+        checkpoint_ts = float(prior.get("__checkpoint_ts__") or 0.0)
+        if checkpoint_ts > 0:
+            return max(0.0, time.time() - checkpoint_ts)
+        return 0.0
+
+    def _resume_deadline_update(
+        self, thread_id: str, prior: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """把挂起时长补回总时限，返回需要写回 checkpoint 的更新。"""
+        elapsed = self._suspended_seconds(thread_id, prior)
+        deadline = float(prior.get("run_deadline_at") or 0.0)
+        if elapsed <= 0:
+            return None
+        progress = self._progress.get(thread_id)
+        if (
+            progress is not None
+            and progress.get("deadline_at")
+        ):
+            progress["deadline_at"] = (
+                float(progress["deadline_at"]) + elapsed
+            )
+        if deadline <= 0:
+            return None
+        # 挂起等待不计入总时限；用 Command.update 写回，避免多次跨进程
+        # resume 丢失此前累计的顺延。
+        return {"run_deadline_at": deadline + elapsed}
+
     def _fail_resume(self, thread_id: str, detail: str) -> None:
         try:
             self._audit(
@@ -808,6 +950,7 @@ class AgentRuntime(
             yield RunFailed(message=_STREAM_BUSY_MESSAGE)
             return
         self._stream_active = True
+        stream_failed = False
         try:
             if not self._acquire_workspace_lock():
                 yield RunFailed(message=self._workspace_lock_busy)
@@ -815,8 +958,15 @@ class AgentRuntime(
             # 持有单写者锁时清理旧快照，避免多个 runtime 并发删除。
             await asyncio.to_thread(self.prune_snapshots)
             async for event in self._resume_unlocked(thread_id, decisions):
+                if isinstance(event, RunFailed):
+                    stream_failed = True
                 yield event
+        except BaseException:
+            stream_failed = True
+            raise
         finally:
+            if stream_failed:
+                self._cancel_active_tools()
             self._stream_active = False
             self._release_workspace_lock()
 
@@ -833,7 +983,9 @@ class AgentRuntime(
             yield RunFailed(message=detail)
             return
 
-        command = Command(resume=dict(decisions))
+        prior = await self._prior_state(thread_id)
+        update = self._resume_deadline_update(thread_id, prior)
+        command = Command(resume=dict(decisions), update=update)
         async for event in self._stream(command, thread_id=thread_id, fresh_run=False):
             yield event
 
@@ -908,6 +1060,7 @@ class AgentRuntime(
             yield RunFailed(message=_STREAM_BUSY_MESSAGE)
             return
         self._stream_active = True
+        stream_failed = False
         try:
             if not self._acquire_workspace_lock():
                 yield RunFailed(message=self._workspace_lock_busy)
@@ -915,8 +1068,15 @@ class AgentRuntime(
             # 持有单写者锁时清理旧快照，避免多个 runtime 并发删除。
             await asyncio.to_thread(self.prune_snapshots)
             async for event in self._resume_steering_unlocked(thread_id):
+                if isinstance(event, RunFailed):
+                    stream_failed = True
                 yield event
+        except BaseException:
+            stream_failed = True
+            raise
         finally:
+            if stream_failed:
+                self._cancel_active_tools()
             self._stream_active = False
             self._release_workspace_lock()
 
@@ -931,7 +1091,9 @@ class AgentRuntime(
             return
 
         yield SteeringApplied(action="resume", detail="从暂停处继续")
-        command = Command(resume={"steering": "resume"})
+        prior = await self._prior_state(thread_id)
+        update = self._resume_deadline_update(thread_id, prior)
+        command = Command(resume={"steering": "resume"}, update=update)
         async for event in self._stream(command, thread_id=thread_id, fresh_run=False):
             yield event
 

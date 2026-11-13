@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,30 @@ from langchain_core.messages import (
 # 硬裁剪档位：先降到 SOFT，仍超预算再降到 HARD
 HARD_TOOL_CHARS = 300
 
+# 角色级 token 上限；字符上限也按同一数值收紧（CJK 约 1 字/token）。
+ROLE_TOKEN_CAPS: dict[str, int] = {
+    "planner": 12_000,
+    "act": 60_000,
+    "explore": 30_000,
+    "review": 30_000,
+    "implement": 60_000,
+    "respond": 20_000,
+}
+# tool schema 不体现在 messages 里，用固定预留近似。
+ROLE_SCHEMA_OVERHEAD: dict[str, int] = {
+    "act": 1_500,
+    "explore": 800,
+    "review": 800,
+    "implement": 1_200,
+    "respond": 0,
+    "planner": 0,
+}
+
+# 用 provider 的 usage_metadata 校准字符估算；全局 EWMA，测试可 reset。
+_CALIBRATION_LOCK = threading.Lock()
+_CALIBRATION_RATIO = 1.0
+_CALIBRATION_SAMPLES = 0
+
 
 @dataclass(frozen=True, slots=True)
 class ContextBudget:
@@ -35,6 +60,8 @@ class ContextBudget:
     tool_chars: int = 1_500
     # 0 = 只按字符预算；>0 时按保守估算的 token 数再兜一层。
     max_tokens: int = 0
+    # tool schema 等不在 messages 里的固定开销；只参与 token 预算判断。
+    overhead_tokens: int = 0
 
     @property
     def enabled(self) -> bool:
@@ -86,12 +113,7 @@ def total_chars(messages: list[AnyMessage]) -> int:
     return sum(message_chars(m) for m in messages)
 
 
-def estimate_tokens(text: str) -> int:
-    """保守 token 估算：CJK 约 1 字/token，其余约 4 字符/token。
-
-    不引 tokenizer：这里要的是预算护栏，不是计费精确值；真正的 usage
-    仍以 provider 回报为准。
-    """
+def _raw_estimate_tokens(text: str) -> int:
     if not text:
         return 0
     cjk = sum(
@@ -101,6 +123,94 @@ def estimate_tokens(text: str) -> int:
     )
     # 非 CJK 部分向上取整：1–3 个字符也算 1 token；纯中文不应凭空多出 1。
     return cjk + (len(text) - cjk + 3) // 4
+
+
+def estimate_tokens(text: str) -> int:
+    """保守 token 估算，并用 provider usage 的 EWMA 比例校准。
+
+    不引 tokenizer：这里要的是预算护栏，不是计费精确值；真正的 usage
+    仍以 provider 回报为准。
+    """
+    raw = _raw_estimate_tokens(text)
+    if raw <= 0:
+        return 0
+    with _CALIBRATION_LOCK:
+        ratio = _CALIBRATION_RATIO
+    return max(raw, int(raw * ratio))
+
+
+def reset_token_calibration() -> None:
+    """测试用：恢复默认估算比例。"""
+    global _CALIBRATION_RATIO, _CALIBRATION_SAMPLES
+    with _CALIBRATION_LOCK:
+        _CALIBRATION_RATIO = 1.0
+        _CALIBRATION_SAMPLES = 0
+
+
+def calibration_ratio() -> float:
+    with _CALIBRATION_LOCK:
+        return _CALIBRATION_RATIO
+
+
+def _usage_input_tokens(usage: Any) -> int:
+    if isinstance(usage, dict):
+        value = usage.get("input_tokens")
+    else:
+        value = getattr(usage, "input_tokens", None)
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def observe_usage(messages: list[AnyMessage], usage: Any) -> None:
+    """用一次真实调用的 input_tokens 校准字符估算。
+
+    只统计 messages 本身的原始估算（不含 tool schema overhead），避免和
+    预算里的固定预留重复计算。比例夹在 [0.25, 4.0]，防止一次异常样本
+    把后续预算带偏。
+    """
+    actual = _usage_input_tokens(usage)
+    if actual <= 0 or not messages:
+        return
+    raw = 0
+    for message in messages:
+        raw += _raw_estimate_tokens(_content_text(message.content))
+        reasoning = (
+            getattr(message, "additional_kwargs", {}) or {}
+        ).get("reasoning_content")
+        if reasoning:
+            raw += _raw_estimate_tokens(str(reasoning))
+    if raw <= 0:
+        return
+    ratio = min(4.0, max(0.25, actual / raw))
+    global _CALIBRATION_RATIO, _CALIBRATION_SAMPLES
+    with _CALIBRATION_LOCK:
+        alpha = 0.2 if _CALIBRATION_SAMPLES else 1.0
+        _CALIBRATION_RATIO = (
+            _CALIBRATION_RATIO * (1 - alpha) + ratio * alpha
+        )
+        _CALIBRATION_SAMPLES += 1
+
+
+def context_budget_for(settings: Any, role: str) -> ContextBudget:
+    """按角色收紧全局预算；没有配置的 role 沿用全局值。"""
+    base = settings.context_budget
+    cap = ROLE_TOKEN_CAPS.get(role)
+    max_tokens = int(base.max_tokens)
+    max_chars = int(base.max_chars)
+    if cap:
+        if max_tokens <= 0 or max_tokens > cap:
+            max_tokens = cap
+        if max_chars > 0:
+            max_chars = min(max_chars, cap)
+    return ContextBudget(
+        max_chars=max_chars,
+        keep_recent=base.keep_recent,
+        tool_chars=base.tool_chars,
+        max_tokens=max_tokens,
+        overhead_tokens=ROLE_SCHEMA_OVERHEAD.get(role, 0),
+    )
 
 
 def _content_text(content: Any) -> str:
@@ -118,7 +228,14 @@ def _content_text(content: Any) -> str:
 
 
 def message_tokens(message: AnyMessage) -> int:
-    return estimate_tokens(_content_text(message.content))
+    total = estimate_tokens(_content_text(message.content))
+    # thinking 模型的推理内容不在 content 里，但确实占输入预算。
+    reasoning = (getattr(message, "additional_kwargs", {}) or {}).get(
+        "reasoning_content"
+    )
+    if reasoning:
+        total += estimate_tokens(str(reasoning))
+    return total
 
 
 def total_tokens(messages: list[AnyMessage]) -> int:
@@ -128,7 +245,11 @@ def total_tokens(messages: list[AnyMessage]) -> int:
 def _over_budget(messages: list[AnyMessage], budget: ContextBudget) -> bool:
     if budget.max_chars > 0 and total_chars(messages) > budget.max_chars:
         return True
-    return budget.max_tokens > 0 and total_tokens(messages) > budget.max_tokens
+    return (
+        budget.max_tokens > 0
+        and total_tokens(messages) + max(0, budget.overhead_tokens)
+        > budget.max_tokens
+    )
 
 
 def _omission_note(omitted: int) -> str:
@@ -242,6 +363,7 @@ def tighter_budget(budget: ContextBudget) -> ContextBudget:
         else 0,
         keep_recent=max(2, budget.keep_recent // 2),
         tool_chars=max(100, budget.tool_chars // 2),
+        overhead_tokens=max(0, budget.overhead_tokens // 2),
     )
 
 

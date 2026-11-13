@@ -4,6 +4,7 @@
  * 模板统一通过 data-action 触发的 onAction 和 getter 访问状态。
  */
 
+import { formatCount } from '../ui/format';
 import { libraryPageLabel } from '../ui/library';
 import { groupProblems } from '../ui/problems';
 import { settingsVisibility } from '../ui/settings';
@@ -17,6 +18,7 @@ export const cspMixin = {
       case 'view': this.setView(data.view); break;
       case 'session-filter': this.setSessionFilter(data.filter); break;
       case 'settings-tab': this.setSettingsTab(data.tab); break;
+      case 'session-group': this.toggleSessionGroup(data.group); break;
       case 'inspector-tab': this.setTab(data.tab); break;
       case 'tool-filter': this.setToolFilter(data.filter); break;
       case 'load-git': this.loadGit(data.diff === 'true'); break;
@@ -54,7 +56,8 @@ export const cspMixin = {
       case 'profile': this.onProfileAction(data.op, data.name); break;
       case 'tree': this.onTreeEntryAction(data.path, data.dir === 'true'); break;
       case 'message': this.onMessageAction(data.op, data.id); break;
-      case 'memory-forget': this.forget(Number(data.index)); break;
+      // 后端记忆序号是 1 基，列表渲染的下标是 0 基。
+      case 'memory-forget': this.forget(Number(data.index) + 1); break;
       case 'library-delete': this.deleteLibraryItem(data.id); break;
       case 'library-reindex': this.reindexLibraryItem(data.id); break;
       case 'library-cancel': this.cancelLibraryJob(data.id); break;
@@ -294,6 +297,12 @@ export const cspMixin = {
   get authLocalVisible() {
     return this.authMode === 'local-session' && !this.mfaRequired;
   },
+  get desktopLoginHint() {
+    if (!this.desktopAvailable || this.authMode !== 'local-session') {
+      return '';
+    }
+    return '首次使用请先在项目目录执行：agent admin create';
+  },
   get mfaVisible() {
     return this.authMode === 'local-session' && this.mfaRequired;
   },
@@ -313,7 +322,16 @@ export const cspMixin = {
       ? 'pane-active split-pane-active'
       : '';
   },
-  get settingsViewVisible() { return settingsVisibility(this.settingsQuery); },
+  get settingsViewVisible() {
+    const query = String(this.settingsQuery || '').trim();
+    const matched = settingsVisibility(query);
+    if (query) return matched;
+    // 没有搜索词时只显示当前标签页，否则所有分节会同时出现。
+    const active = this.settingsTab || 'appearance';
+    const result: Record<string, boolean> = {};
+    for (const key of Object.keys(matched)) result[key] = key === active;
+    return result;
+  },
   get settingsMatchCount() {
     return Object.values(this.settingsViewVisible).filter(Boolean).length;
   },
@@ -400,6 +418,11 @@ export const cspMixin = {
   },
   get noProjects() { return this.projects.length === 0; },
   get noWorkspaceRegistry() { return !this.capabilities.workspace_registry; },
+  get sessionFormClosed() { return !this.sessionFormOpen; },
+  get sessionFormToggleText() {
+    return this.sessionFormOpen ? '收起新会话设置' : '新会话设置';
+  },
+  get sessionFormToggleChevron() { return this.sessionFormOpen ? '▴' : '▾'; },
   get applyModelDisabled() { return !this.threadId || this.busy; },
   get createSessionDisabled() {
     return this.busy || this.approvals.length > 0 || this.paused;
@@ -407,8 +430,9 @@ export const cspMixin = {
   get sidebarVisible() { return !this.sidebarCollapsed; },
   get inspectorVisible() { return !this.inspectorCollapsed; },
   get messageSearchClosed() { return !this.messageSearchOpen; },
-  get virtualTopStyle() { return `height:${this.virtualTop}px`; },
-  get virtualBottomStyle() { return `height:${this.virtualBottom}px`; },
+  // 返回对象而非字符串：CSP 禁止内联 style 属性，对象走 CSSOM。
+  get virtualTopStyle() { return { height: `${this.virtualTop}px` }; },
+  get virtualBottomStyle() { return { height: `${this.virtualBottom}px` }; },
   get pauseDisabled() { return !this.busy; },
   get cancelDisabled() { return !this.busy && !this.paused; },
   get resumeDisabled() { return !this.paused; },
@@ -558,9 +582,98 @@ export const cspMixin = {
       ? `工具：${String(this.approval.tool || '')}`
       : '';
   },
+  get accountLabel() {
+    const user = this.currentUser || {};
+    if (!user.username) return '';
+    const roles: Record<string, string> = {
+      owner: '所有者',
+      admin: '管理员',
+      approver: '审批人',
+      auditor: '审计员',
+      member: '成员',
+    };
+    const role = roles[String(user.role || '')] || String(user.role || '');
+    return role ? `${user.username} · ${role}` : String(user.username);
+  },
+  get accountTitle() {
+    const user = this.currentUser || {};
+    if (!user.username) return '';
+    const parts = [`账号：${user.username}`, `角色：${user.role || ''}`];
+    if (user.tenant) parts.push(`租户：${user.tenant}`);
+    if (user.email) parts.push(`邮箱：${user.email}`);
+    return parts.join('\n');
+  },
   get usageLabel() {
     if (!this.usage.input && !this.usage.output) return '';
     return `${this.usage.input} in / ${this.usage.output} out`;
+  },
+  get contextHasBudget() {
+    const usage = this.contextUsage || {};
+    return Number(usage.budgetTokens || 0) > 0
+      || Number(usage.budgetChars || 0) > 0;
+  },
+  get contextRatio() {
+    const usage = this.contextUsage || {};
+    const tokenBudget = Number(usage.budgetTokens || 0);
+    const charBudget = Number(usage.budgetChars || 0);
+    if (tokenBudget > 0) {
+      return Math.min(1, Number(usage.tokens || 0) / tokenBudget);
+    }
+    if (charBudget > 0) {
+      return Math.min(1, Number(usage.chars || 0) / charBudget);
+    }
+    return 0;
+  },
+  get contextLabel() {
+    const usage = this.contextUsage || {};
+    const tokens = Number(usage.tokens || 0);
+    const chars = Number(usage.chars || 0);
+    const tokenBudget = Number(usage.budgetTokens || 0);
+    const charBudget = Number(usage.budgetChars || 0);
+    if (!tokens && !chars) return '';
+    const percent = Math.round(this.contextRatio * 100);
+    if (tokenBudget > 0) {
+      return `上下文 ${formatCount(tokens)} / ${formatCount(tokenBudget)} tok（${percent}%）`;
+    }
+    if (charBudget > 0) {
+      return `上下文 ${formatCount(chars)} / ${formatCount(charBudget)} 字符（${percent}%）`;
+    }
+    return `上下文 ${formatCount(tokens)} tok`;
+  },
+  get contextTitle() {
+    const usage = this.contextUsage || {};
+    const tokens = Number(usage.tokens || 0);
+    const chars = Number(usage.chars || 0);
+    const reported = Number(usage.reported || 0);
+    const tokenBudget = Number(usage.budgetTokens || 0);
+    const charBudget = Number(usage.budgetChars || 0);
+    if (!tokens && !chars && !reported) return '';
+    const parts = [
+      `估算上下文：${tokens.toLocaleString()} tokens / ${chars.toLocaleString()} 字符`,
+    ];
+    if (reported > 0) {
+      parts.push(`最近一次模型输入：${reported.toLocaleString()} tokens`);
+    }
+    if (tokenBudget > 0 || charBudget > 0) {
+      const limits = [];
+      if (tokenBudget > 0) limits.push(`${tokenBudget.toLocaleString()} tokens`);
+      if (charBudget > 0) limits.push(`${charBudget.toLocaleString()} 字符`);
+      parts.push(`裁剪预算：${limits.join(' / ')}`);
+      parts.push(`占用 ${Math.round(this.contextRatio * 100)}%`);
+    }
+    if (Number(usage.trimmed || 0) > 0) {
+      parts.push(`本次已裁剪 ${usage.trimmed} 条`);
+    }
+    return parts.join('\n');
+  },
+  get contextClasses() {
+    const ratio = this.contextRatio;
+    if (ratio >= 0.95) return 'context-bad';
+    if (ratio >= 0.8) return 'context-warn';
+    return '';
+  },
+  get contextBarStyle() {
+    return { width: `${Math.max(2, Math.round(this.contextRatio * 100))}%` };
   },
   get fileInVscodeAvailable() { return this.canOpenFileInVscode(); },
   get fileInExplorerAvailable() { return this.canRevealInExplorer(); },

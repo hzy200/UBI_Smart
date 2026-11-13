@@ -23,7 +23,9 @@ from ubismart.graph.nodes.respond import (
     BUDGET_EXHAUSTED_NOTE,
     NO_CHANGES_NOTE,
     REPAIRS_EXHAUSTED,
+    VERIFICATION_DISABLED_NOTE,
     VERIFICATION_FAILED_NOTE,
+    VERIFICATION_MISSING_NOTE,
     make_respond_node,
 )
 from ubismart.graph.plan import PlanStepModel
@@ -32,6 +34,12 @@ from ubismart.llm.prompts import (
     DELEGATION_NOTE,
     DELEGATION_NOTE_DISABLED,
     DELEGATION_NOTE_NOT_EXPLORE,
+    PLAIN_TEXT_FORMAT_NOTE,
+    RESPOND_ANSWER_INSTRUCTION,
+    RESPOND_ANSWER_PROMPT,
+    RESPOND_TASK_INSTRUCTION,
+    RESPOND_TASK_PROMPT,
+    RICH_TEXT_FORMAT_NOTE,
 )
 
 
@@ -78,6 +86,25 @@ class _FakeLLM:
 
     async def ainvoke(self, messages: Any, config: Any = None) -> AIMessage:
         return self.invoke(messages, config)
+
+
+class _ScriptedLLM:
+    """按顺序返回预设答复，并记录每次调用的消息。"""
+
+    def __init__(
+        self,
+        replies: list[str],
+        usage: list[dict[str, int] | None] | None = None,
+    ) -> None:
+        self.replies = list(replies)
+        self.usage = list(usage or [])
+        self.calls: list[Any] = []
+
+    async def ainvoke(self, messages: Any, config: Any = None) -> AIMessage:
+        self.calls.append(messages)
+        content = self.replies.pop(0) if self.replies else "兜底"
+        usage_metadata = self.usage.pop(0) if self.usage else None
+        return AIMessage(content=content, usage_metadata=usage_metadata)
 
 
 class _AsyncOnlyLLM:
@@ -351,6 +378,218 @@ def test_planner_injects_the_worker_context() -> None:
     assert "入口在 main.py" not in user.content
 
 
+def test_planner_skips_llm_when_handoff_maps_directly() -> None:
+    structured = _FakeStructured(TaskPlan(steps=["不应调用"]))
+    node = _sync(
+        make_planner_node(
+            _FakeStructuredLLM(structured), max_steps=5, allow_write=True
+        )
+    )
+
+    out = node(
+        {
+            **_plan_state(),
+            "run_dirty": True,
+            "pending_verification": True,
+            "orchestration_handoff": {
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "role": "implement",
+                        "status": "failed",
+                        "goal": "加折扣",
+                        "merged": False,
+                    },
+                    {
+                        "task_id": "t2",
+                        "role": "explore",
+                        "status": "success",
+                        "goal": "定位",
+                        "merged": False,
+                    },
+                ]
+            },
+        },
+        None,
+    )
+
+    assert structured.calls == []
+    assert out["plan"][0].startswith("修复编排任务 t1")
+    assert out["plan_kinds"][0] == "implement"
+    assert out["plan_kinds"][-1] == "verify"
+    assert out["dirty"] is True
+
+
+def test_planner_falls_back_when_handoff_is_incomplete() -> None:
+    structured = _FakeStructured(TaskPlan(steps=["模型计划"]))
+    node = _sync(
+        make_planner_node(
+            _FakeStructuredLLM(structured), max_steps=5, allow_write=False
+        )
+    )
+
+    out = node(
+        {
+            **_plan_state(),
+            "orchestration_handoff": {
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "role": "mystery",
+                        "status": "success",
+                    }
+                ]
+            },
+        },
+        None,
+    )
+
+    assert out["plan"] == ["模型计划"]
+    assert structured.calls
+
+
+def test_respond_puts_constraints_in_the_first_prompt() -> None:
+    llm = _ScriptedLLM(["初版答案", "扩写后的答案"])
+    node = _sync(make_respond_node(llm, max_repair_rounds=0))
+
+    node(
+        {
+            "messages": [
+                HumanMessage(content="请用 3 段回答这个问题")
+            ]
+        },
+        None,
+    )
+
+    first_instruction = llm.calls[0][-1]
+    assert "至少 3 段" in str(first_instruction.content)
+
+
+def test_act_injects_memories_only_on_the_first_round() -> None:
+    first = _FakeLLM()
+    _sync(make_act_node(first, max_tool_rounds=5))(
+        {
+            "messages": [HumanMessage(content="hi")],
+            "memories": ["项目事实"],
+            "tool_rounds": 0,
+        },
+        None,
+    )
+    assert "项目事实" in first.seen[0].content
+
+    later = _FakeLLM()
+    _sync(make_act_node(later, max_tool_rounds=5))(
+        {
+            "messages": [HumanMessage(content="hi")],
+            "memories": ["项目事实"],
+            "tool_rounds": 1,
+        },
+        None,
+    )
+    assert "项目事实" not in later.seen[0].content
+
+
+def test_act_injects_a_working_set() -> None:
+    llm = _FakeLLM()
+    _sync(make_act_node(llm, max_tool_rounds=5))(
+        {
+            "messages": [HumanMessage(content="hi")],
+            "plan": ["实现折扣"],
+            "step_idx": 0,
+            "stale_paths": ["app/a.py"],
+            "verification": {
+                "issues": [
+                    {"location": "app/b.py:1", "message": "测试失败"}
+                ]
+            },
+        },
+        None,
+    )
+
+    system = llm.seen[0].content
+    assert "当前工作集" in system
+    assert "已改文件" in system
+    assert "app/a.py" in system
+    assert "app/b.py:1" in system
+    assert "本步完成标准：实现折扣" in system
+
+
+def test_respond_does_not_repeat_long_term_memories() -> None:
+    llm = _ScriptedLLM(["答案"])
+    node = _sync(make_respond_node(llm, max_repair_rounds=0))
+
+    node(
+        {
+            "messages": [HumanMessage(content="解释一下")],
+            "memories": ["项目事实"],
+        },
+        None,
+    )
+
+    assert "项目事实" not in llm.calls[0][0].content
+
+
+def test_planner_caps_worker_context_to_its_budget() -> None:
+    structured = _FakeStructured(TaskPlan(steps=["实现"]))
+    node = _sync(
+        make_planner_node(
+            _FakeStructuredLLM(structured),
+            max_steps=5,
+            allow_write=False,
+            context_budget=ContextBudget(max_chars=100),
+        )
+    )
+    node(
+        {
+            "messages": [HumanMessage(content="改功能")],
+            "worker_context": "y" * 1_000,
+        },
+        None,
+    )
+
+    system = structured.calls[-1][0]
+    assert "y" * 100 in system.content
+    assert "y" * 101 not in system.content
+
+
+def test_act_omits_context_summary_when_nothing_was_trimmed() -> None:
+    llm = _FakeLLM()
+    _sync(make_act_node(llm, max_tool_rounds=5))(
+        {"messages": [HumanMessage(content="hi")]},
+        None,
+    )
+
+    system = llm.seen[0]
+    assert "较早上下文摘要" not in system.content
+
+
+def test_act_injects_context_summary_only_after_trimming() -> None:
+    llm = _FakeLLM()
+    budget = ContextBudget(max_chars=2_000, keep_recent=2, tool_chars=100)
+    _sync(make_act_node(llm, max_tool_rounds=5, budget=budget))(
+        {
+            "messages": [
+                HumanMessage(content="查一下"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "file_read",
+                            "args": {"path": "a.py"},
+                            "id": "c1",
+                        }
+                    ],
+                ),
+                ToolMessage(content="x" * 5_000, tool_call_id="c1"),
+            ]
+        },
+        None,
+    )
+
+    system = llm.seen[0]
+    assert "较早上下文摘要" in system.content
+
+
 def test_act_injects_the_worker_context() -> None:
     llm = _FakeLLM()
     _sync(make_act_node(llm, max_tool_rounds=5))(
@@ -510,7 +749,7 @@ def test_planner_injects_long_term_memory() -> None:
     assert "长期记忆" in system
 
 
-def test_respond_injects_long_term_memory() -> None:
+def test_respond_does_not_inject_long_term_memory() -> None:
     llm = _FakeLLM()
     _sync(make_respond_node(llm))(
         _respond_state(memories=["本仓库用 pytest 跑测试"]),
@@ -518,8 +757,9 @@ def test_respond_injects_long_term_memory() -> None:
     )
 
     system = llm.seen[0].content
-    assert "本仓库用 pytest 跑测试" in system
-    assert "长期记忆" in system
+    # 长期记忆只在 planner / 首次 act 注入；收尾不重复携带。
+    assert "本仓库用 pytest 跑测试" not in system
+    assert "长期记忆" not in system
 
 
 def test_respond_goes_through_the_async_llm_api() -> None:
@@ -546,10 +786,403 @@ def test_respond_returns_model_reply() -> None:
     assert out["messages"][0].content == "最终答复"
 
 
+def test_respond_passes_through_single_step_qa_without_llm() -> None:
+    """纯问答的答案已经在 act 里生成，收尾再总结只会得到一段摘要。"""
+    llm = _FakeLLM("不应调用")
+    out = _sync(make_respond_node(llm))(
+        {
+            "messages": [
+                HumanMessage(content="解释 FastAPI 的请求生命周期"),
+                AIMessage(content="第一段完整答案。"),
+            ],
+            "plan": ["解释 FastAPI 的请求生命周期"],
+            "plan_kinds": ["explore"],
+            "step_idx": 0,
+            "dirty": False,
+            "run_dirty": False,
+        },
+        None,
+    )
+
+    assert llm.seen == []
+    assert out["messages"][0].content == "第一段完整答案。"
+    assert out["run_status"] == "finished"
+
+
+def test_respond_passthrough_does_not_double_count_usage() -> None:
+    """act 的用量已经计入 run 报表；透传同一条消息不能再加一次。"""
+    llm = _FakeLLM("不应调用")
+    original = AIMessage(
+        content="完整答案。",
+        id="act-answer",
+        usage_metadata={
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "total_tokens": 150,
+        },
+    )
+    out = _sync(make_respond_node(llm))(
+        {
+            "messages": [
+                HumanMessage(content="解释一下"),
+                original,
+            ],
+            "plan": ["解释一下"],
+            "plan_kinds": ["explore"],
+            "step_idx": 0,
+            "dirty": False,
+            "run_dirty": False,
+        },
+        None,
+    )
+
+    answer = out["messages"][0]
+    assert answer.content == "完整答案。"
+    assert answer.id == "act-answer"
+    assert answer.usage_metadata is None
+
+
+def test_respond_ignores_tool_calls_from_previous_runs() -> None:
+    """checkpoint 里的历史工具调用不该把本轮问答误判成执行型任务。"""
+    llm = _FakeLLM("不应调用")
+    out = _sync(make_respond_node(llm))(
+        {
+            "messages": [
+                HumanMessage(content="上一轮"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "file_read", "args": {"path": "a.py"}, "id": "c1"}
+                    ],
+                ),
+                ToolMessage(content="x", tool_call_id="c1", name="file_read"),
+                AIMessage(content="上一轮结果"),
+                HumanMessage(content="解释 FastAPI"),
+                AIMessage(content="本轮完整答案。"),
+            ],
+            "plan": ["解释 FastAPI"],
+            "plan_kinds": ["explore"],
+            "step_idx": 0,
+            "dirty": False,
+            "run_dirty": False,
+        },
+        None,
+    )
+
+    assert llm.seen == []
+    assert out["messages"][0].content == "本轮完整答案。"
+
+
+def test_respond_summarizes_when_the_run_used_tools() -> None:
+    llm = _FakeLLM("汇总")
+    out = _sync(make_respond_node(llm))(
+        {
+            "messages": [
+                HumanMessage(content="看看 a.py"),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "file_read", "args": {"path": "a.py"}, "id": "c1"}
+                    ],
+                ),
+                ToolMessage(content="x", tool_call_id="c1", name="file_read"),
+                AIMessage(content="读完了"),
+            ],
+            "plan": ["看看 a.py"],
+            "plan_kinds": ["explore"],
+            "step_idx": 0,
+            "dirty": False,
+            "run_dirty": False,
+        },
+        None,
+    )
+
+    assert llm.seen
+    assert out["messages"][0].content == "汇总"
+
+
 def test_respond_appends_the_instruction_last() -> None:
     llm = _FakeLLM()
     _sync(make_respond_node(llm))(_respond_state(), None)
-    assert llm.seen[-1].content == "请给出最终答复。"
+    assert llm.seen[-1].content == RESPOND_ANSWER_INSTRUCTION
+
+
+def _prompt_prefix(prompt: str) -> str:
+    """提示词模板里的 {format_note} 会在运行时被替换。"""
+    return prompt.split("{format_note}")[0]
+
+
+def test_respond_uses_the_answer_prompt_for_read_only_runs() -> None:
+    llm = _FakeLLM()
+    _sync(make_respond_node(llm))(_respond_state(), None)
+
+    system = llm.seen[0].content
+    assert _prompt_prefix(RESPOND_ANSWER_PROMPT) in system
+    assert _prompt_prefix(RESPOND_TASK_PROMPT) not in system
+
+
+def test_respond_uses_the_task_prompt_when_files_changed() -> None:
+    llm = _FakeLLM()
+    _sync(make_respond_node(llm))(
+        _respond_state(
+            plan=["改一下"],
+            plan_kinds=["implement"],
+            dirty=True,
+        ),
+        None,
+    )
+
+    system = llm.seen[0].content
+    assert _prompt_prefix(RESPOND_TASK_PROMPT) in system
+    assert _prompt_prefix(RESPOND_ANSWER_PROMPT) not in system
+    assert llm.seen[-1].content == RESPOND_TASK_INSTRUCTION
+
+
+def test_respond_uses_the_task_prompt_after_verification_failure() -> None:
+    llm = _FakeLLM()
+    _sync(make_respond_node(llm))(
+        _respond_state(
+            plan=["跑测试"],
+            plan_kinds=["verify"],
+            verification={"status": "failed"},
+        ),
+        None,
+    )
+
+    assert _prompt_prefix(RESPOND_TASK_PROMPT) in llm.seen[0].content
+
+
+def test_act_uses_plain_text_format_by_default() -> None:
+    llm = _FakeLLM()
+    _sync(make_act_node(llm, max_tool_rounds=5))(
+        {
+            "messages": [HumanMessage(content="解释一下")],
+            "plan": ["解释一下"],
+            "plan_kinds": ["explore"],
+            "step_idx": 0,
+        },
+        None,
+    )
+
+    system = llm.seen[0].content
+    assert PLAIN_TEXT_FORMAT_NOTE in system
+    assert RICH_TEXT_FORMAT_NOTE not in system
+
+
+def test_act_allows_markdown_when_rich_text_enabled() -> None:
+    llm = _FakeLLM()
+    _sync(make_act_node(llm, max_tool_rounds=5, rich_text=True))(
+        {
+            "messages": [HumanMessage(content="解释一下")],
+            "plan": ["解释一下"],
+            "plan_kinds": ["explore"],
+            "step_idx": 0,
+        },
+        None,
+    )
+
+    system = llm.seen[0].content
+    assert RICH_TEXT_FORMAT_NOTE in system
+    assert PLAIN_TEXT_FORMAT_NOTE not in system
+
+
+def test_respond_uses_plain_text_format_by_default() -> None:
+    llm = _FakeLLM()
+    _sync(make_respond_node(llm))(_respond_state(), None)
+
+    system = llm.seen[0].content
+    assert PLAIN_TEXT_FORMAT_NOTE in system
+    assert RICH_TEXT_FORMAT_NOTE not in system
+
+
+def test_respond_allows_markdown_when_rich_text_enabled() -> None:
+    llm = _FakeLLM()
+    _sync(make_respond_node(llm, rich_text=True))(_respond_state(), None)
+
+    system = llm.seen[0].content
+    assert RICH_TEXT_FORMAT_NOTE in system
+    assert PLAIN_TEXT_FORMAT_NOTE not in system
+
+
+def _qa_state(request: str, draft: str, **extra: Any) -> dict:
+    return {
+        "request": request,
+        "messages": [HumanMessage(content=request), AIMessage(content=draft)],
+        "plan": [request],
+        "plan_kinds": ["explore"],
+        "step_idx": 0,
+        "dirty": False,
+        "run_dirty": False,
+        **extra,
+    }
+
+
+def test_respond_expands_pure_qa_when_hard_constraints_fail() -> None:
+    request = "请用3段话解释 FastAPI，每段至少20个字。"
+    expanded = "\n\n".join(["甲" * 30, "乙" * 30, "丙" * 30])
+    llm = _ScriptedLLM([expanded])
+
+    out = _sync(make_respond_node(llm))(
+        _qa_state(request, "太短。"), None
+    )
+
+    assert len(llm.calls) == 1
+    assert out["messages"][0].content == expanded
+    assert out["messages"][0].usage_metadata is None
+
+
+def test_respond_does_not_expand_when_constraints_are_met() -> None:
+    request = "请用3段话解释 FastAPI，每段至少20个字。"
+    draft = "\n\n".join(["甲" * 30, "乙" * 30, "丙" * 30])
+    llm = _ScriptedLLM([])
+
+    out = _sync(make_respond_node(llm))(
+        _qa_state(request, draft), None
+    )
+
+    assert llm.calls == []
+    assert out["messages"][0].content == draft
+
+
+def test_respond_expands_at_most_once() -> None:
+    request = "请用3段话解释 FastAPI，每段至少20个字。"
+    llm = _ScriptedLLM(["仍然很短"])
+
+    out = _sync(make_respond_node(llm))(
+        _qa_state(request, "短"), None
+    )
+
+    assert len(llm.calls) == 1
+    assert out["messages"][0].content == "仍然很短"
+
+
+def test_respond_expands_tool_backed_answer_and_merges_usage() -> None:
+    request = "请用3段话解释 FastAPI，每段至少20个字。"
+    expanded = "\n\n".join(["甲" * 30, "乙" * 30, "丙" * 30])
+    llm = _ScriptedLLM(
+        ["短答案", expanded],
+        usage=[
+            {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+        ],
+    )
+    state = {
+        "request": request,
+        "messages": [
+            HumanMessage(content=request),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "file_read", "args": {"path": "a.py"}, "id": "c1"}
+                ],
+            ),
+            ToolMessage(content="x", tool_call_id="c1", name="file_read"),
+            AIMessage(content="短答案"),
+        ],
+        "plan": [request],
+        "plan_kinds": ["explore"],
+        "step_idx": 0,
+        "dirty": False,
+        "run_dirty": False,
+    }
+
+    out = _sync(make_respond_node(llm))(state, None)
+
+    assert len(llm.calls) == 2
+    answer = out["messages"][0]
+    assert answer.content == expanded
+    assert answer.usage_metadata == {
+        "input_tokens": 30,
+        "output_tokens": 15,
+        "total_tokens": 45,
+    }
+
+
+def test_respond_ignores_hard_constraints_for_task_mode() -> None:
+    request = "请用3段话解释并修复 bug，每段至少20个字。"
+    llm = _ScriptedLLM(["短"])
+
+    out = _sync(make_respond_node(llm))(
+        {
+            "request": request,
+            "messages": [HumanMessage(content=request), AIMessage(content="短")],
+            "plan": ["改代码"],
+            "plan_kinds": ["implement"],
+            "step_idx": 0,
+            "dirty": True,
+            "run_dirty": True,
+            "last_verification": {"status": "ok", "summary": "ok"},
+        },
+        None,
+    )
+
+    assert len(llm.calls) == 1
+    assert out["messages"][0].content == "短"
+
+
+def test_respond_routes_answer_mode_to_the_answer_model() -> None:
+    main = _FakeLLM("主模型")
+    strong = _FakeLLM("强模型")
+
+    out = _sync(make_respond_node(main, answer_llm=strong))(
+        _qa_state("解释一下 FastAPI", "草稿"), None
+    )
+
+    assert main.seen == []
+    assert strong.seen
+    assert out["messages"][0].content == "强模型"
+
+
+def test_respond_keeps_the_main_model_for_task_mode() -> None:
+    main = _FakeLLM("主模型")
+    strong = _FakeLLM("强模型")
+
+    out = _sync(make_respond_node(main, answer_llm=strong))(
+        {
+            "messages": [HumanMessage(content="改代码"), AIMessage(content="草稿")],
+            "plan": ["改代码"],
+            "plan_kinds": ["implement"],
+            "dirty": True,
+            "run_dirty": True,
+            "last_verification": {"status": "ok", "summary": "ok"},
+        },
+        None,
+    )
+
+    assert strong.seen == []
+    assert out["messages"][0].content == "主模型"
+
+
+def test_act_adds_the_explanation_structure_note() -> None:
+    llm = _FakeLLM()
+    _sync(make_act_node(llm, max_tool_rounds=5))(
+        {
+            "request": "解释 FastAPI 的请求生命周期",
+            "messages": [HumanMessage(content="解释 FastAPI 的请求生命周期")],
+            "plan": ["解释 FastAPI 的请求生命周期"],
+            "plan_kinds": ["explore"],
+            "step_idx": 0,
+        },
+        None,
+    )
+
+    assert "一句话结论 → 分点说明机制" in llm.seen[0].content
+
+
+def test_act_skips_the_structure_note_for_implement_steps() -> None:
+    llm = _FakeLLM()
+    _sync(make_act_node(llm, max_tool_rounds=5))(
+        {
+            "request": "解释并修复 FastAPI 的请求生命周期",
+            "messages": [HumanMessage(content="解释并修复 FastAPI 的请求生命周期")],
+            "plan": ["修复"],
+            "plan_kinds": ["implement"],
+            "step_idx": 0,
+        },
+        None,
+    )
+
+    assert "一句话结论 → 分点说明机制" not in llm.seen[0].content
 
 
 def test_respond_without_verification_has_plain_prompt() -> None:
@@ -672,6 +1305,53 @@ def test_respond_does_not_warn_no_changes_when_something_was_written() -> None:
         _respond_state(plan=["探索", "实现"], run_dirty=True), None
     )
     assert NO_CHANGES_NOTE not in llm.seen[0].content
+
+
+def test_respond_warns_when_dirty_without_any_verification() -> None:
+    """多步任务可能在最后一步之前就收尾，整轮从未跑过验证。"""
+    llm = _FakeLLM("完成")
+    out = _sync(make_respond_node(llm))(
+        _respond_state(
+            plan=["实现"],
+            plan_kinds=["implement"],
+            run_dirty=True,
+        ),
+        None,
+    )
+
+    assert VERIFICATION_MISSING_NOTE in llm.seen[0].content
+    answer = out["messages"][0].content
+    assert "没有执行自动验证" in answer
+    assert "不能视为已验证" in answer
+
+
+def test_respond_does_not_warn_when_a_verification_exists() -> None:
+    llm = _FakeLLM("完成")
+    out = _sync(make_respond_node(llm))(
+        _respond_state(
+            run_dirty=True,
+            last_verification={"status": "ok", "summary": "1 passed"},
+        ),
+        None,
+    )
+
+    assert VERIFICATION_MISSING_NOTE not in llm.seen[0].content
+    assert "没有执行自动验证" not in out["messages"][0].content
+
+
+def test_respond_marks_the_disabled_verification_case() -> None:
+    llm = _FakeLLM("完成")
+    out = _sync(make_respond_node(llm, verify_enabled=False))(
+        _respond_state(
+            plan=["实现"],
+            plan_kinds=["implement"],
+            run_dirty=True,
+        ),
+        None,
+    )
+
+    assert VERIFICATION_DISABLED_NOTE in llm.seen[0].content
+    assert "自动验证已关闭" in out["messages"][0].content
 
 
 @pytest.mark.parametrize("retry", [0, 1, 3])

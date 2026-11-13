@@ -318,6 +318,37 @@ def test_a_finished_side_effect_is_replayed_without_executing(tmp_path) -> None:
     assert tool.seen == {}
 
 
+def test_a_reused_call_id_with_new_args_executes_instead_of_replaying(
+    tmp_path,
+) -> None:
+    """同 thread/call_id 换了参数时必须真正执行，不能回放上一轮结果。"""
+    journal = ToolJournal(tmp_path / "journal.jsonl")
+    old_args = {"path": "a.py", "content": "old", "reason": "r"}
+    journal.finish(
+        "t",
+        "call-1",
+        "file_write",
+        ok=True,
+        content="旧结果",
+        artifact={"ok": True, "path": "a.py", "action": "edit"},
+        args=old_args,
+    )
+    tool = _FakeTool("file_write")
+    node = make_tools_node([tool], journal=journal)
+    new_args = {"path": "b.py", "content": "new", "reason": "r"}
+
+    out = _tools_run(
+        node,
+        _approved_state(_tool_call("file_write", new_args)),
+        {"configurable": {"thread_id": "t"}},
+    )
+
+    message = out["messages"][0]
+    assert "旧结果" not in message.content
+    assert tool.seen == new_args
+    assert not (message.artifact or {}).get("replayed")
+
+
 def test_a_side_effect_execution_is_recorded(tmp_path) -> None:
     journal = ToolJournal(tmp_path / "journal.jsonl")
     tool = _FakeTool("file_write")
@@ -354,6 +385,24 @@ def test_successful_file_write_marks_path_stale() -> None:
         node, _approved_state(message, stale_paths=["src/a.py"]), None
     )
     assert again["stale_paths"] == ["src/a.py"]
+
+
+def test_partial_file_operation_marks_dirty() -> None:
+    """回滚失败的批量写可能已落盘，必须进入验证而不是当成干净失败。"""
+    tool = _FakeTool("file_edit_many")
+    tool.artifact = FileArtifact(
+        path="src/a.py", action="edit", ok=False, partial=True
+    )
+    node = make_tools_node([tool])
+    message = _tool_call(
+        "file_edit_many", {"path": "src/a.py", "reason": "r"}
+    )
+
+    out = _tools_run(node, _approved_state(message), None)
+
+    assert out["dirty"] is True
+    assert out["run_dirty"] is True
+    assert out["stale_paths"] == ["src/a.py"]
 
 
 def test_failed_file_write_does_not_mark_stale() -> None:

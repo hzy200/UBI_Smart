@@ -616,6 +616,8 @@ class WslSandbox:
         self._command_count = 0
         self._session_pool: _ShellSessionPool | None = None
         self._session_disabled = False
+        # 会话失败后的冷却时间；到期自动重试，避免一次异常永久退化为一次性执行。
+        self._session_disabled_until = 0.0
         # 会话池的创建/关闭可能来自不同线程；指标更新也有复合操作。
         self._session_lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -689,6 +691,15 @@ class WslSandbox:
                     "WSL 恢复探测正在进行，请稍后重试。"
                 )
             self._breaker_half_open = True
+
+    def _breaker_probe_abort(self) -> None:
+        """半开探测没能完成（例如本地槽位超时）时释放探测位。
+
+        `ResourceTimeout` 不是 WSL 故障，但如果不复位，后续所有调用都会
+        一直报“恢复探测正在进行”。
+        """
+        with self._breaker_lock:
+            self._breaker_half_open = False
 
     def _breaker_success(self) -> None:
         with self._breaker_lock:
@@ -935,7 +946,11 @@ class WslSandbox:
         # 配置类错误（bwrap 不可用）在到达这里之前就已经抛出了，不计入熔断。
         self._breaker_allow()
         try:
-            if self.settings.persistent_shell and not self._session_disabled:
+            session_ready = (
+                not self._session_disabled
+                or time.monotonic() >= self._session_disabled_until
+            )
+            if self.settings.persistent_shell and session_ready:
                 try:
                     result = self._run_in_session(
                         script,
@@ -943,11 +958,26 @@ class WslSandbox:
                         command=command,
                         capture_limit=limit,
                     )
+                except ResourceTimeout:
+                    # 会话层槽位饱和不是会话损坏：不禁用，退回一次性执行。
+                    pass
                 except Exception:  # noqa: BLE001 - 会话失败退回一次性执行
+                    cooldown = max(
+                        0.05,
+                        float(
+                            self.settings.wsl_breaker_cooldown_s or 15.0
+                        ),
+                    )
                     with self._session_lock:
                         self._session_disabled = True
+                        self._session_disabled_until = (
+                            time.monotonic() + cooldown
+                        )
                     self.close()
                 else:
+                    with self._session_lock:
+                        self._session_disabled = False
+                        self._session_disabled_until = 0.0
                     self._finish_run(result)
                     return result
             result = self._exec(
@@ -957,7 +987,9 @@ class WslSandbox:
                 capture_limit=limit,
             )
         except ResourceTimeout:
-            # 本地槽位饱和不是 WSL 故障，不能计入熔断。
+            # 本地槽位饱和不是 WSL 故障，不能计入熔断；但必须释放半开探测位，
+            # 否则该实例后续会永久报“恢复探测正在进行”。
+            self._breaker_probe_abort()
             raise
         except Exception:
             # 到这里说明连一次性 wsl.exe 都没跑起来（或会话/进程层故障）。

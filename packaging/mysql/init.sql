@@ -24,7 +24,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE
 CREATE USER IF NOT EXISTS 'coding_agent_migrator'@'localhost'
   IDENTIFIED BY 'change-me-migrator';
 GRANT SELECT, INSERT, UPDATE, DELETE,
-      CREATE, ALTER, INDEX, REFERENCES, DROP
+      CREATE, ALTER, INDEX, REFERENCES, DROP, TRIGGER
   ON coding_agent.* TO 'coding_agent_migrator'@'localhost';
 
+-- 账号记录永久保留：迁移 0020 会创建 BEFORE DELETE 触发器。
+-- 应用账号没有 DDL；migrator 仅用于迁移，不用于日常运行。
 FLUSH PRIVILEGES;

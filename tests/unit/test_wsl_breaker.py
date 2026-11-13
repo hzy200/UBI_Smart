@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from ubismart.config import Settings
-from ubismart.platform.concurrency import SyncLeasePool
+from ubismart.platform.concurrency import ResourceTimeout, SyncLeasePool
 from ubismart.sandbox.wsl_exec import (
     ExecResult,
     WslSandbox,
@@ -63,6 +63,63 @@ def test_transport_failures_open_the_breaker(monkeypatch) -> None:
         sandbox.run("true")
     # 熔断后不再启动新的 wsl.exe。
     assert calls == 3
+
+
+def test_half_open_probe_is_released_when_the_slot_times_out(
+    monkeypatch,
+) -> None:
+    """半开探测遇本地槽位超时后，不能永久卡在“恢复探测正在进行”。"""
+    sandbox = _sandbox()
+
+    def boom(*_args: Any, **_kwargs: Any) -> ExecResult:
+        raise WslUnavailableError("wsl.exe 不可用")
+
+    monkeypatch.setattr(sandbox, "_exec", boom)
+    for _ in range(3):
+        with pytest.raises(WslUnavailableError):
+            sandbox.run("true")
+    assert sandbox.circuit_state() == "open"
+
+    time.sleep(0.15)
+
+    def slot_timeout(*_args: Any, **_kwargs: Any) -> ExecResult:
+        raise ResourceTimeout("wsl", 10)
+
+    monkeypatch.setattr(sandbox, "_exec", slot_timeout)
+    with pytest.raises(ResourceTimeout):
+        sandbox.run("true")
+    assert sandbox._breaker_half_open is False
+
+    monkeypatch.setattr(sandbox, "_exec", lambda *a, **k: _ok())
+    assert sandbox.run("true").ok is True
+    assert sandbox.circuit_state() == "closed"
+
+
+def test_persistent_session_is_retried_after_cooldown(monkeypatch) -> None:
+    """常驻会话一次异常只应临时降级，冷却后要重新尝试。"""
+    sandbox = _sandbox(persistent_shell=True)
+    session_calls = 0
+
+    def flaky_session(*_args: Any, **_kwargs: Any) -> ExecResult:
+        nonlocal session_calls
+        session_calls += 1
+        if session_calls == 1:
+            raise RuntimeError("session broke")
+        return _ok("session")
+
+    monkeypatch.setattr(sandbox, "_run_in_session", flaky_session)
+    monkeypatch.setattr(sandbox, "_exec", lambda *a, **k: _ok("oneshot"))
+
+    first = sandbox.run("true")
+    assert first.stdout == "oneshot"
+    assert sandbox._session_disabled is True
+
+    time.sleep(0.06)
+    second = sandbox.run("true")
+
+    assert second.stdout == "session"
+    assert sandbox._session_disabled is False
+    assert session_calls == 2
 
 
 def test_normal_command_failures_do_not_open_the_breaker(monkeypatch) -> None:

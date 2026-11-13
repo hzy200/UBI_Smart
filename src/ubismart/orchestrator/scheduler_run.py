@@ -34,6 +34,7 @@ from ubismart.orchestrator.graph import mark_blocked, validate_proposals
 from ubismart.orchestrator.merge import preflight_patch_paths
 from ubismart.orchestrator.merge_journal import MergeJournal
 from ubismart.orchestrator.merge_queue import MergeQueue
+from ubismart.orchestrator.model_policy import should_escalate
 from ubismart.orchestrator.patch_review import validate_review_issues
 from ubismart.orchestrator.scheduler_plan import (
     deps_met,
@@ -43,6 +44,7 @@ from ubismart.orchestrator.scheduler_plan import (
     wire_implement_dependents,
 )
 from ubismart.orchestrator.scheduling import (
+    ROLE_TOKEN_FLOOR,
     RateLimitState,
     TokenBudget,
     aged_priority,
@@ -52,6 +54,7 @@ from ubismart.orchestrator.scheduling import (
     task_token_reserve,
 )
 from ubismart.orchestrator.workers import WorkerRunner
+from ubismart.platform.blocking import run_blocking
 from ubismart.platform.concurrency import (
     AsyncLeasePool,
     ConcurrencyGovernor,
@@ -72,6 +75,47 @@ from ubismart.tools.testrun import run_verification
 # 低于该额度不再启动新任务：把任务"缩"到几百 token 只会让它注定失败，
 # 还会让预算耗尽判定失效。
 _MIN_TASK_TOKENS = 1_000
+
+
+def _progress_result(record: dict[str, Any]) -> dict[str, Any]:
+    """裁剪一条 worker 结果，供软检查点恢复；大字段（tool_calls/matrix）丢弃。"""
+    keys = (
+        "task_id",
+        "role",
+        "worker_id",
+        "goal",
+        "status",
+        "summary",
+        "files",
+        "findings",
+        "verification",
+        "citations",
+        "sources",
+        "coverage",
+        "output_format",
+        "output_path",
+        "patch_path",
+        "merged",
+        "merge_error",
+        "snapshot_ids",
+        "attempt",
+        "timed_out",
+        "scope_violations",
+        "input_tokens",
+        "output_tokens",
+        "duration_ms",
+    )
+    result = {key: record[key] for key in keys if key in record}
+    sources = record.get("sources") or []
+    if sources:
+        result["sources"] = [
+            dict(item) for item in sources[:20] if isinstance(item, dict)
+        ]
+    result["tool_calls"] = []
+    return result
+# 有 steering 控制器时，调度循环至少每隔这么久醒来一次检查用户指令。
+# 任务本身可能跑很久，不轮询会让 pause 一直等到下一个任务完成才生效。
+_STEERING_POLL_S = 1.0
 
 
 class SchedulerRun:
@@ -160,6 +204,9 @@ class SchedulerRun:
             for path in (state.get("merged_paths") or [])
             if str(path).strip()
         }
+        # 本 run 已合并状态的临时 commit；所有顺序/晚启动 implement 共享它。
+        self.worktree_base = str(state.get("worktree_base") or "").strip()
+        self._base_lock = asyncio.Lock()
         self.merge_batches = [
             dict(item)
             for item in (state.get("merge_batches") or [])
@@ -297,6 +344,13 @@ class SchedulerRun:
             if isinstance(item, dict)
         ][-20:]
         self.phase_gate_done: set[int] = set()
+        # 波次 gate 在后台 task 里运行；只阻塞下一波 implement。
+        self.gate_tasks: dict[
+            int, asyncio.Task[tuple[str, Any]]
+        ] = {}
+        self.gate_future_stage: dict[
+            asyncio.Task[tuple[str, Any]], int
+        ] = {}
         self.phase_gates = False
         self.stage_token_limit = 0
         self.action_counts: dict[str, int] = {}
@@ -317,6 +371,8 @@ class SchedulerRun:
             or getattr(settings, "deepseek_model", "")
         )
         self.role_models = role_models_from_settings(settings)
+        # 历史用量用于复杂度/失败率驱动的模型升级；run() 里按需加载。
+        self.model_history: list[dict[str, Any]] = []
         stages = self._stages()
         self.phase_gates = bool(
             self.gate.get("phase_gates")
@@ -397,7 +453,7 @@ class SchedulerRun:
         )
 
     def detect_repeat_actions(self, record: dict[str, Any]) -> None:
-        """同一 (tool, args) 重复到上限即熔断，防止分形版重试黑洞。"""
+        """同一任务的 (tool, args) 重复到上限即熔断，防止分形版重试黑洞。"""
         limit = int(
             getattr(
                 self.settings,
@@ -415,15 +471,17 @@ class SchedulerRun:
             if not name:
                 continue
             args = call.get("args") or {}
+            # 按任务隔离：不同 worker 读同一个文件/搜同一个词是正常并行，
+            # 不是同一个任务在原地打转。只有同一任务的相同动作才算重复。
             try:
                 material = json.dumps(
-                    [name, args],
+                    [str(record.get("task_id", "")), name, args],
                     ensure_ascii=False,
                     sort_keys=True,
                     default=str,
                 )
             except (TypeError, ValueError):
-                material = f"{name}:{args!r}"
+                material = f"{record.get('task_id', '')}:{name}:{args!r}"
             digest = hashlib.sha1(
                 material.encode("utf-8")
             ).hexdigest()[:16]
@@ -451,6 +509,10 @@ class SchedulerRun:
             return
 
     def consume_proposals(self, result: dict[str, Any]) -> None:
+        # 熔断已经停止派发；此时再采纳提议只会把新任务留给下一次调用，
+        # 让“已熔断”名不副实。
+        if self.loop_abort:
+            return
         if result.get("status") not in {"success", "partial"}:
             return
         proposals = (result.get("proposed_tasks") or [])[:2]
@@ -651,7 +713,7 @@ class SchedulerRun:
             "completed": completed,
             "failed": failed,
         }
-        saved = await asyncio.to_thread(self.control_store.save, payload)
+        saved = await run_blocking(self.control_store.save, payload)
         if saved:
             self.control_checkpoints = (
                 self.control_checkpoints
@@ -737,12 +799,25 @@ class SchedulerRun:
         return True
 
     def stage_ready(self, task: dict[str, Any]) -> bool:
-        """高 stage 的 join 任务必须等所有更低 stage 任务收敛。"""
+        """写任务必须等更低 stage 收敛；document_pipeline 保留全角色 barrier。
+
+        普通编排里，stage barrier 只保证写 worker 基于已合并的基线启动；
+        explore/review/test 是否能看到前一波改动由显式 `depends_on` 决定，
+        提前跑能减少波次之间的尾部空转。document_pipeline 是例外：它的
+        summary/review 依赖 stage 表达“先抽取、后归并”，没有依赖时也必须等。
+        """
         try:
             stage = int(task.get("stage", 0) or 0)
         except (TypeError, ValueError):
             stage = 0
         if stage <= 0:
+            return True
+        state = getattr(self, "state", {}) or {}
+        document_pipeline = (
+            str(state.get("workflow") or "") == "document_pipeline"
+        )
+        role = str(task.get("role", ""))
+        if role != "implement" and not document_pipeline:
             return True
         for other in self.tasks:
             other_id = str(other.get("id", ""))
@@ -755,10 +830,20 @@ class SchedulerRun:
             if other_stage >= stage:
                 continue
             if (
+                not document_pipeline
+                and str(other.get("role", "")) != "implement"
+            ):
+                continue
+            if (
                 other_id in self.in_flight
                 or self.status.get(other_id) == "pending"
             ):
                 return False
+        if not document_pipeline:
+            # 前一波的 gate 还没跑完时，后一波 implement 不能启动。
+            for gate_stage in self.gate_tasks:
+                if gate_stage < stage:
+                    return False
         return True
 
     def dependency_context(self, task: dict[str, Any]) -> dict[str, Any]:
@@ -1145,7 +1230,7 @@ class SchedulerRun:
         task = self.by_id.get(str(record.get("task_id", "")))
         if task is None:
             return
-        await asyncio.to_thread(
+        await run_blocking(
             self.worker_journal.record,
             thread_id=self.thread_id,
             request_hash=self._journal_request_hash,
@@ -1204,12 +1289,27 @@ class SchedulerRun:
                 }
             )
             self.started_keys.add(f"{worker_id}:{attempt}")
-            # 重试时升级到主模型；首次用角色默认（explore/review 是便宜模型）。
+            # 重试升级到主模型；首轮高风险 implement / 历史长尾也会直接升级。
             # attempt 必须下传：implement 的 worktree/patch 路径按 attempt 隔离，
             # 避免超时后旧线程仍在写、重试却复用了同一个目录。
+            escalation = should_escalate(
+                task,
+                attempt=attempt,
+                history=self.model_history,
+                task_type=self.estimation_task_type,
+                min_samples=int(
+                    getattr(
+                        self.settings,
+                        "orchestrator_estimation_min_samples",
+                        5,
+                    )
+                    or 5
+                ),
+            )
             worker_task = {
                 **task,
-                "escalate": attempt > 1,
+                "escalate": escalation.escalate,
+                "escalation_reason": escalation.reason,
                 "attempt": attempt,
             }
             try:
@@ -1231,14 +1331,29 @@ class SchedulerRun:
                         explicit_tokens, remaining_tokens + reserve_tokens
                     )
             role_cap = self.role_token_limit(str(task.get("role", "")))
+            configured_cap = int(
+                getattr(self.settings, "orchestrator_task_tokens", 0) or 0
+            )
             # 硬切片优先级：任务显式预算 > 角色总预算（document/vision/author）
-            # > 派发预留。document 的 6k 只是准入估计，不能当硬上限。
+            # > 全局单任务预算 > 角色硬下限。
+            # 准入预留只是“放不放得下”的估计，**不能**直接当执行上限：
+            # 项目指令本身就可能超过 explore/review 的 2k/3k 预留，直接下传
+            # 会让首批 worker 在第一次响应后就被截断。
             if explicit_tokens > 0:
                 hard_tokens = explicit_tokens
             elif role_cap > 0:
                 hard_tokens = role_cap
+            elif configured_cap > 0:
+                hard_tokens = configured_cap
+            elif self.budget.enabled:
+                hard_tokens = max(
+                    reserve_tokens,
+                    ROLE_TOKEN_FLOOR.get(str(task.get("role", "")), 0),
+                )
             else:
-                hard_tokens = reserve_tokens
+                # 总预算关闭（orchestrator_total_tokens=0）时保持“不限制”的
+                # 旧语义，不额外引入单任务硬上限。
+                hard_tokens = 0
             if hard_tokens > 0:
                 if remaining_tokens is not None:
                     hard_tokens = max(
@@ -1256,10 +1371,47 @@ class SchedulerRun:
                     clamped_timeout = 0.0
                 if clamped_timeout > 0:
                     worker_task["timeout"] = clamped_timeout
-            needs_baseline = int(task.get("stage", 0) or 0) > 0 or bool(
-                self.state.get("orchestrator_fix_mode")
+            # 本 run 一旦合并过补丁，主工作区就是脏的。给后续 implement 一个
+            # 临时 base commit（只生成一次），worktree 直接基于它，避免每个
+            # worker 重复 git diff + apply。没有 merged_paths 的 stage>0/修复轮
+            # 仍走旧的 seed 路径。
+            needs_base = role == "implement" and bool(self.merged_paths)
+            needs_seed = (
+                role == "implement"
+                and not needs_base
+                and (
+                    int(task.get("stage", 0) or 0) > 0
+                    or bool(self.state.get("orchestrator_fix_mode"))
+                )
             )
-            if role == "implement" and needs_baseline:
+            if needs_base:
+                base_ok, base_error = await self._ensure_worktree_base()
+                if not base_ok:
+                    return WorkerResult(
+                        task_id=task_id,
+                        role=role,
+                        worker_id=worker_id,
+                        goal=str(task.get("goal", "")),
+                        status="failed",
+                        summary=base_error,
+                        error=base_error,
+                        attempt=attempt,
+                        queue_wait_ms=queue_wait_ms,
+                    )
+                if self.worktree_base:
+                    worker_task = {
+                        **worker_task,
+                        "worktree_base": self.worktree_base,
+                    }
+                else:
+                    # 没有沙箱/根目录可生成临时 commit（测试或降级场景）：
+                    # 退回旧的 seed 路径，保持 fail-closed 语义。
+                    worker_task = {
+                        **worker_task,
+                        "seed_from_workspace": True,
+                        "baseline_paths": sorted(self.merged_paths),
+                    }
+            elif needs_seed:
                 worker_task = {
                     **worker_task,
                     "seed_from_workspace": True,
@@ -1607,7 +1759,7 @@ class SchedulerRun:
             patch_path = str(record.get("patch_path") or "")
             if not patch_path:
                 continue
-            paths, error = await asyncio.to_thread(
+            paths, error = await run_blocking(
                 preflight_patch_paths, self.sandbox, patch_path, self.root
             )
             if not error and paths:
@@ -1636,7 +1788,7 @@ class SchedulerRun:
         try:
             from ubismart.sandbox.fs import SandboxFs
 
-            return await asyncio.to_thread(
+            return await run_blocking(
                 SandboxFs(self.sandbox, self.root).read_text,
                 relative,
                 max_bytes=max_chars * 4,
@@ -1755,11 +1907,11 @@ class SchedulerRun:
 
     async def _flush_approved(
         self, records: list[dict[str, Any]]
-    ) -> bool:
+    ) -> bool | None:
         approved = await self._review_patches(records)
         if approved is None:
-            # 取消/deadline：记录仍在 merge_queue，交给取消收尾路径处理。
-            return False
+            # 取消/deadline：调用方必须保留记录，交给取消收尾路径处理。
+            return None
         rejected = [
             record
             for record in records
@@ -1796,18 +1948,31 @@ class SchedulerRun:
             if not force_all and self.implement_active():
                 return
             records = list(self.merge_queue.pending)
-            merged_any = await self._flush_approved(records)
+            merged_any = bool(await self._flush_approved(records))
         elif force_all or not self.in_flight:
             records = list(self.merge_queue.pending)
-            merged_any = await self._flush_approved(records)
+            merged_any = bool(await self._flush_approved(records))
         else:
-            records = self.merge_queue.take_mergeable(
-                blocked_paths=self._inflight_paths(),
-                paths_by_task=self.merge_paths,
-            )
+            # 流水线：每次只取一个与在飞路径不相交的连通分量，
+            # review 完立刻合并，不等其它分量。共享文件的分量仍整组走。
+            merged_any = False
+            while True:
+                group = self.merge_queue.take_next_mergeable_group(
+                    blocked_paths=self._inflight_paths(),
+                    paths_by_task=self.merge_paths,
+                )
+                if not group:
+                    break
+                outcome = await self._flush_approved(group)
+                if outcome is None:
+                    # 取消/deadline：把该分量放回队列，交给收尾路径。
+                    for record in group:
+                        self.merge_queue.add(record)
+                    break
+                records.extend(group)
+                merged_any = merged_any or outcome
             if not records:
                 return
-            merged_any = await self._flush_approved(records)
         if records:
             merged_ids = sorted(
                 str(record.get("task_id", ""))
@@ -1826,6 +1991,7 @@ class SchedulerRun:
             )
             self.merge_batches = self.merge_batches[-20:]
         if merged_any:
+            new_paths: set[str] = set()
             for record in self.results:
                 if (
                     record.get("role") != "implement"
@@ -1833,17 +1999,35 @@ class SchedulerRun:
                 ):
                     continue
                 record_task_id = str(record.get("task_id", ""))
-                self.merged_paths.update(
-                    self.merge_paths.get(record_task_id, [])
-                )
-                self.merged_paths.update(
+                paths = set(self.merge_paths.get(record_task_id, []))
+                paths.update(
                     str(path)
                     for path in (record.get("files") or [])
                     if str(path)
                 )
+                self.merged_paths.update(paths)
+                new_paths.update(paths)
             self.dirty = True
             self.run_dirty = True
             self.pending_verification = True
+            # 主工作区已变化：已有 base 时用上一个临时 commit + 新路径
+            # 增量更新；否则留给下一次 implement 启动时全量生成。
+            # 增量失败也回退到全量，正确性优先。
+            pending_implement = any(
+                str(task.get("role", "")) == "implement"
+                and self.status.get(str(task["id"]), "pending")
+                == "pending"
+                for task in self.tasks
+            )
+            if (
+                self.worktree_base
+                and new_paths
+                and pending_implement
+            ):
+                if not await self._refresh_worktree_base(new_paths):
+                    self.worktree_base = ""
+            else:
+                self.worktree_base = ""
 
     def discard_merges(self, reason: str) -> None:
         self.merge_queue.discard(reason, self.finalize)
@@ -1863,6 +2047,7 @@ class SchedulerRun:
                 if pending_status == "blocked":
                     task["blocked_reason"] = abandon_reason
                     self.emit_blocked(task_id, abandon_reason)
+        self._abort_wave_gates(abandon_reason)
         self.discard_merges(discard_reason)
         await self.abandon_inflight(
             reason=abandon_reason, timed_out=timed_out
@@ -1977,6 +2162,69 @@ class SchedulerRun:
         if self.budget.enabled:
             self._record_budget_abort("token 预算不足以启动任何剩余任务")
 
+    async def _refresh_worktree_base(
+        self, paths: set[str]
+    ) -> bool:
+        """用上一个 base commit + 新合并路径增量生成临时基线。
+
+        只扫描本次合并的路径，避免每波都重新 `git add -A` 全仓。
+        失败返回 False，调用方清空 base 并回退全量生成。
+        """
+        if (
+            self.sandbox is None
+            or not self.root
+            or not self.worktree_base
+        ):
+            return False
+        from ubismart.orchestrator.implement import (
+            _create_seed_commit,
+            stage_args,
+        )
+
+        error, _unused, commit, _files, _bytes = await run_blocking(
+            _create_seed_commit,
+            self.sandbox,
+            self.root,
+            stage_args(),
+            self.settings,
+            base_ref=self.worktree_base,
+            paths=sorted(paths),
+        )
+        if error or not commit:
+            return False
+        self.worktree_base = commit
+        return True
+
+    async def _ensure_worktree_base(self) -> tuple[bool, str]:
+        """生成（或复用）本 run 的临时 base commit。
+
+        只在本 run 已合并过补丁时需要；多个 worker 并发到达时由锁保证
+        只生成一次。合并后 `flush_merges` 会清空并在下一批重新生成。
+        """
+        if self.worktree_base:
+            return True, ""
+        if not self.merged_paths or self.sandbox is None or not self.root:
+            return True, ""
+        async with self._base_lock:
+            if self.worktree_base:
+                return True, ""
+            from ubismart.orchestrator.implement import (
+                _create_seed_commit,
+                stage_args,
+            )
+
+            error, _unused, commit, _files, _bytes = await run_blocking(
+                _create_seed_commit,
+                self.sandbox,
+                self.root,
+                stage_args(),
+                self.settings,
+            )
+            if error or not commit:
+                return False, error or "无法生成临时基线"
+            self.worktree_base = commit
+            return True, ""
+
     def _launch_candidate(
         self,
         chosen: tuple[tuple[int, int, str], dict[str, Any], int],
@@ -2050,7 +2298,7 @@ class SchedulerRun:
             self.detect_repeat_actions(record)
             self.task_budget.pop(task_id, None)
             if record.get("status") in {"success", "partial"}:
-                await asyncio.to_thread(
+                await run_blocking(
                     self.estimation_store.record,
                     sample_from_result(
                         record,
@@ -2094,7 +2342,144 @@ class SchedulerRun:
                 or self.completed_since_boundary
                 >= self.checkpoint_every
             ):
-                self.stop = True
+                await self._check_boundary(
+                    document_boundary=document_boundary
+                )
+
+    async def _steering_pending(self) -> bool:
+        """是否有待消费的用户指令。
+
+        `peek` 会 stat/读取 steering 文件，属于宿主 IO，放到线程池里。
+        读取失败按“没有指令”处理：不能让一次磁盘抖动停掉整轮调度。
+        """
+        if self.steering is None or not self.thread_id:
+            return False
+        try:
+            return bool(
+                await run_blocking(
+                    self.steering.peek, self.thread_id
+                )
+            )
+        except Exception:  # noqa: BLE001 - steering 读取失败不阻断调度
+            return False
+
+    async def _check_boundary(self, *, document_boundary: bool) -> None:
+        """完成数到达边界。
+
+        边界不再停掉派发：worker 结果已经逐条写入 journal、事件也已发出，
+        继续补位能把宽 DAG 的尾部空转消掉。只有确实有待消费的用户指令
+        （pause/cancel/add/replan/...）时才回到 steering_dispatch，由它
+        负责 drain 后的语义与 interrupt。
+        """
+        self.completed_since_boundary = 0
+        await self._save_progress()
+        if await self._steering_pending():
+            self.stop = True
+
+    def _progress_payload(self) -> dict[str, Any]:
+        return {
+            "checkpoint_id": "progress",
+            "kind": "scheduler_progress",
+            "thread_id": self.thread_id,
+            "request_hash": request_fingerprint(self.request),
+            "plan_version": int(
+                self.state.get("plan_version", 0) or 0
+            ),
+            "task_status": dict(self.status),
+            "task_attempts": dict(self.attempts),
+            "worker_results": [
+                _progress_result(record) for record in self.results
+            ],
+            "merged_paths": sorted(self.merged_paths),
+            "worktree_base": self.worktree_base,
+        }
+
+    async def _save_progress(self) -> None:
+        """边界处落一份轻量进度快照，不返回父图。
+
+        LangGraph 的节点级 checkpoint 只在节点返回时产生；这里补一份
+        “已经完成到哪”的证据，进程崩溃后可与 worker journal 一起恢复。
+        """
+        if not self.control_store.enabled:
+            return
+        try:
+            await run_blocking(
+                self.control_store.save, self._progress_payload()
+            )
+        except Exception:  # noqa: BLE001 - 进度快照失败不阻断调度
+            return
+
+    async def _restore_progress(self) -> None:
+        """恢复同一 plan_version 下的已完成结果。
+
+        只恢复成功的只读结果与**已合并**的 implement；未合并的补丁
+        worktree 已清理，重跑更安全。请求或 plan_version 不匹配时忽略。
+        """
+        if not self.control_store.enabled:
+            return
+        # 只有“上一轮异常中断”才恢复；全新 run 即使请求相同也不能复用
+        # 旧进度（plan_version 相同的老 checkpoint、测试残留等）。
+        if not str(self.state.get("recovery_notice") or "").strip():
+            return
+        try:
+            payload = await run_blocking(
+                self.control_store.load, self.thread_id, "progress"
+            )
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(payload, dict):
+            return
+        if str(payload.get("kind") or "") != "scheduler_progress":
+            return
+        if str(payload.get("request_hash") or "") != request_fingerprint(
+            self.request
+        ):
+            return
+        if int(payload.get("plan_version", -1) or -1) != int(
+            self.state.get("plan_version", 0) or 0
+        ):
+            return
+        existing = {
+            str(record.get("task_id", ""))
+            for record in self.results
+        }
+        restored: list[dict[str, Any]] = []
+        for raw in payload.get("worker_results") or []:
+            if not isinstance(raw, dict):
+                continue
+            task_id = str(raw.get("task_id") or "")
+            task = self.by_id.get(task_id)
+            if task is None or task_id in existing:
+                continue
+            status = str(raw.get("status") or "")
+            if status not in {"success", "partial"}:
+                continue
+            role = str(raw.get("role") or task.get("role") or "")
+            if role == "implement" and not bool(raw.get("merged")):
+                continue
+            record = dict(raw)
+            record["reused"] = True
+            record["attempt"] = max(
+                int(record.get("attempt", 1) or 1),
+                int(self.attempts.get(task_id, 1) or 1),
+            )
+            self.results.append(record)
+            self.status[task_id] = status
+            self.attempts[task_id] = int(record["attempt"])
+            existing.add(task_id)
+            restored.append(record)
+        if not restored:
+            return
+        self.reused_records.extend(restored)
+        self.seen = len(self.results)
+        for path in payload.get("merged_paths") or []:
+            text = str(path).strip()
+            if text:
+                self.merged_paths.add(text)
+        base = str(payload.get("worktree_base") or "").strip()
+        if base and not self.worktree_base and self.merged_paths:
+            self.worktree_base = base
+
 
     def _record_gate(
         self, stage: int, status: str, reason: str
@@ -2132,10 +2517,7 @@ class SchedulerRun:
             self.emit_blocked(task_id, reason)
         self.stop = True
 
-    async def _check_wave_gates(self) -> bool:
-        """接口优先波次的 gate：上一波全部成功并合并后，先验证再放开下一波。"""
-        if not self.interface_first:
-            return True
+    def _wave_definitions(self) -> tuple[list[dict[str, Any]], int]:
         waves = sorted(
             (
                 wave
@@ -2147,14 +2529,46 @@ class SchedulerRun:
         last_stage = (
             int(waves[-1].get("stage", 0) or 0) if waves else -1
         )
-        passed = {
+        return waves, last_stage
+
+    def _gate_passed_stages(self) -> set[int]:
+        return {
             int(item.get("stage", 0) or 0)
             for item in self.wave_gates
             if item.get("status") in {"passed", "skipped"}
         }
+
+    async def _run_wave_gate(
+        self, stage: int, tests: tuple[str, ...]
+    ) -> tuple[str, Any]:
+        verify_timeout = int(
+            getattr(self.settings, "verify_timeout", 0) or 0
+        )
+        return await self._await_with_cancel(
+            lambda: run_blocking(
+                run_verification,
+                self.sandbox,
+                self.root,
+                allow_manifest=False,
+                only=tests,
+                timeout=verify_timeout or None,
+            ),
+            wait_budget_s=self.gate_timeout(),
+        )
+
+    async def _schedule_wave_gates(self) -> None:
+        """启动可运行的波次 gate，但**不等待**验证完成。
+
+        gate 跑在后台 task 里，只有下一波 implement 会等它；只读任务继续
+        由主循环派发，减少波次之间的空转。
+        """
+        if not self.interface_first:
+            return
+        waves, last_stage = self._wave_definitions()
+        passed = self._gate_passed_stages()
         for wave in waves:
             stage = int(wave.get("stage", 0) or 0)
-            if stage in passed:
+            if stage in passed or stage in self.gate_tasks:
                 continue
             tasks = [
                 task
@@ -2164,6 +2578,7 @@ class SchedulerRun:
             ]
             if not tasks:
                 self._record_gate(stage, "passed", "该波次没有 implement")
+                passed.add(stage)
                 continue
             statuses = [
                 str(self.status.get(str(task["id"]), "pending"))
@@ -2174,15 +2589,18 @@ class SchedulerRun:
                 for value in statuses
             ):
                 self._record_gate(stage, "failed", "该波次未成功")
-                self._block_after_stage(stage, "上一波次未成功，已停止后续波次")
-                return False
+                self._block_after_stage(
+                    stage, "上一波次未成功，已停止后续波次"
+                )
+                return
             if any(value in {"pending", "merging"} for value in statuses):
-                return True
+                return
             # 最后一波由主图完整 verify 兜底，不重复跑。
             if stage == last_stage:
                 self._record_gate(
                     stage, "skipped", "最后一波由主图 verify"
                 )
+                passed.add(stage)
                 continue
             tests = [
                 str(item) for item in (wave.get("gate_tests") or [])
@@ -2190,26 +2608,35 @@ class SchedulerRun:
             if not tests:
                 # 没有受影响测试时不要退化成全量套件。
                 self._record_gate(stage, "skipped", "无 gate_tests")
+                passed.add(stage)
                 continue
             if self.sandbox is None or not self.root:
                 self._record_gate(stage, "skipped", "无沙箱，跳过 gate")
+                passed.add(stage)
                 continue
-            verify_timeout = int(
-                getattr(self.settings, "verify_timeout", 0) or 0
+            task = asyncio.create_task(
+                self._run_wave_gate(stage, tuple(tests))
             )
-            outcome, payload = await self._await_with_cancel(
-                lambda tests=tuple(tests), verify_timeout=verify_timeout: (
-                    asyncio.to_thread(
-                        run_verification,
-                        self.sandbox,
-                        self.root,
-                        allow_manifest=False,
-                        only=tests,
-                        timeout=verify_timeout or None,
-                    )
-                ),
-                wait_budget_s=self.gate_timeout(),
-            )
+            self.gate_tasks[stage] = task
+            self.gate_future_stage[task] = stage
+            # 只允许一个 gate 在飞；后续波次必须等它。
+            return
+
+    async def _collect_wave_gates(self) -> bool:
+        """收取已完成的 gate 结果；返回 False 表示后续波次应停止。"""
+        if not self.gate_tasks:
+            return True
+        for stage, task in list(self.gate_tasks.items()):
+            if not task.done():
+                continue
+            self.gate_tasks.pop(stage, None)
+            self.gate_future_stage.pop(task, None)
+            try:
+                outcome, payload = task.result()
+            except asyncio.CancelledError:
+                outcome, payload = "cancelled", None
+            except Exception as exc:  # noqa: BLE001
+                outcome, payload = "error", exc
             if outcome in {"cancelled", "deadline"}:
                 reason = (
                     "用户取消"
@@ -2220,7 +2647,8 @@ class SchedulerRun:
                     stage, "cancelled", f"波次 gate 等待期间{reason}"
                 )
                 self._block_after_stage(
-                    stage, f"波次 {stage} gate 等待期间{reason}，已停止后续波次"
+                    stage,
+                    f"波次 {stage} gate 等待期间{reason}，已停止后续波次",
                 )
                 return False
             if outcome == "timeout":
@@ -2230,12 +2658,9 @@ class SchedulerRun:
                 )
                 return False
             if outcome == "error":
-                exc = payload
                 gate_status = "error"
-                tests = [f"{type(exc).__name__}: {exc}"]
             else:
-                result = payload
-                gate_status = str(getattr(result, "status", ""))
+                gate_status = str(getattr(payload, "status", ""))
             if gate_status == "ok" or gate_status in {
                 "not_configured",
                 "skipped",
@@ -2255,12 +2680,34 @@ class SchedulerRun:
             return False
         return True
 
+    def _abort_wave_gates(self, reason: str) -> None:
+        """取消在飞 gate，并把对应波次标记为中止。"""
+        for stage, task in list(self.gate_tasks.items()):
+            task.cancel()
+            self.gate_tasks.pop(stage, None)
+            self.gate_future_stage.pop(task, None)
+            self._record_gate(
+                stage, "cancelled", f"波次 gate 等待期间{reason}"
+            )
+            self._block_after_stage(
+                stage,
+                f"波次 {stage} gate 等待期间{reason}，已停止后续波次",
+            )
+
     # ------------------------------------------------------------------
     # 主循环与结果
     # ------------------------------------------------------------------
     async def run(self) -> dict[str, Any]:
         if not self.tasks:
             return self._no_tasks_result()
+        if self.settings.orchestrator_estimation_enabled:
+            try:
+                self.model_history = await run_blocking(
+                    self.estimation_store.load
+                )
+            except Exception:  # noqa: BLE001 - 历史缺失不阻断调度
+                self.model_history = []
+        await self._restore_progress()
         # 边界重入时，__init__ 可能已经把依赖失败的 pending 标成 blocked；
         # 补发事件（event_map 按 task_id 去重）。
         for task_id, value in self.status.items():
@@ -2289,7 +2736,7 @@ class SchedulerRun:
                 prune_orphan_worktrees,
             )
 
-            await asyncio.to_thread(
+            await run_blocking(
                 prune_orphan_worktrees, self.sandbox, self.root
             )
             self.worktrees_pruned = True
@@ -2312,6 +2759,11 @@ class SchedulerRun:
                 )
                 break
 
+            # 任何待消费指令（pause/add/replan/...）都需要回到
+            # steering_dispatch 处理；这里先停止新派发，等在飞任务 drain。
+            if await self._steering_pending():
+                self.stop = True
+
             # 预算耗尽只停止“新派发”；在飞任务仍按原有语义收尾：
             # 只读被取消，implement 跑完并合并。真正的 wall deadline 由下面
             # asyncio.wait 的超时分支统一 abort。
@@ -2324,7 +2776,15 @@ class SchedulerRun:
             self.age_ready(now)
             self.dispatch_ready(now)
 
-            if not self.in_flight:
+            await self._schedule_wave_gates()
+            if self.stop and not self.in_flight:
+                self._abort_wave_gates("调度停止")
+                break
+
+            wait_tasks = set(self.in_flight.values()) | set(
+                self.gate_tasks.values()
+            )
+            if not wait_tasks:
                 now = time.monotonic()
                 remaining = self.rate_limit.wait_remaining(now)
                 if remaining > 0:
@@ -2344,10 +2804,13 @@ class SchedulerRun:
             cooldown = self.rate_limit.wait_remaining()
             if cooldown > 0:
                 timeouts.append(cooldown)
+            if self.steering is not None:
+                # 长任务运行期间也要能及时看到 pause/add/replan。
+                timeouts.append(_STEERING_POLL_S)
             if timeouts:
                 timeout = min(timeouts)
             done, _pending = await asyncio.wait(
-                set(self.in_flight.values()),
+                wait_tasks,
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -2366,18 +2829,31 @@ class SchedulerRun:
                     break
                 continue
 
-            await self.drain_completed(done)
-            self.check_budget()
+            gate_done = {
+                task for task in done if task in self.gate_future_stage
+            }
+            worker_done = done - gate_done
+            if worker_done:
+                await self.drain_completed(worker_done)
+                self.check_budget()
 
-            # 增量开启时这里会合并与在飞任务无交集的已完成补丁；
-            # 关闭时内部仍退回"无在飞 implement 才 flush"。
-            await self.flush_merges()
+                # 增量开启时这里会合并与在飞任务无交集的已完成补丁；
+                # 关闭时内部仍退回"无在飞 implement 才 flush"。
+                await self.flush_merges()
+            if not await self._collect_wave_gates():
+                break
             if not await self._check_phase_gates():
                 break
-            if not await self._check_wave_gates():
-                break
+            await self._schedule_wave_gates()
             if self.stop and not self.in_flight:
+                self._abort_wave_gates("调度停止")
                 break
+
+        # 主循环结束后不应残留后台 gate task。
+        for task in self.gate_tasks.values():
+            task.cancel()
+        self.gate_tasks.clear()
+        self.gate_future_stage.clear()
 
         if self.merge_queue:
             if self.cancelled() or self.implement_active():
@@ -2431,6 +2907,7 @@ class SchedulerRun:
             "orchestrator_round": self.round_no + 1,
             "worktrees_pruned": self.worktrees_pruned,
             "merged_paths": sorted(self.merged_paths),
+            "worktree_base": self.worktree_base,
             "merge_batches": self.merge_batches,
             "task_extensions_seen": self.seen,
             "task_extensions_applied": self.applied,

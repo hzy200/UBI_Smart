@@ -336,7 +336,7 @@ def extract_summary(output: str) -> str:
 # go）。**能确定做到的那一点，比做不到的承诺有用** —— 语法错是"改了但根本跑不起来"
 # 这一类里最硬的信号，而且解析不写任何文件（不产 `__pycache__`，不污染工作区）。
 _SYNTAX_CHECK = """\
-python3 - <<'__AGENT_SYNTAX__'
+python3 -I - <<'__AGENT_SYNTAX__'
 import ast, pathlib, sys
 
 problems = []
@@ -368,7 +368,8 @@ def _probe_script(files: tuple[str, ...]) -> str:
         f"[ -x \"$c\" ] && PY=\"$c\" && break; done; "
         f"[ -n \"$PY\" ] && echo \"PY $PY\"; "
         f"BIN=\"${{PY:-python3}}\"; command -v \"$BIN\" >/dev/null "
-        f"&& \"$BIN\" -c 'import pytest' 2>/dev/null "
+        # -I 隔离 cwd/PYTHONPATH/用户 site：工作区里的 pytest.py 不能被导入执行。
+        f"&& \"$BIN\" -I -c 'import pytest' 2>/dev/null "
         f"&& echo \"HAS pytest\"; "
         f"[ -f Makefile ] && grep -qE '^test:' Makefile && echo \"MAKE test\"; "
         f"[ -f package.json ] && grep -q '\"test\"' package.json && echo \"NPM test\"; "
@@ -538,7 +539,11 @@ def run_verification(
     if not resolved:
         return VerifyResult(status="not_configured")
 
-    kind = "syntax" if resolved.startswith("python3 - <<'__AGENT_SYNTAX__'") else "tests"
+    kind = (
+        "syntax"
+        if resolved.startswith("python3 -I - <<'__AGENT_SYNTAX__'")
+        else "tests"
+    )
     scope: Literal["full", "selected"] = "full"
     effective = resolved
     selected = _selected_command(resolved, only)
@@ -571,9 +576,18 @@ def run_verification(
         )
 
     combined = f"{result.stdout}\n{result.stderr}"
-    status = "ok" if result.ok else "failed"
-    issues = [] if result.ok else parse_issues(combined)
-    failed_tests = parse_failed_tests(combined) if not result.ok else []
+    if result.timed_out:
+        # 超时是执行环境/资源问题，不是「测试断言失败」；不能进入 repair，
+        # 否则模型会去修一个根本跑不完的测试套件。
+        status = "error"
+    elif result.ok:
+        status = "ok"
+    else:
+        status = "failed"
+    issues = parse_issues(combined) if status == "failed" else []
+    failed_tests = (
+        parse_failed_tests(combined) if status == "failed" else []
+    )
 
     return VerifyResult(
         status=status,

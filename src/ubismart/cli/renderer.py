@@ -27,6 +27,7 @@ from ubismart.events import (
     StepStarted,
     SubAgentFinished,
     SubAgentStarted,
+    TaskBlocked,
     TaskGraphCreated,
     ToolCallFinished,
     ToolCallStarted,
@@ -73,6 +74,7 @@ class CliRenderer:
             TaskGraphCreated: self._task_graph_created,
             WorkerStarted: self._worker_started,
             WorkerFinished: self._worker_finished,
+            TaskBlocked: self._task_blocked,
             OrchestrationFinished: self._orchestration_finished,
             RepairStarted: self._repair_started,
             ToolCallFinished: self._tool_finished,
@@ -189,6 +191,12 @@ class CliRenderer:
         self.console.print(
             f"[{style}]  ← worker {_safe(event.role)}/{_safe(event.task_id)} "
             f"{_safe(event.status)}[/] [dim]{_safe(event.summary)}[/]"
+        )
+
+    def _task_blocked(self, event: TaskBlocked) -> None:
+        self.console.print(
+            f"[red]  ⊘ task {_safe(event.role)}/{_safe(event.task_id)} 阻塞[/] "
+            f"[dim]{_safe(event.reason)}[/]"
         )
 
     def _orchestration_finished(

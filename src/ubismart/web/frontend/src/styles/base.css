@@ -69,6 +69,8 @@ input, select, textarea {
   width: 100%;
   transition: border-color var(--motion-fast), box-shadow var(--motion-fast);
 }
+/* CSP 会丢弃内联 style，复选框的 auto 宽度必须由样式表提供。 */
+input[type="checkbox"], input[type="radio"] { width: auto; }
 input:focus, select:focus, textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);

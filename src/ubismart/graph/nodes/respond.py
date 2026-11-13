@@ -13,21 +13,35 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 
+from ubismart.graph.grounding import grounding_note
+from ubismart.graph.intent import (
+    AnswerConstraints,
+    constraints_met,
+    parse_answer_constraints,
+    request_text,
+)
+from ubismart.graph.plan import IMPLEMENT
 from ubismart.graph.state import AgentState
 from ubismart.llm.context import (
     ContextBudget,
     is_context_length_error,
+    observe_usage,
     summarize_messages,
     tighter_budget,
     trim_messages,
 )
 from ubismart.llm.prompts import (
-    RESPOND_INSTRUCTION,
-    RESPOND_PROMPT,
-    format_memory_note,
+    PLAIN_TEXT_FORMAT_NOTE,
+    RESPOND_ANSWER_INSTRUCTION,
+    RESPOND_ANSWER_PROMPT,
+    RESPOND_EXPAND_INSTRUCTION,
+    RESPOND_EXPAND_PROMPT,
+    RESPOND_TASK_INSTRUCTION,
+    RESPOND_TASK_PROMPT,
+    RICH_TEXT_FORMAT_NOTE,
 )
 from ubismart.protocol.messages import text_of
 from ubismart.session.recovery import retry_async
@@ -62,6 +76,27 @@ NO_CHANGES_NOTE = (
     "不要声称已经完成；请如实说明未完成的部分和你尝试过的方向。"
 )
 
+VERIFICATION_MISSING_NOTE = (
+    "注意：本次运行**产生了文件改动**，但没有执行过自动验证。"
+    "请在答复中如实说明「未能验证」，不要声称测试通过或任务已完成；"
+    "必要时提示用户自行运行测试。"
+)
+
+VERIFICATION_DISABLED_NOTE = (
+    "注意：本次运行**产生了文件改动**，但自动验证已被关闭。"
+    "请在答复中如实说明「未验证」，不要声称测试通过。"
+)
+
+VERIFICATION_MISSING_SUFFIX = (
+    "\n\n（系统提示：本次运行产生了文件改动，但没有执行自动验证。"
+    "以上答复不能视为已验证。）"
+)
+
+VERIFICATION_DISABLED_SUFFIX = (
+    "\n\n（系统提示：本次运行产生了文件改动，但自动验证已关闭，"
+    "改动未经验证。）"
+)
+
 CANCELLED_NOTE = (
     "注意：用户已**取消**本次运行。请简要说明已经完成的部分、"
     "哪些工作没有执行，以及恢复运行需要什么信息；不要声称任务已全部完成。"
@@ -88,8 +123,11 @@ PLAN_REVIEW_NOTE = (
 @dataclass
 class _RespondDeps:
     llm: BaseChatModel
+    answer_llm: BaseChatModel | None
     max_repair_rounds: int
     budget: ContextBudget
+    rich_text: bool
+    verify_enabled: bool
     retry_attempts: int
     retry_base_delay: float
     retry_max_delay: float
@@ -103,6 +141,59 @@ def _last_verification(state: AgentState) -> dict[str, Any]:
         or state.get("verification")
         or {}
     )
+
+
+def _current_run_messages(state: AgentState) -> list[Any]:
+    """只取本轮消息：checkpoint 里还留着前几轮的工具调用轨迹。"""
+    messages = state.get("messages") or []
+    for index in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[index], HumanMessage):
+            return list(messages[index + 1:])
+    return list(messages)
+
+
+def _last_answer_message(messages: list[Any]) -> AIMessage | None:
+    for message in reversed(messages):
+        if isinstance(message, AIMessage) and not getattr(
+            message, "tool_calls", None
+        ):
+            if text_of(message).strip():
+                return message
+    return None
+
+
+def _pure_chat_answer(state: AgentState) -> AIMessage | None:
+    """单步、无工具、无改动的问答运行，act 的输出就是最终答案。
+
+    这类运行若再走一次 respond，提示词会要求「不要重复前面步骤已经说过的
+    内容」，模型只能交出一段「已按要求回答……」的摘要；而前端又会把最后
+    一条 assistant 消息标成「最终回答」，真正的答案反而被降级成过程消息。
+    直接透传既保住内容，也省一次模型调用。
+    """
+    if int(state.get("step_idx", 0) or 0) != 0:
+        return None
+    if len(state.get("plan") or []) != 1:
+        return None
+    if state.get("dirty") or state.get("run_dirty"):
+        return None
+    if state.get("budget_exhausted") or state.get("empty_step_nudged"):
+        return None
+    if state.get("steering_cancelled") or state.get("steering_aborted"):
+        return None
+    if state.get("contract_unknowns") or state.get("plan_review_failed"):
+        return None
+    # 编排 worker 的结论不在主消息里；这种运行仍然需要一次汇总。
+    if state.get("worker_context") or state.get("worker_results"):
+        return None
+    if str(state.get("execution_mode") or "") == "orchestrated":
+        return None
+    if _last_verification(state):
+        return None
+
+    run_messages = _current_run_messages(state)
+    if any(isinstance(message, ToolMessage) for message in run_messages):
+        return None
+    return _last_answer_message(run_messages)
 
 
 def _verification_note(
@@ -132,7 +223,7 @@ def _verification_note(
     )
 
 
-def _guard_notes(state: AgentState) -> str:
+def _guard_notes(state: AgentState, *, verify_enabled: bool = True) -> str:
     notes = ""
     if state.get("contract_unknowns"):
         notes += "\n\n" + CONTRACT_CLARIFY_NOTE
@@ -149,6 +240,16 @@ def _guard_notes(state: AgentState) -> str:
     if not state.get("run_dirty") and len(state.get("plan") or []) > 1:
         notes += "\n\n" + NO_CHANGES_NOTE
 
+    # 多步任务的早期实现步会跳过验证；若 replan 砍掉剩余步骤、或最后一步
+    # 没有新改动，整轮可能从未跑过验证，而 verification 为空不会触发
+    # “验证失败”提示。这里用运行级 run_dirty 补上确定性护栏。
+    if state.get("run_dirty") and not _last_verification(state):
+        notes += "\n\n" + (
+            VERIFICATION_MISSING_NOTE
+            if verify_enabled
+            else VERIFICATION_DISABLED_NOTE
+        )
+
     if state.get("steering_aborted"):
         notes += "\n\n" + ABORTED_NOTE
     elif state.get("steering_cancelled"):
@@ -163,24 +264,72 @@ def _guard_notes(state: AgentState) -> str:
     return notes
 
 
-def _respond_system(state: AgentState, deps: _RespondDeps) -> str:
-    system = RESPOND_PROMPT + format_memory_note(state.get("memories"))
+def _is_task_mode(state: AgentState) -> bool:
+    """收尾该用工程任务模板还是问答模板。
+
+    有实际改动、有实现步、有失败/取消/契约待澄清 —— 用户要看的是
+    「做了什么、证据、怎么验证」；其余运行按问答处理，避免把完整答案
+    压成执行摘要。
+    """
+    if state.get("dirty") or state.get("run_dirty"):
+        return True
+    if IMPLEMENT in (state.get("plan_kinds") or []):
+        return True
+    verification = _last_verification(state)
+    if str(verification.get("status") or "") in {"failed", "error"}:
+        return True
+    if str((state.get("review") or {}).get("status") or "") == "blocked":
+        return True
+    if state.get("budget_exhausted"):
+        return True
+    if state.get("steering_cancelled") or state.get("steering_aborted"):
+        return True
+    if state.get("contract_unknowns") or state.get("plan_review_failed"):
+        return True
+    return False
+
+
+def _respond_prompt(
+    state: AgentState,
+    deps: _RespondDeps,
+    constraints: Any | None = None,
+) -> tuple[str, str]:
+    if _is_task_mode(state):
+        base, instruction = RESPOND_TASK_PROMPT, RESPOND_TASK_INSTRUCTION
+    else:
+        base, instruction = RESPOND_ANSWER_PROMPT, RESPOND_ANSWER_INSTRUCTION
+    base = base.format(
+        format_note=(
+            RICH_TEXT_FORMAT_NOTE if deps.rich_text else PLAIN_TEXT_FORMAT_NOTE
+        )
+    )
+    # 把硬约束放进第一次请求，避免先生成一版不合规的答案再扩写。
+    if constraints is not None and constraints.active:
+        instruction += (
+            f"\n\n硬性格式要求：{constraints.describe()}。"
+            "必须直接满足；不要用元叙述或重复来凑字数。"
+        )
+
+    # 长期记忆只在 planner / 首次 act 注入；收尾阶段依赖对话与证据，
+    # 不再重复携带同一批事实。
+    system = base
     verification = _last_verification(state)
     system += _verification_note(
         verification, state, deps.max_repair_rounds
     )
-    system += _guard_notes(state)
-    return system
+    system += _guard_notes(state, verify_enabled=deps.verify_enabled)
+    return system, instruction
 
 
 async def _invoke_model(
+    model: BaseChatModel,
     messages: list[Any],
     config: RunnableConfig,
     deps: _RespondDeps,
     retry_events: list[dict[str, Any]],
 ) -> Any:
-    return await retry_async(
-        lambda: deps.llm.ainvoke(messages, config),
+    answer = await retry_async(
+        lambda: model.ainvoke(messages, config),
         attempts=deps.retry_attempts,
         base_delay=deps.retry_base_delay,
         max_delay=deps.retry_max_delay,
@@ -188,13 +337,17 @@ async def _invoke_model(
         on_retry=retry_events.append,
         label="respond",
     )
+    observe_usage(messages, getattr(answer, "usage_metadata", None))
+    return answer
 
 
 async def _invoke_tighter(
     state: AgentState,
     config: RunnableConfig,
     deps: _RespondDeps,
+    model: BaseChatModel,
     system: str,
+    instruction: str,
     retry_events: list[dict[str, Any]],
 ) -> tuple[Any, Any]:
     tighter = tighter_budget(deps.budget)
@@ -204,9 +357,11 @@ async def _invoke_tighter(
     messages = [
         SystemMessage(content=system),
         *tighter_history,
-        HumanMessage(content=RESPOND_INSTRUCTION),
+        HumanMessage(content=instruction),
     ]
-    answer = await _invoke_model(messages, config, deps, retry_events)
+    answer = await _invoke_model(
+        model, messages, config, deps, retry_events
+    )
     return answer, tighter_report
 
 
@@ -217,7 +372,11 @@ def _append_note(answer: Any, note: str) -> Any:
 
 
 def _apply_deterministic_notes(
-    answer: Any, verification: dict[str, Any], state: AgentState
+    answer: Any,
+    verification: dict[str, Any],
+    state: AgentState,
+    *,
+    verify_enabled: bool = True,
 ) -> Any:
     # 确定性护栏：模型可能忽略提示，仍然声称成功。验证失败是事实，
     # 直接追加到用户可见的答复里，不依赖模型自觉。
@@ -237,6 +396,17 @@ def _apply_deterministic_notes(
             + "。这不代表验证通过，以上答复不能视为任务已完成。）"
         )
         answer = _append_note(answer, note)
+
+    # 有改动却整轮没有验证结论：不能只靠模型自觉说“测过了”。
+    if state.get("run_dirty") and not verification:
+        answer = _append_note(
+            answer,
+            (
+                VERIFICATION_MISSING_SUFFIX
+                if verify_enabled
+                else VERIFICATION_DISABLED_SUFFIX
+            ),
+        )
 
     # 取消/中止是用户可见的事实，同样不能只靠模型自觉。
     if state.get("steering_aborted"):
@@ -267,33 +437,157 @@ def _apply_deterministic_notes(
             "\n\n（系统提示：计划评审未通过，任务尚未执行：\n"
             f"{listed}\n）",
         )
-    return answer
+    # 零模型成本的 grounding：答复里引用的路径/任务若在本轮证据里找不到，
+    # 就在末尾明确标注“未验证”，不删改原文。
+    note = grounding_note(text_of(answer), state)
+    return _append_note(answer, note) if note else answer
+
+
+def _merge_usage(*messages: Any) -> dict[str, int] | None:
+    total = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    found = False
+    for message in messages:
+        meta = getattr(message, "usage_metadata", None) or {}
+        if not meta:
+            continue
+        found = True
+        for key in total:
+            total[key] += int(meta.get(key) or 0)
+    return total if found else None
+
+
+def _needs_expansion(answer: Any, constraints: AnswerConstraints) -> bool:
+    return constraints.active and not constraints_met(
+        text_of(answer), constraints
+    )
+
+
+async def _expand_answer(
+    state: AgentState,
+    config: RunnableConfig,
+    deps: _RespondDeps,
+    model: BaseChatModel,
+    draft: Any,
+    constraints: AnswerConstraints,
+    retry_events: list[dict[str, Any]],
+) -> Any | None:
+    """按硬约束做**一次**有界扩写；失败时保留草稿。"""
+    history_source = list(state["messages"])
+    if not history_source or history_source[-1] is not draft:
+        history_source.append(draft)
+    history, _ = trim_messages(history_source, deps.budget)
+    messages = [
+        SystemMessage(
+            content=RESPOND_EXPAND_PROMPT.format(
+                requirements=constraints.describe()
+            )
+        ),
+        *history,
+        HumanMessage(content=RESPOND_EXPAND_INSTRUCTION),
+    ]
+    try:
+        return await _invoke_model(
+            model, messages, config, deps, retry_events
+        )
+    except Exception:  # noqa: BLE001 - 扩写是增强，失败保留原答案
+        return None
 
 
 async def _respond_impl(
     state: AgentState, config: RunnableConfig, deps: _RespondDeps
 ) -> dict[str, Any]:
-    system = _respond_system(state, deps)
-    retry_events: list[dict[str, Any]] = []
+    task_mode = _is_task_mode(state)
+    constraints = (
+        AnswerConstraints()
+        if task_mode
+        else parse_answer_constraints(request_text(state))
+    )
+    # 配置了问答专用模型时，纯问答也走一次收尾生成，让更强的模型有机会
+    # 重写 act 的草稿；代价是额外一次调用。
+    answer_model = None if task_mode else deps.answer_llm
+    model = answer_model or deps.llm
+
+    # 纯问答的答案是 act 当场生成的，再让模型「总结」一次只会得到摘要。
+    pure_answer = _pure_chat_answer(state)
+    if pure_answer is not None and answer_model is None:
+        verification = _last_verification(state)
+        retry_events: list[dict[str, Any]] = []
+        if constraints_met(text_of(pure_answer), constraints):
+            answer = _apply_deterministic_notes(
+                pure_answer,
+                verification,
+                state,
+                verify_enabled=deps.verify_enabled,
+            )
+            # act 的用量已经计过一次；透传的是同一条消息，不能重复计费。
+            answer = answer.model_copy(update={"usage_metadata": None})
+            return {
+                "messages": [answer],
+                "run_status": "finished",
+                "transient_retries": 0,
+            }
+
+        expanded = await _expand_answer(
+            state, config, deps, model, pure_answer, constraints, retry_events
+        )
+        answer = expanded or pure_answer
+        answer = _apply_deterministic_notes(
+            answer,
+            verification,
+            state,
+            verify_enabled=deps.verify_enabled,
+        )
+        # 草稿的用量已经计过；只上报扩写那一次。
+        answer = answer.model_copy(
+            update={
+                "usage_metadata": (
+                    getattr(expanded, "usage_metadata", None)
+                    if expanded is not None
+                    else None
+                )
+            }
+        )
+        return {
+            "messages": [answer],
+            "run_status": "finished",
+            "transient_retries": len(retry_events),
+        }
+
+    system, instruction = _respond_prompt(state, deps, constraints)
+    retry_events = []
     verification = _last_verification(state)
     history, trim_report = trim_messages(state["messages"], deps.budget)
     messages = [
         SystemMessage(content=system),
         *history,
-        HumanMessage(content=RESPOND_INSTRUCTION),
+        HumanMessage(content=instruction),
     ]
     try:
         answer = await _invoke_model(
-            messages, config, deps, retry_events
+            model, messages, config, deps, retry_events
         )
     except Exception as exc:  # noqa: BLE001
         if not is_context_length_error(exc):
             raise
         answer, trim_report = await _invoke_tighter(
-            state, config, deps, system, retry_events
+            state, config, deps, model, system, instruction, retry_events
         )
 
-    answer = _apply_deterministic_notes(answer, verification, state)
+    if not task_mode and _needs_expansion(answer, constraints):
+        expanded = await _expand_answer(
+            state, config, deps, model, answer, constraints, retry_events
+        )
+        if expanded is not None:
+            answer = expanded.model_copy(
+                update={"usage_metadata": _merge_usage(answer, expanded)}
+            )
+
+    answer = _apply_deterministic_notes(
+        answer,
+        verification,
+        state,
+        verify_enabled=deps.verify_enabled,
+    )
     return {
         "messages": [answer],
         "run_status": "finished",
@@ -306,6 +600,8 @@ async def _respond_impl(
                 "before_tokens": trim_report.before_tokens,
                 "after_tokens": trim_report.after_tokens,
                 "escalated": trim_report.escalated,
+                "budget_chars": deps.budget.max_chars,
+                "budget_tokens": deps.budget.max_tokens,
             },
             "node": "respond",
         },
@@ -315,8 +611,11 @@ async def _respond_impl(
 def make_respond_node(
     llm: BaseChatModel,
     *,
+    answer_llm: BaseChatModel | None = None,
     max_repair_rounds: int = 0,
     budget: ContextBudget | None = None,
+    rich_text: bool = False,
+    verify_enabled: bool = True,
     retry_attempts: int = 3,
     retry_base_delay: float = 1.0,
     retry_max_delay: float = 30.0,
@@ -324,8 +623,11 @@ def make_respond_node(
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
     deps = _RespondDeps(
         llm=llm,
+        answer_llm=answer_llm,
         max_repair_rounds=max_repair_rounds,
         budget=budget or ContextBudget(),
+        rich_text=rich_text,
+        verify_enabled=verify_enabled,
         retry_attempts=retry_attempts,
         retry_base_delay=retry_base_delay,
         retry_max_delay=retry_max_delay,

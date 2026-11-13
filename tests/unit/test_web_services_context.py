@@ -110,7 +110,9 @@ class _Store:
             "display_name": "web",
         }
 
-    def save_sessions(self, _tenant, sessions, _deleted) -> None:
+    def save_sessions(
+        self, _tenant, sessions, _deleted, owner=""
+    ) -> None:
         self.saved = sessions
 
 

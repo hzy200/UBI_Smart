@@ -16,7 +16,7 @@
 | 流水线 | `.github/workflows/` | [`../CI.md`](../CI.md) | GitHub Actions |
 
 - 事件类型：**34** 个
-- 配置项：**449** 个
+- 配置项：**451** 个
 - 静态分级工具：**35** 个（另有 `shell_exec` 按命令文本实时分类）
 
 重跑生成：`python scripts/gen_contracts.py`。

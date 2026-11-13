@@ -235,7 +235,8 @@
               x-text="historyMoreLabel"></button>
     </div>
     <div class="transcript" :class="transcriptClassValue" x-ref="transcript" role="log"
-         aria-live="off" :aria-busy="busy" aria-label="对话记录" @scroll="onTranscriptScroll">
+         aria-live="off" :aria-busy="busy" aria-label="对话记录"
+         @scroll="onTranscriptScroll" @wheel.passive="onTranscriptWheel">
       <div class="virtual-spacer" :style="virtualTopStyle"></div>
       <template x-for="m in virtualMessageResults" :key="m.id">
         <div class="msg" :class="m._renderClass" :data-message-id="m.id">
@@ -243,6 +244,9 @@
             <span class="msg-badge"
                   :class="m._badgeClass"
                   x-text="m._label"></span>
+            <span class="streaming-dots" x-show="m._streaming" aria-hidden="true">
+              <i></i><i></i><i></i>
+            </span>
             <button class="msg-copy" data-action="message" data-op="copy" :data-id="m.id" @click="onAction"
                     title="复制这条消息">复制</button>
             <button class="msg-copy" x-show="m._isUser"
@@ -284,7 +288,7 @@
               <div class="msg-body"
                    :class="m._answerClass"
                    x-html="m.html"></div>
-              <button class="msg-toggle" x-show="m._longAnswer"
+              <button class="msg-toggle" x-show="m._canToggle"
                       data-action="message" data-op="expand" :data-id="m.id" @click="onAction">
                 展开/收起
               </button>
@@ -364,8 +368,13 @@
     </div>
 
     <div class="splitter splitter-split" x-show="splitOpen" x-cloak
-         data-side="split" @pointerdown="onStartResize"
-         role="separator" aria-orientation="vertical" aria-label="调整分屏宽度"></div>
+         data-side="split" @pointerdown="onStartResize" @mousedown="onStartResize"
+         @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
+         tabindex="0"
+         title="拖动调整分屏宽度；双击重置；←/→ 微调（Shift 加速）"
+         role="separator" aria-orientation="vertical" aria-label="调整分屏宽度">
+      <span class="splitter-hit" aria-hidden="true"></span>
+    </div>
     <section class="split-pane" :class="splitPaneClass" x-show="splitOpen"
              @pointerdown="focusPaneSplit" @focusin="focusPaneSplit"
              aria-label="会话分屏">
@@ -426,5 +435,10 @@
   </main>
 
   <div class="splitter splitter-right" x-show="inspectorVisible"
-       data-side="inspector" @pointerdown="onStartResize"
-       role="separator" aria-orientation="vertical" aria-label="调整检查器宽度"></div>
+       data-side="inspector" @pointerdown="onStartResize" @mousedown="onStartResize"
+       @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
+       tabindex="0"
+       title="拖动调整检查器宽度；双击重置；←/→ 微调（Shift 加速）"
+       role="separator" aria-orientation="vertical" aria-label="调整检查器宽度">
+    <span class="splitter-hit" aria-hidden="true"></span>
+  </div>

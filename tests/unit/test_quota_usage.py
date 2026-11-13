@@ -9,12 +9,25 @@ from unittest.mock import Mock
 import pytest
 
 from ubismart.control.store import ControlStore, QuotaExceeded
+from ubismart.control.write_guard import confirmed_writes
 
 DAY = "2026-10-28"
 
 
 def _store(tmp_path: Path) -> ControlStore:
     return ControlStore(f"sqlite:///{tmp_path / 'control.db'}")
+
+
+def _confirmed(fn):  # noqa: ANN001, ANN202
+    """线程池不会自动继承 contextvars，测试里显式补确认上下文。"""
+
+    def wrapped(*args, **kwargs):  # noqa: ANN002, ANN003
+        with confirmed_writes(
+            actor="test", action="concurrency", source="test"
+        ):
+            return fn(*args, **kwargs)
+
+    return wrapped
 
 
 def _record(
@@ -243,7 +256,7 @@ def test_concurrent_reservations_do_not_oversubscribe(tmp_path) -> None:
             return 0
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        values = list(pool.map(reserve, range(2)))
+        values = list(pool.map(_confirmed(reserve), range(2)))
     assert sorted(values) == [0, 60]
     assert (
         store.get_usage_day("default", "alice", DAY)["reserved_tokens"]
@@ -267,7 +280,9 @@ def test_concurrent_settle_releases_once(tmp_path) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(
             pool.map(
-                lambda _index: store.settle_quota(reservation["id"]),
+                _confirmed(
+                    lambda _index: store.settle_quota(reservation["id"])
+                ),
                 range(2),
             )
         )
@@ -291,8 +306,10 @@ def test_concurrent_expired_purge_reclaims_once(tmp_path) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         counts = list(
             pool.map(
-                lambda _index: store.purge_expired_reservations(
-                    "9999-12-31T23:59:59+00:00"
+                _confirmed(
+                    lambda _index: store.purge_expired_reservations(
+                        "9999-12-31T23:59:59+00:00"
+                    )
                 ),
                 range(2),
             )
@@ -324,7 +341,7 @@ def test_concurrent_check_only_reservations_do_not_race(tmp_path) -> None:
             failures.append(exc)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(check, range(4)))
+        list(pool.map(_confirmed(check), range(4)))
     assert failures == []
     assert (
         store.get_usage_day("default", "alice", DAY)["reserved_tokens"]
@@ -353,7 +370,7 @@ def test_concurrent_usage_updates_are_not_lost(tmp_path) -> None:
         )
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(add, range(8)))
+        list(pool.map(_confirmed(add), range(8)))
     usage = store.get_usage_day("default", "alice", DAY)
     assert usage["tokens"] == 80
     assert usage["runs"] == 8
@@ -399,8 +416,11 @@ def test_concurrent_first_cursor_insert_does_not_double_count(
 
     def write(store, record) -> None:  # noqa: ANN001
         try:
-            barrier.wait(timeout=5)
-            store.record_usage("default", "alice", [record])
+            with confirmed_writes(
+                actor="test", action="concurrency", source="test"
+            ):
+                barrier.wait(timeout=5)
+                store.record_usage("default", "alice", [record])
         except BaseException as exc:  # noqa: BLE001 - 失败也要收集，不能挂死
             errors.append(exc)
 

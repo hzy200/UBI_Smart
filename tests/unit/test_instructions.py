@@ -117,3 +117,40 @@ def test_load_merges_files_with_headers(monkeypatch) -> None:
 def test_no_instruction_files_returns_empty(monkeypatch) -> None:
     _patch(monkeypatch, _Fs({}))
     assert instructions.load_project_instructions(object(), "/work") == ""
+
+
+def test_filtered_instructions_keep_root_and_ancestors(monkeypatch) -> None:
+    _patch(
+        monkeypatch,
+        _Fs(
+            {
+                "AGENTS.md": "根规则",
+                "src/AGENTS.md": "src规则",
+                "src/graph/AGENTS.md": "graph规则",
+                "docs/AGENTS.md": "docs规则",
+            }
+        ),
+    )
+
+    text = instructions.load_project_instructions(
+        object(), "/work", paths=["src/graph/act.py"]
+    )
+
+    assert "根规则" in text
+    assert "src规则" in text
+    assert "graph规则" in text
+    assert "docs规则" not in text
+
+
+def test_filtered_instructions_without_paths_keep_root_only(monkeypatch) -> None:
+    _patch(
+        monkeypatch,
+        _Fs({"AGENTS.md": "根规则", "src/AGENTS.md": "src规则"}),
+    )
+
+    text = instructions.load_project_instructions(
+        object(), "/work", paths=[]
+    )
+
+    assert "根规则" in text
+    assert "src规则" not in text

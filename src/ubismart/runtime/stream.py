@@ -33,7 +33,10 @@ from ubismart.events import (
 from ubismart.graph.build import estimate_recursion_limit
 from ubismart.llm.billing import fetch_billing
 from ubismart.llm.ratelimit import GLOBAL_LIMITER
-from ubismart.platform.observability import ensure_event_loop_lag_watchdog
+from ubismart.platform.observability import (
+    ensure_event_loop_lag_watchdog,
+    note_silent_failure,
+)
 from ubismart.protocol.messages import unanswered_tool_calls
 from ubismart.runtime.cards import CardProjector
 from ubismart.session.regression import record_trajectory
@@ -441,7 +444,40 @@ class StreamMixin:
         # tool_calls 恢复调用参数，否则恢复后的审计会丢掉 L2/L3 的参数。
         # 同进程 resume 时 pending 已有记录，这里不会重复补发。
         prior = await self._prior_state(thread_id)
-        for call in unanswered_tool_calls(prior.get("messages") or []):
+        if not progress:
+            # 进程重启：实例级 progress 已丢失。从 checkpoint 恢复用户可见
+            # 进度，否则恢复后的 StepStarted 会没有文案/总数，挂起步骤也
+            # 少一个配对事件。
+            restored_plan = [s for s in (prior.get("plan") or []) if s]
+            if restored_plan:
+                progress["plan"] = restored_plan
+                progress["plan_kinds"] = [
+                    str(kind) for kind in (prior.get("plan_kinds") or [])
+                ]
+            progress["step_idx"] = int(prior.get("step_idx", 0) or 0)
+            verification = prior.get("last_verification") or {}
+            if isinstance(verification, dict):
+                progress["last_verification"] = dict(verification)
+            deadline_at = float(prior.get("run_deadline_at") or 0.0)
+            if deadline_at > 0:
+                checkpoint_ts = float(
+                    prior.get("__checkpoint_ts__") or 0.0
+                )
+                suspended = (
+                    max(0.0, time.time() - checkpoint_ts)
+                    if checkpoint_ts > 0
+                    else 0.0
+                )
+                # 审批/暂停等待不计入总时限：把挂起时长补回 deadline。
+                remaining = max(
+                    0.0, deadline_at + suspended - time.time()
+                )
+                progress["deadline_at"] = time.monotonic() + remaining
+        unanswered = unanswered_tool_calls(prior.get("messages") or [])
+        if not progress.get("step_open") and unanswered:
+            # 挂起在工具调用上：恢复后要给这一步补一个 StepFinished。
+            progress["step_open"] = True
+        for call in unanswered:
             call_id = str(call.get("id", ""))
             if not call_id or call_id in pending:
                 continue
@@ -587,16 +623,23 @@ class StreamMixin:
         if not kinds:
             return
         target = Path(self.settings.resolved_audit_dir) / "regression.jsonl"
-        for item in kinds:
-            await asyncio.to_thread(
-                record_trajectory,
-                target,
-                kind=item,
-                thread_id=ctx.thread_id,
-                reason=reason
-                or str(metrics.get("budget_abort", {}).get("reason", "")),
-                metrics=metrics,
-            )
+        try:
+            for item in kinds:
+                await asyncio.to_thread(
+                    record_trajectory,
+                    target,
+                    kind=item,
+                    thread_id=ctx.thread_id,
+                    reason=reason
+                    or str(
+                        metrics.get("budget_abort", {}).get("reason", "")
+                    ),
+                    metrics=metrics,
+                )
+        except Exception:  # noqa: BLE001 - 观测失败不能影响本轮终态
+            # 该调用发生在 RunFinished 之后；如果再抛，前端会先收到完成、
+            # 再收到 RunFailed，形成双终态。
+            note_silent_failure("regression_capture")
 
     async def _drive_with_cards(
         self,
@@ -742,11 +785,15 @@ class StreamMixin:
             return
 
         if loop_state.interrupted:
-            # 图已挂起：不发 RunFinished，让前端明确知道要 resume 而不是收工
+            # 图已挂起：不发 RunFinished，让前端明确知道要 resume 而不是收工。
+            # 记录挂起时刻；resume 时把这段等待从总时限中扣除。
+            ctx.progress["suspended_monotonic"] = time.monotonic()
             return
 
         # rollback(n)：图已在边界停止；现在才回退，避免在流式执行中改
-        # checkpoint。回退后由用户/前端调用 resume_steering 继续。
+        # checkpoint。回退是**终态**：收尾会清掉暂停标记，而回退点并不是
+        # interrupt，`Command(resume=...)` 无法从那里继续。要接着做，应当
+        # 发起一次新的运行（历史与回退点都保留，可据此分叉）。
         rollback_steps = int(ctx.progress.pop("rollback_steps", 0) or 0)
         if rollback_steps > 0:
             try:
@@ -761,12 +808,30 @@ class StreamMixin:
                 detail=(
                     f"已回退 {rollback_steps} 个检查点"
                     + (f"（{checkpoint_id}）" if checkpoint_id else "")
-                    + "；可 resume 继续"
+                    + "；本次运行已结束，历史与回退点均保留。"
+                    "如需继续，请发起新的运行。"
                 ),
             )
 
-        async for event in self._finish_events(ctx, run_started_at):
-            for card in projector.observe(event):
-                yield card
-            yield event
+        try:
+            async for event in self._finish_events(ctx, run_started_at):
+                for card in projector.observe(event):
+                    yield card
+                yield event
+        except Exception as exc:  # noqa: BLE001 - 收尾刷盘失败也要事件化
+            # flush 在 `_finish_events` 的首个 yield 之前，因此这里不会重复
+            # 发 StepFinished/CostReport/RunFinished。
+            async for event in self._error_events(
+                ctx,
+                exc,
+                deadline_at=deadline_at,
+                deadline_seconds=deadline_seconds,
+            ):
+                for card in projector.observe(event):
+                    yield card
+                yield event
+            await self._capture_regression(
+                ctx, kind="run_failed", reason=str(exc)
+            )
+            return
         await self._capture_regression(ctx)

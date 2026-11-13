@@ -137,7 +137,8 @@ def _build_code_index(
 ) -> tuple[Any, dict[str, Any]]:
     if not python_sources:
         return None, {}
-    if deep and bool(getattr(settings, "arch_incremental_index", True)):
+    if bool(getattr(settings, "arch_incremental_index", True)):
+        # 非 deep 也复用内容哈希缓存：repo map 的 AST 解析没必要每次重做。
         cache = IndexCache.from_settings(settings, root)
         return build_index_incremental(python_sources, cache)
     return build_index(python_sources), {}
@@ -302,21 +303,24 @@ def _survey_script(thread: str) -> str:
     )
     # 一次 wsl.exe 拿完顶层目录/文件与 git 状态；原先这里是 6 次进程启动，
     # 4 个 worker 并发时这部分开销会被放大。
+    # 文档与图片共用一次全树遍历，再分别过滤：两次 find 会把同一棵树走两遍。
     return f"""\
 echo "AGENT_DIRS"
 find . -maxdepth 1 -mindepth 1 -type d -not -name '.*' | sort | head -20
 echo "AGENT_FILES"
 find . -maxdepth 1 -mindepth 1 -type f -not -name '.*' | sort | head -20
-echo "AGENT_DOCUMENTS"
+media=$(mktemp)
 find . -maxdepth 5 -type f \\( -iname '*.pdf' -o -iname '*.docx' \\
-  -o -iname '*.xlsx' -o -iname '*.xls' -o -iname '*.pptx' \\) \\
+  -o -iname '*.xlsx' -o -iname '*.xls' -o -iname '*.pptx' \\
+  -o -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \\
+  -o -iname '*.webp' -o -iname '*.gif' -o -iname '*.bmp' \\) \\
   -not -path './.agent/*' -not -path './.git/*' -not -path './node_modules/*' \\
-  | sort | head -50
+  | head -20000 > "$media"
+echo "AGENT_DOCUMENTS"
+grep -Ei '\\.(pdf|docx|xlsx|xls|pptx)$' "$media" | sort | head -50
 echo "AGENT_IMAGES"
-find . -maxdepth 5 -type f \\( -iname '*.png' -o -iname '*.jpg' \\
-  -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' -o -iname '*.bmp' \\) \\
-  -not -path './.agent/*' -not -path './.git/*' -not -path './node_modules/*' \\
-  | sort | head -50
+grep -Ei '\\.(png|jpg|jpeg|webp|gif|bmp)$' "$media" | sort | head -50
+rm -f "$media"
 echo "AGENT_UPLOADS"
 {upload_scan}
 echo "AGENT_GIT"
@@ -458,7 +462,10 @@ def make_survey_node(
         except Exception:  # noqa: BLE001 - survey 失败不能拖垮 run
             pass
 
-        test_command = _detect_test_command(sandbox, root)
+        # 调用方若已在画像里给出测试命令就复用，避免重复探测。
+        test_command = str(summary.get("test_command") or "").strip()
+        if not test_command:
+            test_command = _detect_test_command(sandbox, root)
 
         summary["top_dirs"] = top_entries["dirs"]
         summary["top_files"] = top_entries["files"]

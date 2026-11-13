@@ -14,6 +14,7 @@ from collections import deque
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ubismart.control.write_guard import confirmed_writes
 from ubismart.platform.request_context import (
     REQUEST_ID_HEADER,
     reset_request_id,
@@ -116,6 +117,31 @@ class RequestIdMiddleware:
                     (time.monotonic() - started) * 1000,
                 )
             reset_request_id(token)
+
+
+class ControlWriteConfirmationMiddleware:
+    """为每个 HTTP 请求建立控制面写入确认上下文。
+
+    HTTP 请求本身就是已认证用户（或登录表单）的主动动作；认证、CSRF、
+    角色校验仍在路由层完成。由请求派生的后台任务通过 contextvars 继承
+    该确认；启动任务/定时器没有这个上下文，写入会失败。
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get("method") or "").upper()
+        path = str(scope.get("path") or "")
+        with confirmed_writes(
+            actor="http",
+            action=f"{method} {path}",
+            source="http",
+        ):
+            await self.app(scope, receive, send)
 
 
 class HttpMetricsMiddleware:

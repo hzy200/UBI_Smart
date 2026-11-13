@@ -7,10 +7,14 @@
 - 失败任务在额度内带上下文重试，额度用尽立即阻塞下游；
 - worker 提议的只读任务在完成点即时校验并加入队列。
 
-checkpoint/干预仍然通过**边界**实现：scheduler 运行到队列暂空或完成数达到
-`orchestrator_checkpoint_every` 时，先 drain 在飞任务再返回；随后由
-`steering_dispatch` 节点消费 pause/add/replan/cancel。这样不会在节点中途
-`interrupt()` 而丢掉未提交的 worker 结果。
+checkpoint/干预仍然通过**边界**实现，但边界本身不再停止派发：完成数达到
+`orchestrator_checkpoint_every` 或 document 完成点时，scheduler 检查 steering
+队列；只有存在待消费指令（pause/add/replan/cancel/...）时才停止新派发、
+drain 在飞任务并返回，由 `steering_dispatch` 消费。这样既能在节点中途
+`interrupt()` 时保留 worker 结果，又不会为每个边界空等整批任务。
+
+取舍：不在每个边界返回会让 LangGraph 的节点级 checkpoint 变稀；崩溃恢复
+依赖 worker journal（只读结果）与阶段控制检查点，换来宽 DAG 的吞吐。
 
 本模块只负责**装配**节点；任务图上的纯判断（依赖是否满足、重试上下文、
 失败兜底结果）在 `scheduler_plan.py`，运行态在 `scheduler_run.py` —— 这样

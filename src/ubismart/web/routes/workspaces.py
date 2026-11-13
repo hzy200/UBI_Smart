@@ -579,9 +579,7 @@ def register_workspace_registry_routes(
             )
             if current.get("status") == "provisioning":
                 store.set_status(workspace_id, "active")
-            await _prune_workspace(
-                deps, user, store.require(workspace_id)
-            )
+            # 保留期清理必须人工确认：不再在导入完成后自动删旧 revision。
         elif status in {"failed", "cancelled"} and current:
             if current.get("status") == "provisioning":
                 store.set_status(workspace_id, "failed")
@@ -765,11 +763,7 @@ def register_workspace_registry_routes(
             )
             if current.get("status") == "provisioning":
                 store.set_status(workspace_id, "active")
-            pruned = await _prune_workspace(
-                deps, user, store.require(workspace_id)
-            )
-            if pruned:
-                result = {**result, "pruned": pruned}
+            # 保留期清理必须人工确认：不再在上传完成后自动删旧 revision。
         elif status in {"failed", "cancelled"} and current:
             if current.get("status") == "provisioning":
                 store.set_status(workspace_id, "failed")

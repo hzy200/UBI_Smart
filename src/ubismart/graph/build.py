@@ -26,6 +26,8 @@ advance 步进，respond 收尾。
 from __future__ import annotations
 
 import math
+import posixpath
+import re
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +85,7 @@ from ubismart.graph.routing import (
 from ubismart.graph.state import AgentState
 from ubismart.identity.access import ACCESS_READ_ONLY
 from ubismart.knowledge.store import KnowledgeStore
+from ubismart.llm.context import context_budget_for
 from ubismart.llm.deepseek import build_llm
 from ubismart.memory.longterm import (
     resolve_global_memory_root,
@@ -224,6 +227,7 @@ def build_graph(
     allow_write: bool = False,
     policy: SessionPolicy | None = None,
     sandbox: Any | None = None,
+    library_sandbox: Any | None = None,
     steering: SteeringController | None = None,
     governor: ConcurrencyGovernor | None = None,
     model_override: str = "",
@@ -234,6 +238,7 @@ def build_graph(
     host_fs: Any | None = None,
     host_snapshots: Any | None = None,
     host_exec: Any | None = None,
+    rich_text: bool = False,
 ):
     # 一次运行只该有一份沙箱：环境探测（$HOME、bwrap、rg）的结果缓存在**实例**上，
     # 各建一份就等于各探一遍 —— 曾经这里是 runtime / build_tools / verify 三份，
@@ -273,6 +278,8 @@ def build_graph(
         allow_write=allow_write,
         allow_execution=policy.access_mode != ACCESS_READ_ONLY,
         sandbox=sandbox,
+        # 资料库固定在 WSL；host 工作区的执行代理不能用来读它。
+        library_sandbox=library_sandbox,
         read_cache=read_cache,
         file_access=file_access,
         host_mode=host_mode,
@@ -298,6 +305,23 @@ def build_graph(
         governor=governor,
         secret_store=secret_store,
     )
+    # 问答收尾专用模型。会话显式选了模型时以会话为准；与主模型相同时复用 llm。
+    answer_llm = None
+    if (
+        not model_override
+        and settings.answer_model
+        and settings.answer_model != settings.deepseek_model
+    ):
+        answer_llm = build_llm(
+            settings,
+            streaming=True,
+            model_override=settings.answer_model,
+            provider_name=provider_name,
+            task_type="agent",
+            required_capabilities=("chat",),
+            governor=governor,
+            secret_store=secret_store,
+        )
     # 模型分层：explore/review/implement worker 可独立使用更便宜的模型；
     # 空串表示沿用主模型。
     worker_llm = llm
@@ -401,10 +425,11 @@ def build_graph(
         implement_runner = make_implement_runner(
             llm=implement_llm, sandbox=sandbox, root=root, settings=settings
         )
-        if settings.orchestrator_implement_model:
-            implement_fallback_runner = make_implement_runner(
-                llm=llm, sandbox=sandbox, root=root, settings=settings
-            )
+        # 首轮高风险 implement 也要能升级到主模型；fallback 复用同一个 llm
+        # 对象，不会多建客户端。
+        implement_fallback_runner = make_implement_runner(
+            llm=llm, sandbox=sandbox, root=root, settings=settings
+        )
     patch_reviewer = (
         make_patch_reviewer(review_llm, settings)
         if (
@@ -493,6 +518,7 @@ def build_graph(
             retry_base_delay=settings.retry_base_delay_s,
             retry_max_delay=settings.retry_max_delay_s,
             retry_max_total_wait=settings.retry_max_total_wait_s,
+            context_budget=context_budget_for(settings, "planner"),
         ),
     )
     graph.add_node(PLAN_PREVIEW, _plan_preview_node)
@@ -503,9 +529,10 @@ def build_graph(
             max_tool_rounds=settings.max_tool_rounds,
             allow_write=allow_write,
             max_repair_rounds=settings.max_repair_rounds,
-            budget=settings.context_budget,
+            budget=context_budget_for(settings, "act"),
             delegate_enabled=settings.explore_enabled,
             forced_llm=llm_forced,
+            rich_text=rich_text,
             retry_attempts=settings.retry_attempts,
             retry_base_delay=settings.retry_base_delay_s,
             retry_max_delay=settings.retry_max_delay_s,
@@ -513,6 +540,27 @@ def build_graph(
         ),
     )
     graph.add_node(APPROVE, make_approval_gate_node(policy))
+    tool_artifact_fs = SandboxFs(sandbox, root)
+
+    def _write_tool_artifact(
+        thread_id: str, call_id: str, text: str
+    ) -> str:
+        safe_thread = re.sub(
+            r"[^A-Za-z0-9_.-]", "_", thread_id or "run"
+        )[:60]
+        safe_call = re.sub(
+            r"[^A-Za-z0-9_.-]", "_", call_id or "call"
+        )[:60]
+        rel = posixpath.join(
+            ".agent",
+            "artifacts",
+            "tool-results",
+            safe_thread,
+            f"{safe_call}.txt",
+        )
+        tool_artifact_fs.write_text(posixpath.join(root, rel), text)
+        return rel
+
     graph.add_node(
         TOOLS,
         make_tools_node(
@@ -523,6 +571,7 @@ def build_graph(
             max_concurrent_tools=settings.max_concurrent_tools,
             journal=journal,
             governor=governor,
+            artifact_writer=_write_tool_artifact,
         ),
     )
     graph.add_node(VERIFY, make_verify_node(sandbox, root))
@@ -543,8 +592,11 @@ def build_graph(
         "respond",
         make_respond_node(
             llm,
+            answer_llm=answer_llm,
             max_repair_rounds=settings.max_repair_rounds,
-            budget=settings.context_budget,
+            budget=context_budget_for(settings, "respond"),
+            rich_text=rich_text,
+            verify_enabled=settings.verify_enabled,
             retry_attempts=settings.retry_attempts,
             retry_base_delay=settings.retry_base_delay_s,
             retry_max_delay=settings.retry_max_delay_s,

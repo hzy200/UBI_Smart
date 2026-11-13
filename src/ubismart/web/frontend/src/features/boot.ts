@@ -63,6 +63,14 @@ export const bootMixin = {
       this.desktopAvailable = true;
       this.applyDesktopShell();
       void this.syncDesktopWindowState();
+      // 桥接晚于 Alpine 注入时，项目列表此时才能拿到本机工作区路径。
+      void this.loadProjects().then(() => {
+        const project = this.selectedProject();
+        if (project && project.kind === 'host' && project.host_path) {
+          this.workspace = project.host_path;
+          this.workspaceInput = project.host_path;
+        }
+      });
       this.probeProject();
     });
     this.loadSettings();
@@ -88,6 +96,13 @@ export const bootMixin = {
     const register = () => {
       navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
         // 非 HTTPS、权限策略或浏览器不支持时静默降级。
+      });
+      // 新 SW 接管后自动刷新一次，避免“新 HTML + 旧 CSS/JS”的混合壳。
+      let reloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (reloading) return;
+        reloading = true;
+        location.reload();
       });
     };
     if (document.readyState === 'complete') register();
@@ -187,6 +202,7 @@ export const bootMixin = {
     // 健康检查可能探测外部模型服务，不能阻塞整个界面；
     // 本地能力/会话加载完成就先放行。
     await Promise.all([
+      this.loadMe(),
       this.loadCapabilities(),
       this.loadProviders(),
       this.loadSessions(),
@@ -195,6 +211,7 @@ export const bootMixin = {
     ]);
     this.ready = true;
     // 交互先放行；通知历史与推送在后台补齐，失败时退回本地通知。
+    if (this.capabilities.library_enabled) void this.loadLibrary();
     void this.loadServerNotifications();
     void this.connectNotificationStream();
     void this.setupPush();

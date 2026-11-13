@@ -106,6 +106,73 @@ def _active_window():
         return None
 
 
+def _window_handle(window) -> int | None:
+    try:
+        handle = getattr(getattr(window, "native", None), "Handle", None)
+        if handle is None:
+            return None
+        return int(handle.ToInt64())
+    except Exception:  # noqa: BLE001 - 原生句柄不可用时按无句柄处理
+        return None
+
+
+def _run_on_ui_thread(window, function):
+    """在 WinForms UI 线程执行对话框。
+
+    pywebview 6 的 js_api 回调运行在独立线程；WinForms 的文件对话框必须
+    在 UI 线程创建，否则会立刻返回 None（对话框不会显示）。
+    """
+    native = getattr(window, "native", None)
+    if native is None or not getattr(native, "InvokeRequired", False):
+        return function()
+    outcome: dict[str, object] = {}
+
+    def runner() -> None:
+        try:
+            outcome["value"] = function()
+        except Exception as exc:  # noqa: BLE001 - 抛回调用方
+            outcome["error"] = exc
+
+    import clr  # noqa: F401 - 确保 pythonnet 已初始化
+    from System import Action
+
+    native.Invoke(Action(runner))
+    error = outcome.get("error")
+    if error is not None:
+        raise error  # type: ignore[misc]
+    return outcome.get("value")
+
+
+def window_is_maximized(window) -> bool:
+    return _window_maximized(window)
+
+
+def apply_work_area_maximize(window) -> bool:
+    """让无边框窗口最大化时只占工作区，不遮住 Windows 任务栏。"""
+
+    def install() -> bool:
+        if os.name != "nt":
+            return False
+        native = getattr(window, "native", None)
+        handle = getattr(native, "Handle", None)
+        if native is None or handle is None:
+            return False
+        try:
+            import clr  # noqa: F401 - 确保 pythonnet 已初始化
+            from System.Windows.Forms import Screen
+
+            native.MaximizedBounds = Screen.FromHandle(handle).WorkingArea
+            return True
+        except Exception:  # noqa: BLE001 - 失败时保持 pywebview 默认行为
+            _LOG.exception("设置最大化工作区失败")
+            return False
+
+    try:
+        return bool(_run_on_ui_thread(window, install))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _window_maximized(window) -> bool:
     if sys.platform == "win32":
         try:
@@ -163,12 +230,39 @@ class DesktopApi:
             import webview
 
             window = webview.windows[0]
-            picked = window.create_file_dialog(webview.FileDialog.FOLDER)
+            picked = _run_on_ui_thread(
+                window,
+                lambda: window.create_file_dialog(webview.FileDialog.FOLDER),
+            )
             if picked:
                 return to_wsl_path(picked[0])
         except Exception:  # noqa: BLE001 - 对话框失败按“未选择”处理
-            pass
+            _LOG.exception("打开文件夹选择器失败")
         return ""
+
+    @_requires_trust(
+        lambda: {"ok": False, "roots": {}, "error": "当前页面来源不可信"}
+    )
+    def host_workspace_paths(self) -> dict:
+        """返回本机工作区 id → 绝对路径。
+
+        路径只保存在 A2L 的本地映射库里；A2 按设计不持有本机路径。
+        前端通过桌面桥拿到映射，用于在会话窗口显示当前文件夹。
+        """
+        try:
+            from ubismart.host_broker.store import (
+                WorkspaceRootStore,
+                default_store_path,
+            )
+
+            roots = WorkspaceRootStore(default_store_path()).load()
+        except Exception as exc:  # noqa: BLE001 - 读不到时只影响展示
+            return {
+                "ok": False,
+                "roots": {},
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        return {"ok": True, "roots": roots}
 
     @_requires_trust(_DENIED)
     def open_in_vscode(self, path: str) -> dict:
@@ -408,6 +502,37 @@ class DesktopApi:
         return {"ok": True}
 
     @_requires_trust(_DENIED)
+    def window_start_drag(self) -> dict:
+        """用原生标题栏拖动窗口。
+
+        前端自己发 mousedown 时调用；比 pywebview 的 JS move 更可靠——
+        后者在最大化窗口上不会产生移动，也无法触发 Windows 的贴边分屏。
+        """
+        if os.name != "nt":
+            return {"ok": False, "error": "仅 Windows 支持窗口拖动"}
+        window = _active_window()
+        if window is None:
+            return {"ok": False, "error": "窗口尚未就绪"}
+        hwnd = _window_handle(window)
+        if hwnd is None:
+            return {"ok": False, "error": "无法获取窗口句柄"}
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+
+            def drag() -> None:
+                # 必须和 WebView2 在同一个 UI 线程：ReleaseCapture 只能由
+                # 持有鼠标捕获的线程调用，否则原生拖动循环收不到鼠标事件。
+                user32.ReleaseCapture()
+                user32.SendMessageW(hwnd, 0x00A1, 0x0002, 0)
+
+            _run_on_ui_thread(window, drag)
+        except Exception as exc:  # noqa: BLE001 - 拖动失败要可读返回
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"ok": True}
+
+    @_requires_trust(_DENIED)
     def window_state(self) -> dict:
         """返回自绘标题栏需要的窗口状态。"""
         window = _active_window()
@@ -432,6 +557,7 @@ class DesktopApi:
         if maximized:
             window.restore()
         else:
+            apply_work_area_maximize(window)
             window.maximize()
         return {"ok": True, "maximized": not maximized}
 

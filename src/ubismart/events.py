@@ -341,7 +341,11 @@ class OrchestrationFinished(Event):
 
 
 class ContextTrimmed(Event):
-    """一次 act/respond 的上下文裁剪报告。"""
+    """一次 act/respond 的上下文裁剪报告。
+
+    即使没有发生裁剪也会发送：`after_chars` / `after_tokens` 是当前
+    上下文的实时大小，前端用它做占用监控。
+    """
 
     type: Literal["context_trimmed"] = "context_trimmed"
     node: str = ""
@@ -351,6 +355,11 @@ class ContextTrimmed(Event):
     before_tokens: int = 0
     after_tokens: int = 0
     escalated: bool = False
+    # 当前生效的裁剪预算（0 = 该维度不设限）。
+    budget_chars: int = 0
+    budget_tokens: int = 0
+    # provider 回报的本次输入 token（真实上下文长度）；0 = 未回报。
+    reported_tokens: int = 0
 
 
 class CostReport(Event):

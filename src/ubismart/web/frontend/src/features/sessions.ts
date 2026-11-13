@@ -15,6 +15,8 @@ import {
   writeCachedTranscript,
 } from '../state/history-cache';
 import {
+  contextUsageFromMessages,
+  relativeSessionTime,
   renderMarkdown,
 } from '../ui/format';
 import {
@@ -29,6 +31,8 @@ import { prependOlder } from '../ui/history';
 import { normalizeSessionImport } from '../ui/session-import';
 import {
   mergeSessionPayloads,
+  sessionCreateMissingProject,
+  sessionCreateProjectHint,
   sessionMetaText,
   sessionPayloadHasMore,
   sessionPreviewText,
@@ -152,6 +156,15 @@ export const sessionsMixin = {
     row._title = row.title || row.thread_id;
     row._preview = sessionPreviewText(row.last_message);
     row._meta = sessionMetaText(row);
+    row._relative = relativeSessionTime(
+      row.last_active || row.updated_at || row.created_at,
+    );
+    row._tooltip = [
+      row._title,
+      row._preview,
+      row._meta,
+      (row.tags || []).map((tag) => `#${tag}`).join(' '),
+    ].filter(Boolean).join('\n');
     row._pinLabel = row.pinned ? '取消置顶' : '置顶';
     row._archiveLabel = row.archived ? '取消归档' : '归档';
     row._unreadLabel = row.unread ? '标记已读' : '标记未读';
@@ -212,6 +225,8 @@ export const sessionsMixin = {
       this.applySessionPayload(data);
       this.sessionHasMore = sessionPayloadHasMore(active, archived);
       void writeCachedSessions(data);
+      // 登录前失败留下的横幅在登录后自动消失，不需要用户手动点“关闭”。
+      if (this._errorRetryKind === 'sessions') this.dismissError();
     } catch (e) {
       if (usedCache) this.toastMessage(`会话列表刷新失败：${e}`);
       else this.reportError(`无法读取会话：${e}`, 'sessions');
@@ -505,6 +520,13 @@ export const sessionsMixin = {
     );
   },
 
+  shortWorkspaceLabel(label) {
+    const text = String(label || '').trim();
+    const path = text.replace(/^WSL · /, '');
+    const parts = path.split('/').filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : text;
+  },
+
   sessionWorkspaceLabel(item) {
     const project = this.projects.find(
       (entry) => entry.workspace_id === item.workspace_id,
@@ -539,35 +561,80 @@ export const sessionsMixin = {
     filtered.forEach((row) => {
       row._groupLabel = this.sessionWorkspaceLabel(row);
     });
-    const recency = new Map<string, number>();
-    for (const row of filtered) {
-      const when = Date.parse(row.last_active || '') || 0;
-      recency.set(
-        row._groupLabel,
-        Math.max(recency.get(row._groupLabel) || 0, when),
-      );
+    const byRecency = (a, b) => String(b.last_active || '').localeCompare(
+      String(a.last_active || ''),
+    );
+    const pinned = filtered
+      .filter((row) => row.pinned)
+      .sort(byRecency);
+    const rest = filtered.filter((row) => !row.pinned);
+
+    const grouped = new Map<string, any[]>();
+    for (const row of rest) {
+      if (!grouped.has(row._groupLabel)) grouped.set(row._groupLabel, []);
+      grouped.get(row._groupLabel)!.push(row);
     }
-    const groups = [...recency.keys()].sort((a, b) => {
-      const diff = (recency.get(b) || 0) - (recency.get(a) || 0);
-      return diff !== 0 ? diff : a.localeCompare(b);
-    });
-    const rows = [];
-    for (const group of groups) {
-      const items = filtered
-        .filter((row) => row._groupLabel === group)
-        .sort((a, b) => {
-          const pin = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-          if (pin !== 0) return pin;
-          return String(b.last_active || '').localeCompare(
-            String(a.last_active || ''),
-          );
-        });
-      items.forEach((row, index) => {
-        row._showGroup = index === 0;
-        rows.push(row);
+    const workspaceGroups = [...grouped.entries()]
+      .map(([label, items]) => {
+        const sessions = items.sort(byRecency);
+        const key = `ws:${label}`;
+        const open = !this.sessionCollapsed[key];
+        return {
+          key,
+          _label: this.shortWorkspaceLabel(label),
+          _tooltip: label,
+          _icon: '#i-folder',
+          _count: sessions.length,
+          _open: open,
+          _chevron: open ? '▾' : '▸',
+          _latest: sessions[0] ? sessions[0]._relative : '',
+          _heading: '',
+          sessions,
+        };
+      })
+      .sort((a, b) => (
+        String(b.sessions[0]?.last_active || '').localeCompare(
+          String(a.sessions[0]?.last_active || ''),
+        )
+      ));
+
+    const groups = [];
+    if (pinned.length) {
+      const key = '__pinned__';
+      const open = !this.sessionCollapsed[key];
+      groups.push({
+        key,
+        _label: `${this.t('sidebar.pinned')} (${pinned.length})`,
+        _tooltip: this.t('sidebar.pinned'),
+        _icon: '#i-tasks',
+        _count: pinned.length,
+        _open: open,
+        _chevron: open ? '▾' : '▸',
+        _latest: pinned[0] ? pinned[0]._relative : '',
+        _heading: '',
+        sessions: pinned,
       });
     }
-    this.sessionRows = rows;
+    if (workspaceGroups.length) {
+      workspaceGroups[0]._heading =
+        `${this.t('sidebar.workspace')} (${workspaceGroups.length})`;
+      groups.push(...workspaceGroups);
+    }
+    this.sessionGroups = groups;
+    this.sessionRows = groups.flatMap((group) => group.sessions);
+  },
+
+  toggleSessionForm() {
+    this.sessionFormOpen = !this.sessionFormOpen;
+  },
+
+  toggleSessionGroup(key) {
+    if (!key) return;
+    this.sessionCollapsed = {
+      ...this.sessionCollapsed,
+      [key]: !this.sessionCollapsed[key],
+    };
+    this.filterSessions();
   },
 
   formatBytes(value) {
@@ -579,8 +646,14 @@ export const sessionsMixin = {
 
   async createSession() {
     const registry = Boolean(this.capabilities.workspace_registry);
-    if (registry && !this.projectId) {
-      this.toastMessage('请先选择或创建一个项目');
+    if (sessionCreateMissingProject(registry, this.projectId)) {
+      // 快捷按钮在没有项目时不能静默失败：展开设置并聚焦项目选择。
+      this.sessionFormOpen = true;
+      this.toastMessage(sessionCreateProjectHint(this.projects.length));
+      this.$nextTick(() => {
+        const select = document.querySelector('.session-form select');
+        if (select) select.focus();
+      });
       return undefined;
     }
     const body = {
@@ -603,7 +676,7 @@ export const sessionsMixin = {
     const project = this.selectedProject();
     // host 工作区没有 A2 侧路径，用项目名做可读标签。
     const label = data.workspace ||
-      (project ? (project.display_name || project.root_path) : '');
+      (project ? (project.host_path || project.display_name || project.root_path) : '');
     this.workspace = label;
     this.workspaceInput = label;
     this.accessMode = data.access_mode;
@@ -871,6 +944,16 @@ export const sessionsMixin = {
     this.decisions = {};
     this.costText = '';
     this.usage = { input: 0, output: 0, cost: 0, budget: 0, ratio: 0, cache: 0 };
+    this.contextUsage = {
+      tokens: 0,
+      chars: 0,
+      beforeChars: 0,
+      budgetChars: 0,
+      budgetTokens: 0,
+      reported: 0,
+      trimmed: 0,
+      escalated: false,
+    };
     this._toolsVersion = 0;
     if (this._virtualRaf) cancelAnimationFrame(this._virtualRaf);
     this._virtualRaf = 0;
@@ -930,9 +1013,9 @@ export const sessionsMixin = {
       // host 会话的目录只由项目元数据决定；旧的 sandbox 路径不能被
       // 拿来覆盖显示，避免看起来像换了文件夹。
       const label = project && project.kind === 'host'
-        ? (project.display_name || project.workspace_id)
+        ? (project.host_path || project.display_name || project.workspace_id)
         : (row.workspace ||
-          (project ? (project.display_name || project.root_path) : ''));
+          (project ? (project.host_path || project.display_name || project.root_path) : ''));
       if (label) {
         this.workspace = label;
         this.workspaceInput = label;
@@ -966,6 +1049,17 @@ export const sessionsMixin = {
         this.pushMessage(item.role, item.text, true);
       }
     }
+    this.syncContextEstimate();
+  },
+
+  /** 打开历史会话时先给出估算值；实时 context_trimmed 事件会覆盖它。 */
+  syncContextEstimate() {
+    if (this.busy || !this.messages || !this.messages.length) return;
+    this.contextUsage = contextUsageFromMessages(
+      this.messages,
+      this.capabilities.context_max_chars,
+      this.capabilities.context_max_tokens,
+    );
   },
 
   async loadSessionHistory(view = this.activeView) {

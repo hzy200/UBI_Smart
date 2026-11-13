@@ -9,7 +9,7 @@
 
 > 刻意偏离「环境变量 > .env」的通用约定：某些工具链会在进程启动时注入用户看不见也删不掉的陈旧值，导致改 .env 不生效。项目目录里的 .env 是显式写下、看得见、可编辑的意图，因此让它优先。
 
-共 **449** 个配置项。
+共 **451** 个配置项。
 
 ## 通用
 
@@ -18,6 +18,7 @@
 | `AGENT_AGENT_DATA_ROOT` | `agent_data_root` | `str` | `""` | Agent Server 的租户数据根；空 = 审计目录旁的 agent/。 |
 | `AGENT_ALLOW_GIT_CLONE` | `allow_git_clone` | `bool` | `false` | 本期不实现 git clone；保留开关，未来接入内部 Git 服务时打开。 |
 | `AGENT_ALLOW_RULES` | `allow_rules` | `str` | `""` | 持久放行规则，逗号分隔的 `tool:glob`，例如 `shell_exec:git status*,run_tests:*`。只覆盖原本会 ASK 的 L2。 |
+| `AGENT_ANSWER_MODEL` | `answer_model` | `str` | `""` | 问答收尾专用模型；空串 = 沿用主模型。解释/对比/原理类问答可用更强的 模型换取深度，代价是额外一次调用与更高延迟。 |
 | `AGENT_APPROVAL_ACK_TIMEOUT_S` | `approval_ack_timeout_s` | `int` | `300` | 审批卡：超时默认动作（pause / allow / deny）。当前写入卡片契约； 自动 resume 由前端/控制面按下发字段执行。 |
 | `AGENT_APPROVAL_DEFAULT_ACTION` | `approval_default_action` | `str` | `"pause"` |  |
 | `AGENT_APPROVAL_FOUR_EYES` | `approval_four_eyes` | `bool` | `false` | 四眼审批：L3 默认；0 = 关闭（但仍可用独立开关关闭整个特性）。 |
@@ -72,9 +73,10 @@
 | `AGENT_CONSENT_TOKEN` | `consent_bridge_token` | `str` | `""` | 桌面端本机授权桥：A2L 把 grant.request 发到 A2，由聊天界面按钮决定。 |
 | `AGENT_CONTEXT_KEEP_RECENT` | `context_keep_recent` | `int` | `12` |  |
 | `AGENT_CONTEXT_MAX_CHARS` | `context_max_chars` | `int` | `60000` | ---------- 上下文裁剪 ---------- 0 表示不裁剪；这些值作用于发给模型的历史，不改写会话状态 |
-| `AGENT_CONTEXT_MAX_TOKENS` | `context_max_tokens` | `int` | `0` |  |
+| `AGENT_CONTEXT_MAX_TOKENS` | `context_max_tokens` | `int` | `80000` | token 上限默认开启作安全网：字符预算仍是主口径，这一层兜住 token 密度高（中文/代码）导致字符预算低估的情况。 |
 | `AGENT_CONTEXT_TOOL_CHARS` | `context_tool_chars` | `int` | `1500` |  |
 | `AGENT_CONTROL_DB_AUTO_CREATE` | `control_db_auto_create` | `bool` | `true` | SQLite/开发环境自动建表；MySQL 生产迁移用 alembic upgrade 或 control_server --migrate（迁移前自动备份）。 |
+| `AGENT_CONTROL_DB_MIGRATE_URL` | `control_db_migrate_url` | `str` | `""` | 迁移账号（DDL/TRIGGER）；空 = SQLite 回退 control_db_url。 |
 | `AGENT_CONTROL_DB_URL` | `control_db_url` | `str` | `""` | ---------- A2 控制面（Phase B，可选） ---------- 空 = 继续用 gui-sessions.json / 本地文件（Standalone 与旧部署）。 例：mysql+pymysql://user:pass@127.0.0.1/coding_agent |
 | `AGENT_CORS_ALLOWED_ORIGINS` | `web_cors_allowed_origins` | `str` | `""` | 独立源站前端允许的精确 origin（逗号分隔）；空 = 不启用 CORS。 只允许 scheme://host[:port]，不接受路径、通配符或 null。 |
 | `AGENT_COST_ALERT_RATIO` | `cost_alert_ratio` | `float` | `0.8` | 达到预算的该比例时发出告警（0~1） |
@@ -301,7 +303,7 @@
 | `AGENT_ORCHESTRATOR_PLAN_REVIEW` | `orchestrator_plan_review` | `bool` | `true` | 独立计划评审（S4）：契约映射、不可验证步骤、重复步骤。 |
 | `AGENT_ORCHESTRATOR_RATE_LIMIT_BACKOFF_S` | `orchestrator_rate_limit_backoff_s` | `float` | `2.0` | 遇到 429/限流时 scheduler 的首次退避秒数；之后指数增长，上限 30s。 |
 | `AGENT_ORCHESTRATOR_REPEAT_ACTION_LIMIT` | `orchestrator_repeat_action_limit` | `int` | `3` | 同一 (tool, args) 在单个编排内重复出现达到该次数即熔断（F2 重试黑洞）。 |
-| `AGENT_ORCHESTRATOR_REPO_MAP_LAZY` | `orchestrator_repo_map_lazy` | `bool` | `false` | survey 先只收集廉价画像；repo_map 等到确认要编排后再构建。 |
+| `AGENT_ORCHESTRATOR_REPO_MAP_LAZY` | `orchestrator_repo_map_lazy` | `bool` | `true` | survey 先只收集廉价画像；repo_map 等到确认要编排后再构建。 |
 | `AGENT_ORCHESTRATOR_REVIEW_MODEL` | `orchestrator_review_model` | `str` | `"deepseek-flash"` |  |
 | `AGENT_ORCHESTRATOR_RUN_DEADLINE_S` | `orchestrator_run_deadline_s` | `int` | `900` | 整个编排阶段（含所有 worker）的墙钟上限，0 表示不限制。 |
 | `AGENT_ORCHESTRATOR_SEED_MAX_BYTES` | `orchestrator_seed_max_bytes` | `int` | `5000000` |  |

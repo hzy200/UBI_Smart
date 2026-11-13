@@ -19,6 +19,17 @@ export function createSessionView(threadId = '') {
     stateText: '就绪',
     costText: '',
     usage: { input: 0, output: 0, cost: 0, budget: 0, ratio: 0, cache: 0 },
+    // 实时上下文占用：tokens/chars 为裁剪后估算值，reported 为 provider 实报。
+    contextUsage: {
+      tokens: 0,
+      chars: 0,
+      beforeChars: 0,
+      budgetChars: 0,
+      budgetTokens: 0,
+      reported: 0,
+      trimmed: 0,
+      escalated: false,
+    },
     busy: false,
     paused: false,
     reasoningBlocks: [],

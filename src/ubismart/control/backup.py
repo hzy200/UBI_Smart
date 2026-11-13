@@ -138,6 +138,7 @@ def backup(
     *,
     keep: int = 7,
     prefix: str = "control",
+    prune: bool = False,
 ) -> BackupResult:
     parsed = make_url(str(url))
     directory = Path(target_dir) if target_dir else default_backup_dir()
@@ -156,7 +157,9 @@ def backup(
         _mysqldump(parsed, path)
     else:
         raise RuntimeError(f"不支持的数据库类型：{kind}")
-    _prune(directory, prefix, keep)
+    # 旧备份属于持久数据：只有调用方明确传入 prune=True 才轮换删除。
+    if prune:
+        _prune(directory, prefix, keep)
     return BackupResult(
         path=str(path), kind=kind, bytes=path.stat().st_size
     )

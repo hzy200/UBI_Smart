@@ -33,6 +33,19 @@ def format_retry_context(task: dict[str, Any]) -> str:
     if findings:
         lines.append("- 上次发现：")
         lines.extend(f"  - {item[:300]}" for item in findings)
+    read_paths = [
+        str(item) for item in (context.get("read_paths") or [])[:20]
+    ]
+    if read_paths:
+        lines.append("- 上次已经读过/检索过（除非内容可能已变，不要重复）：")
+        lines.extend(f"  - {item[:200]}" for item in read_paths)
+    files = [str(item) for item in (context.get("files") or [])[:20]]
+    if files:
+        lines.append("- 上次改动过的文件：")
+        lines.extend(f"  - {item[:200]}" for item in files)
+    patch_path = str(context.get("patch_path") or "").strip()
+    if patch_path:
+        lines.append(f"- 上次尝试的补丁：{patch_path[:300]}")
     verification = context.get("verification") or {}
     issues = verification.get("issues") or []
     if issues:

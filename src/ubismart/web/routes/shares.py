@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,7 @@ class ShareDeps:
     config_and_tenant: Callable[[AuthUser, str], tuple[WebTenant, Any]]
     load_transcript: Callable[..., tuple[list[dict[str, Any]], bool]]
     rate_limit: Callable[[AuthUser], None]
+    control_store: Any | None = None
 
 
 _SHARE_HEADERS = {
@@ -70,8 +72,13 @@ def _register_create_share(app: FastAPI, deps: ShareDeps) -> None:
         tenant, config = deps.config_and_tenant(
             user, public_thread
         )
-        messages, _ = deps.load_transcript(
-            tenant, public_thread, limit=None
+        messages, _ = await asyncio.to_thread(
+            deps.load_transcript,
+            tenant,
+            public_thread,
+            limit=None,
+            control_store=deps.control_store,
+            owner=user.name,
         )
         if not messages:
             raise HTTPException(

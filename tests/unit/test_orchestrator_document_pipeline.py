@@ -281,9 +281,10 @@ def test_role_token_budget_exhaustion() -> None:
 
 def test_stage_barrier_and_dependency_context() -> None:
     run = object.__new__(SchedulerRun)
+    run.state = {"workflow": "document_pipeline"}
     run.tasks = [
-        {"id": "doc-1", "stage": 0},
-        {"id": "summary", "stage": 1},
+        {"id": "doc-1", "role": "document", "stage": 0},
+        {"id": "summary", "role": "document", "stage": 1},
     ]
     run.status = {"doc-1": "pending", "summary": "pending"}
     run.in_flight = {}

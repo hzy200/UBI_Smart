@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from ubismart.execution.contracts import ExecutionRequest
 from ubismart.execution.host_ops import HOST_ORIGIN, host_run
+from ubismart.platform.blocking import run_blocking
 from ubismart.sandbox.fs import SandboxFs, SandboxFsError, SandboxPathError
 from ubismart.sandbox.snapshots import MAX_OPERATIONAL_BYTES, SnapshotStore
 from ubismart.sandbox.wsl_exec import ExecResult, WslSandbox
@@ -233,13 +234,13 @@ async def merge_implement_patch(
     if record.get("status") in {"failed", "cancelled"}:
         return False, "worker 未成功，补丁不合并", []
 
-    check = await asyncio.to_thread(
+    check = await run_blocking(
         _git, sandbox, ["apply", "--check", patch_path], root=root
     )
     if not check.ok:
         return False, check.render(400), []
 
-    patch_paths, path_error = await asyncio.to_thread(
+    patch_paths, path_error = await run_blocking(
         _patch_paths, sandbox, patch_path, root
     )
     if path_error:
@@ -258,13 +259,13 @@ async def merge_implement_patch(
             if normalized
         }
     )
-    snapshot_ids, snapshot_error = await asyncio.to_thread(
+    snapshot_ids, snapshot_error = await run_blocking(
         _snapshot_paths, sandbox, root, snapshot_paths
     )
     if snapshot_error:
         return False, snapshot_error, snapshot_ids
 
-    applied = await asyncio.to_thread(
+    applied = await run_blocking(
         _git, sandbox, ["apply", patch_path], root=root
     )
     if applied.ok:
@@ -281,7 +282,7 @@ async def _validate_three_way(
     index_path = f"/tmp/agent-merge-index-{uuid4().hex}"
     env = f"GIT_INDEX_FILE={shlex.quote(index_path)} "
     try:
-        read = await asyncio.to_thread(
+        read = await run_blocking(
             host_run,
             sandbox,
             f"{env}git read-tree HEAD",
@@ -293,7 +294,7 @@ async def _validate_three_way(
             return False, read.render(400)
         for record in records:
             patch_path = str(record.get("patch_path") or "")
-            result = await asyncio.to_thread(
+            result = await run_blocking(
                 host_run,
                 sandbox,
                 f"{env}git apply --3way --cached "
@@ -306,7 +307,7 @@ async def _validate_three_way(
                 return False, result.render(400)
         return True, ""
     finally:
-        await asyncio.to_thread(
+        await run_blocking(
             host_run,
             sandbox,
             f"rm -f {shlex.quote(index_path)}",
@@ -411,12 +412,12 @@ def _paths_conflict(paths: set[str], blocked: set[str]) -> bool:
     return False
 
 
-def select_mergeable_components(
+def select_mergeable_component_groups(
     records: list[dict[str, Any]],
     paths_by_task: dict[str, list[str]],
     blocked_paths: set[str],
-) -> list[dict[str, Any]]:
-    """选出与在飞路径不相交的完整连通分量。
+) -> list[list[dict[str, Any]]]:
+    """选出与在飞路径不相交的完整连通分量（按分量分组）。
 
     分量内部共享文件，必须整组一起走；只选分量的一部分会让后续补丁
     在未 3-way 的情况下覆盖前一条。`paths_by_task` 缺任一记录时调用方
@@ -430,7 +431,7 @@ def select_mergeable_components(
         for task_id, paths in paths_by_task.items()
         if task_id in record_ids
     }
-    selected: list[dict[str, Any]] = []
+    groups: list[list[dict[str, Any]]] = []
     for component in _patch_components(records, paths_by_task):
         component_paths: set[str] = set()
         for record in component:
@@ -438,8 +439,23 @@ def select_mergeable_components(
                 paths_by_task.get(str(record.get("task_id", "")), [])
             )
         if not _paths_conflict(component_paths, blocked_paths):
-            selected.extend(component)
-    return selected
+            groups.append(component)
+    return groups
+
+
+def select_mergeable_components(
+    records: list[dict[str, Any]],
+    paths_by_task: dict[str, list[str]],
+    blocked_paths: set[str],
+) -> list[dict[str, Any]]:
+    """兼容旧调用：把可合并分量摊平成记录列表。"""
+    return [
+        record
+        for group in select_mergeable_component_groups(
+            records, paths_by_task, blocked_paths
+        )
+        for record in group
+    ]
 
 
 async def _merge_component(
@@ -485,27 +501,38 @@ async def _merge_component(
                 )
             return
 
-    # 1) 本分量全部留快照（尚未应用任何补丁）。
+    # 1) 本分量全部留快照（尚未应用任何补丁）。一次脚本读完整组路径，
+    #    再按记录拆回各自的 snapshot_ids；分量本来就要整组提交/回滚。
+    paths_per_task: dict[str, list[str]] = {}
     all_paths: set[str] = set()
     for record in records:
         task_id = str(record.get("task_id", ""))
-        paths = paths_by_task.get(task_id, [])
+        paths = list(paths_by_task.get(task_id, []))
+        paths_per_task[task_id] = paths
         all_paths.update(paths)
-        snapshot_ids, snapshot_error = await asyncio.to_thread(
-            _snapshot_paths, sandbox, root, paths
+    flat_paths = [
+        path
+        for paths in paths_per_task.values()
+        for path in paths
+    ]
+    snapshot_ids, snapshot_error = await run_blocking(
+        _snapshot_paths, sandbox, root, flat_paths
+    )
+    if snapshot_error:
+        for record in records:
+            task_id = str(record.get("task_id", ""))
+            outcomes[task_id] = (False, snapshot_error, [])
+        return
+    offset = 0
+    for record in records:
+        task_id = str(record.get("task_id", ""))
+        count = len(paths_per_task[task_id])
+        outcomes[task_id] = (
+            False,
+            "",
+            list(snapshot_ids[offset : offset + count]),
         )
-        if snapshot_error:
-            outcomes[task_id] = (False, snapshot_error, snapshot_ids)
-            for other in records:
-                other_id = str(other.get("task_id", ""))
-                if other_id != task_id:
-                    outcomes[other_id] = (
-                        False,
-                        "同组快照失败，整组未合并",
-                        list(outcomes[other_id][2]),
-                    )
-            return
-        outcomes[task_id] = (False, "", snapshot_ids)
+        offset += count
 
     # 2) 顺序应用；失败则按相反顺序撤销，必要时回退快照。
     applied: list[dict[str, Any]] = []
@@ -513,7 +540,7 @@ async def _merge_component(
         task_id = str(record.get("task_id", ""))
         patch_path = str(record.get("patch_path") or "")
         apply_cmd = "git apply --3way" if use_three_way else "git apply"
-        result = await asyncio.to_thread(
+        result = await run_blocking(
             host_run,
             sandbox,
             f"{apply_cmd} {shlex.quote(patch_path)}",
@@ -527,7 +554,7 @@ async def _merge_component(
             continue
 
         if applied:
-            await asyncio.to_thread(
+            await run_blocking(
                 _rollback_merged, sandbox, root, applied, sorted(all_paths)
             )
         applied_ids = {str(item.get("task_id", "")) for item in applied}
@@ -556,7 +583,7 @@ async def _merge_component(
     if use_three_way:
         # git apply --3way 会顺带更新 index；恢复成“工作区有改动、
         # 未暂存”的旧语义，避免主 agent/用户看到意外的 staged 状态。
-        await asyncio.to_thread(
+        await run_blocking(
             host_run,
             sandbox,
             "git reset -q",
@@ -603,12 +630,13 @@ async def merge_implement_patches_atomic(
         return outcomes
 
     # 1) 逐条校验；校验失败的补丁不进入任何分量，也不影响其它分量。
-    patch_paths: dict[str, list[str]] = {}
-    checked: list[dict[str, Any]] = []
-    for record in eligible:
+    # `--check` 与路径解析都是只读动作，对同一基线可并行，省掉串行等待。
+    async def _preflight(
+        record: dict[str, Any],
+    ) -> tuple[str, list[str] | None, str]:
         task_id = str(record.get("task_id", ""))
         patch_path = str(record.get("patch_path") or "")
-        check = await asyncio.to_thread(
+        check = await run_blocking(
             host_run,
             sandbox,
             f"git apply --check {shlex.quote(patch_path)}",
@@ -617,15 +645,26 @@ async def merge_implement_patches_atomic(
             cwd=root,
         )
         if not check.ok:
-            outcomes[task_id] = (False, check.render(400), [])
-            continue
-        paths, path_error = await asyncio.to_thread(
+            return task_id, None, check.render(400)
+        paths, path_error = await run_blocking(
             _patch_paths, sandbox, patch_path, root
         )
         if path_error:
+            return task_id, None, path_error
+        return task_id, paths, ""
+
+    preflights = await asyncio.gather(
+        *(_preflight(record) for record in eligible)
+    )
+    patch_paths: dict[str, list[str]] = {}
+    checked: list[dict[str, Any]] = []
+    for record, (task_id, paths, path_error) in zip(
+        eligible, preflights, strict=True
+    ):
+        if path_error:
             outcomes[task_id] = (False, path_error, [])
             continue
-        patch_paths[task_id] = paths
+        patch_paths[task_id] = paths or []
         checked.append(record)
 
     # 2) 连通分量之间文件不相交，可以各自独立提交/回滚。

@@ -41,10 +41,12 @@
   </div>
 </div>
 
-<div id="login" x-show="loginVisible" x-cloak>
+<div id="login" x-show="loginVisible" x-cloak
+     @mousedown="startWindowDrag" @dblclick="onHeaderDblClick">
   <div class="login-box">
     <h2>UBISmart</h2>
     <p x-text="loginMessage"></p>
+    <p class="note" x-show="desktopLoginHint" x-text="desktopLoginHint"></p>
     <input type="text" x-model="loginUsername" autocomplete="username"
            placeholder="用户名" x-show="authLocalVisible">
     <input type="password" x-model="loginPassword" autocomplete="current-password"

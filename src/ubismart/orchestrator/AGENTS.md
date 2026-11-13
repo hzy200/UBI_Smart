@@ -64,7 +64,7 @@ implement 在独立 `git worktree` 中修改，完成后导出 patch，宿主在
 ## 调度与预算
 
 ready 最小堆 + `asyncio.wait(FIRST_COMPLETED)`，完成即解锁依赖，不等整批。
-`checkpoint_every` 只决定何时返回父图，**不再限制每边界能启动几个**。
+`checkpoint_every` 只决定何时检查 steering；无用户指令时继续补位，不 drain。
 token 预留用同角色历史用量 EWMA，预算不足时 next-fit 选放得下的任务，
 不是把所有 pending 一起标 blocked。
 

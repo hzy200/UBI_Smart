@@ -6,7 +6,7 @@
 
 | 文件 | 版本 | 许可证 | SHA-256 | 来源 |
 |---|---|---|---|---|
-| `alpine-csp.min.js` | @alpinejs/csp 3.14.1 | MIT | `efb8d567b747c1a99eeea17b430b4a670518e7b3536ba3cbb5639cd6df2e777e` | npm `@alpinejs/csp@3.14.1` |
+| `alpine-csp.min.js` | @alpinejs/csp 3.15.0 | MIT | `e7c863da5896692f5d478e10dae089e6164fed1c5c1b6a1f7cbbf7a9b093f055` | npm `@alpinejs/csp@3.15.0` |
 | `marked.min.js` | marked 18.1.2 | MIT | `d0d36428adbdc0ff293d0bbc79f11779b5c7a615f31acee9467b081fc7ce3a3d` | `marked@18.1.2/lib/marked.umd.js`（esbuild 压缩） |
 | `purify.min.js` | DOMPurify 3.3.2 | Apache-2.0 OR MPL-2.0 | `d448d28fdc0e16a906823f0f4db4688288c159bf6b82dc37a48949db4231d380` | npm `dompurify@3.3.2` |
 | `highlight.min.js` | highlight.js 11.11.1 | BSD-3-Clause | `f1e7fac1af8089b2281e623dbbd49e4dc307b51074e02a4d6473959688f556db` | npm `highlight.js@11.11.1` |

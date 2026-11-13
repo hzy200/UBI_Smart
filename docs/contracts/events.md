@@ -90,6 +90,9 @@ upsert，按 `plan_version` 让旧审批卡失效。
 
 一次 act/respond 的上下文裁剪报告。
 
+即使没有发生裁剪也会发送：`after_chars` / `after_tokens` 是当前
+上下文的实时大小，前端用它做占用监控。
+
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `node` | `str` | `""` |  |
@@ -99,6 +102,9 @@ upsert，按 `plan_version` 让旧审批卡失效。
 | `before_tokens` | `int` | `0` |  |
 | `after_tokens` | `int` | `0` |  |
 | `escalated` | `bool` | `false` |  |
+| `budget_chars` | `int` | `0` | 当前生效的裁剪预算（0 = 该维度不设限）。 |
+| `budget_tokens` | `int` | `0` |  |
+| `reported_tokens` | `int` | `0` | provider 回报的本次输入 token（真实上下文长度）；0 = 未回报。 |
 
 ## `cost_report`
 

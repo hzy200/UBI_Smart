@@ -33,6 +33,7 @@ from ubismart.orchestrator.plan_review import (
 )
 from ubismart.orchestrator.state import request_of
 from ubismart.orchestrator.survey import compact_repo_summary
+from ubismart.platform.blocking import run_blocking
 from ubismart.session.recovery import retry_async
 
 
@@ -325,14 +326,18 @@ def _completed_view(
 
 def _ensure_repo_map(
     summary: dict[str, Any],
-    repo_map_builder: Callable[[], dict[str, Any]] | None,
+    repo_map_builder: Callable[[str, str], dict[str, Any]] | None,
+    request: str,
+    knowledge_run_id: str = "",
 ) -> None:
     # lazy 模式下 survey 没有构建 repo_map；确认要编排后在这里补一次，
     # 失败按空串继续（worker 仍可从零搜索）。
     if repo_map_builder is None or summary.get("repo_map"):
         return
     try:
-        summary.update(repo_map_builder() or {})
+        summary.update(
+            repo_map_builder(request, knowledge_run_id) or {}
+        )
     except Exception:  # noqa: BLE001 - 索引失败不阻断规划
         pass
 
@@ -373,6 +378,103 @@ def _prepare_tasks(
     return data
 
 
+def _salvage_task_graph(
+    tasks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """修掉宿主可以确定性纠正的规划噪音，避免为它们再问一次模型。
+
+    只处理安全、无歧义的修正：
+
+    - 自依赖 / 指向不存在任务的依赖直接丢弃；
+    - 只读角色声明的 `write_scope` 直接清空（收紧权限）；
+    - implement 的 `depends_mode` 先归一为 full（顺序写随后会改成 any）。
+
+    其它结构错误仍交给 `validate_tasks`，再走修复或确定性降级。
+    """
+    known = {
+        str(task.get("id", "")).strip()
+        for task in tasks
+        if isinstance(task, dict)
+    }
+    known.discard("")
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        task_id = str(task.get("id", "")).strip()
+        deps = [str(item) for item in (task.get("depends_on") or [])]
+        task["depends_on"] = [
+            dep for dep in deps if dep and dep != task_id and dep in known
+        ]
+        role = str(task.get("role", "explore")).strip()
+        if role not in {"implement", "author"} and task.get("write_scope"):
+            task["write_scope"] = []
+        if role == "implement":
+            task["depends_mode"] = "full"
+    return tasks
+
+
+def _known_task_path(
+    path: str, summary: dict[str, Any], *, allow_root_file: bool
+) -> bool:
+    text = str(path).strip().replace("\\", "/").lstrip("./").rstrip("/")
+    if not text:
+        return True
+    top_files = {
+        str(item).strip()
+        for item in (summary.get("top_files") or [])
+        if str(item).strip()
+    }
+    if text in top_files:
+        return True
+    # 会话上传/附件与 survey 已识别的文档不在 top_dirs 里，必须保留。
+    if text.startswith(".agent/"):
+        return True
+    for key in ("documents", "images", "uploads"):
+        if text in {
+            str(item).strip()
+            for item in (summary.get(key) or [])
+            if str(item).strip()
+        }:
+            return True
+    top_dirs = {
+        str(item).strip().strip("/")
+        for item in (summary.get("top_dirs") or [])
+        if str(item).strip()
+    }
+    if "/" not in text:
+        # 输入的根文件无法用 top_dirs 判断，宁可保留；write_scope 的
+        # 根目录必须能在 top_dirs 里找到。
+        return allow_root_file or text in top_dirs
+    # 目录列表被截断到前 20 个时信号不足，不做猜测。
+    if len(top_dirs) < 5:
+        return True
+    return text.split("/", 1)[0] in top_dirs
+
+
+def _filter_task_paths(
+    tasks: list[dict[str, Any]], summary: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """丢弃明显不存在的 inputs/write_scope，减少编造路径导致的空跑。"""
+    if not summary or not summary.get("top_dirs"):
+        return tasks, []
+    removed: list[str] = []
+    for task in tasks:
+        for key in ("inputs", "write_scope"):
+            kept: list[str] = []
+            for item in task.get(key) or []:
+                text = str(item)
+                if _known_task_path(
+                    text,
+                    summary,
+                    allow_root_file=key == "inputs",
+                ):
+                    kept.append(text)
+                else:
+                    removed.append(text)
+            task[key] = kept
+    return tasks, removed
+
+
 def _validate_plan_tasks(
     raw: list[Any],
     *,
@@ -384,9 +486,16 @@ def _validate_plan_tasks(
     write_mode: bool,
     author_mode: bool,
     effective_sequential: bool,
+    repo_summary: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
-    return validate_tasks(
-        _prepare_tasks(raw, contract_waves, contract, effective_max_stages),
+    prepared, removed = _filter_task_paths(
+        _prepare_tasks(
+            raw, contract_waves, contract, effective_max_stages
+        ),
+        repo_summary or {},
+    )
+    tasks, degraded, errors = validate_tasks(
+        _salvage_task_graph(prepared),
         request=request,
         max_tasks=settings.orchestrator_max_tasks,
         allow_write=write_mode,
@@ -397,6 +506,13 @@ def _validate_plan_tasks(
         allow_sequential_write=effective_sequential,
         max_write_stages=effective_max_stages,
     )
+    if removed:
+        errors = [
+            *errors,
+            "已忽略不存在的路径："
+            + "、".join(sorted(set(removed))[:8]),
+        ]
+    return tasks, degraded, errors
 
 
 def _write_mode(
@@ -547,6 +663,7 @@ async def _acquire_tasks(
     effective_sequential: bool,
     effective_max_stages: int,
     retry_events: list[dict[str, Any]],
+    repo_summary: dict[str, Any],
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -565,6 +682,7 @@ async def _acquire_tasks(
             write_mode=write_mode,
             author_mode=author_mode,
             effective_sequential=effective_sequential,
+            repo_summary=repo_summary,
         )
 
     if prefetched and not replan_mode:
@@ -621,6 +739,7 @@ async def _repair_degraded_plan(
     contract: dict[str, Any],
     effective_sequential: bool,
     effective_max_stages: int,
+    repo_summary: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], bool, list[str], dict[str, Any]]:
     # 校验失败时先给模型一次带错误反馈的修复机会；仍然失败才走
     # 确定性降级（write/document 的单任务兜底）。所有修复结果仍需
@@ -657,6 +776,7 @@ async def _repair_degraded_plan(
         write_mode=write_mode,
         author_mode=author_mode,
         effective_sequential=effective_sequential,
+        repo_summary=repo_summary,
     )
     repaired_degraded = repaired_degraded or bool(repaired_graph.degraded)
     repaired_contract = (
@@ -843,6 +963,47 @@ def _fix_prefix(state: AgentState) -> str:
     return f"fx{max(1, int(state.get('orchestrator_fix_rounds_used', 1)))}-"
 
 
+_IMPLEMENT_REPO_MAP_CHARS = 1_500
+_IMPLEMENT_REPO_MAP_MIN_LINES = 8
+
+
+def _implement_repo_map(repo_map: str, task: dict[str, Any]) -> str:
+    """按写范围裁剪 implement 任务的 repo_map。
+
+    explore/review 需要完整结构来定位；implement 的目标文件已由计划的
+    `write_scope` / `inputs` 显式给出，整段 4k 复制到每个写 worker 只是
+    重复计费。命中行太少时退回完整 map —— 裁剪过度会让 worker 找不到目标。
+    """
+    if len(repo_map) <= _IMPLEMENT_REPO_MAP_CHARS:
+        return repo_map
+    hints: list[str] = []
+    for item in [
+        *(task.get("write_scope") or []),
+        *(task.get("inputs") or []),
+    ]:
+        text = str(item).strip().lower().replace("\\", "/").lstrip("./")
+        if text:
+            hints.append(text)
+    if not hints:
+        return repo_map
+    selected = [
+        line
+        for line in repo_map.splitlines()
+        if any(
+            hint in line.lower().replace("\\", "/").lstrip("./")
+            for hint in hints
+        )
+    ]
+    if len(selected) < _IMPLEMENT_REPO_MAP_MIN_LINES:
+        return repo_map
+    text = "\n".join(selected)
+    if len(text) > _IMPLEMENT_REPO_MAP_CHARS:
+        text = text[:_IMPLEMENT_REPO_MAP_CHARS] + (
+            "\n…（repo map 已按写范围裁剪）"
+        )
+    return text
+
+
 def _attach_task_context(
     tasks: list[dict[str, Any]],
     summary: dict[str, Any],
@@ -857,7 +1018,11 @@ def _attach_task_context(
     ).strip()
     if repo_map:
         for task in tasks:
-            task["repo_map"] = repo_map
+            task["repo_map"] = (
+                _implement_repo_map(repo_map, task)
+                if task.get("role") == "implement"
+                else repo_map
+            )
     if knowledge_run_id:
         for task in tasks:
             task["knowledge_run_id"] = knowledge_run_id
@@ -884,7 +1049,7 @@ def make_plan_tasks_node(
     settings: Settings,
     *,
     allow_write: bool = False,
-    repo_map_builder: Callable[[], dict[str, Any]] | None = None,
+    repo_map_builder: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
     # 外层 retry_async 已经负责重试；不要再叠一层。
     structured = with_json_output(llm, TaskGraph)
@@ -894,6 +1059,34 @@ def make_plan_tasks_node(
     ) -> dict[str, Any]:
         request = request_of(state)
         summary = dict(state.get("repo_summary") or {})
+        knowledge_run_id = str(
+            state.get("knowledge_run_id")
+            or summary.get("knowledge_run_id")
+            or ""
+        ).strip()
+        # deep 模式下 repo_map 会产出 change_contract / 架构简报，必须在
+        # 读取契约前完成；非 deep 的 repo_map 只给 worker 定位用，移到
+        # 规划 LLM 之后并发构建，避免挡在关键路径上。
+        deep = bool(
+            settings.deep_workflows_enabled
+            and getattr(settings, "arch_workflow_enabled", False)
+        )
+        repo_map_task: (
+            asyncio.Task[dict[str, Any]] | None
+        ) = None
+        if deep:
+            _ensure_repo_map(
+                summary, repo_map_builder, request, knowledge_run_id
+            )
+        elif (
+            repo_map_builder is not None
+            and not summary.get("repo_map")
+        ):
+            repo_map_task = asyncio.create_task(
+                run_blocking(
+                    repo_map_builder, request, knowledge_run_id
+                )
+            )
         contract = dict(
             state.get("change_contract")
             or summary.get("change_contract")
@@ -903,7 +1096,6 @@ def make_plan_tasks_node(
         effective_sequential, effective_max_stages = _plan_windows(
             settings, contract_waves
         )
-        _ensure_repo_map(summary, repo_map_builder)
         session_brief = str(state.get("session_brief") or "").strip()
         recovery_notice = str(state.get("recovery_notice") or "").strip()
         replan_mode = bool(state.get("steering_replan"))
@@ -989,7 +1181,16 @@ def make_plan_tasks_node(
             effective_sequential=effective_sequential,
             effective_max_stages=effective_max_stages,
             retry_events=retry_events,
+            repo_summary=summary,
         )
+
+        if repo_map_task is not None:
+            try:
+                built = await repo_map_task
+            except Exception:  # noqa: BLE001 - 索引失败不阻断规划
+                built = {}
+            if isinstance(built, dict):
+                summary.update(built)
 
         if (
             degraded
@@ -1016,6 +1217,7 @@ def make_plan_tasks_node(
                     contract=contract,
                     effective_sequential=effective_sequential,
                     effective_max_stages=effective_max_stages,
+                    repo_summary=summary,
                 )
             )
             if repaired_contract:
@@ -1087,41 +1289,14 @@ def make_plan_tasks_node(
             for key in ("goal", "constraints", "known", "unknown"):
                 if key in existing_contract:
                     task_contract[key] = existing_contract[key]
-        review = (
-            review_plan(task_contract, tasks, request=request)
-            if settings.orchestrator_plan_review
-            else PlanReview(ok=True, reasons=[])
-        )
-        nested_errors = validate_nested_plan(
-            tasks,
-            enabled=bool(settings.orchestrator_nested_enabled),
-            depth=int(state.get("sub_depth", 0) or 0),
-            max_depth=int(settings.orchestrator_max_depth or 1),
-            max_fanout=int(settings.orchestrator_max_fanout or 1),
-        )
-        if nested_errors:
-            review = PlanReview(
-                ok=False, reasons=list(review.reasons) + nested_errors
-            )
-        if not review.ok:
-            degraded = True
-            errors.extend(
-                f"计划评审未通过：{item}" for item in review.reasons
-            )
-        if task_contract["unknown"]:
-            errors.append(
-                "契约存在未知项，等待用户澄清："
-                + "；".join(task_contract["unknown"][:8])
-            )
-
-        # S5：规则先验 + 历史分桶。估算本身只读步骤图与历史，不碰执行上下文。
-        estimation_card: dict[str, Any] = {}
-        if tasks and settings.orchestrator_estimation_enabled:
+        async def _estimate_card() -> dict[str, Any]:
+            if not tasks or not settings.orchestrator_estimation_enabled:
+                return {}
             estimator = Estimator.from_settings(settings)
             history: list[dict[str, Any]] = []
             if estimator.store is not None:
-                history = await asyncio.to_thread(estimator.store.load)
-            estimation_card = await asyncio.to_thread(
+                history = await run_blocking(estimator.store.load)
+            return await run_blocking(
                 estimator.estimate,
                 tasks,
                 task_type=str(state.get("workflow") or "direct"),
@@ -1132,6 +1307,94 @@ def make_plan_tasks_node(
                 history=history,
                 role_models=role_models_from_settings(settings),
             )
+
+        # 预估是只读的磁盘/分位数计算；与纯规则的计划评审并行。
+        estimation_task = asyncio.create_task(_estimate_card())
+        def _review() -> PlanReview:
+            result = (
+                review_plan(task_contract, tasks, request=request)
+                if settings.orchestrator_plan_review
+                else PlanReview(ok=True, reasons=[])
+            )
+            nested = validate_nested_plan(
+                tasks,
+                enabled=bool(settings.orchestrator_nested_enabled),
+                depth=int(state.get("sub_depth", 0) or 0),
+                max_depth=int(settings.orchestrator_max_depth or 1),
+                max_fanout=int(settings.orchestrator_max_fanout or 1),
+            )
+            if nested:
+                result = PlanReview(
+                    ok=False, reasons=list(result.reasons) + nested
+                )
+            return result
+
+        review = _review()
+        if (
+            not review.ok
+            and settings.orchestrator_plan_repair
+            and not replan_mode
+        ):
+            (
+                repaired_tasks,
+                repaired_degraded,
+                repaired_errors,
+                _repaired_contract,
+            ) = await _repair_degraded_plan(
+                structured=structured,
+                prompt=prompt,
+                body=body,
+                config=config,
+                settings=settings,
+                retry_events=retry_events,
+                tasks=tasks,
+                degraded=True,
+                errors=[
+                    f"计划评审未通过：{item}" for item in review.reasons
+                ],
+                raw_tasks=raw_tasks,
+                request=request,
+                write_mode=write_mode,
+                author_mode=author_mode,
+                contract_waves=contract_waves,
+                contract=contract,
+                effective_sequential=effective_sequential,
+                effective_max_stages=effective_max_stages,
+                repo_summary=summary,
+            )
+            if not repaired_degraded:
+                tasks = repaired_tasks
+                review = _review()
+                if review.ok:
+                    errors.append("初次计划评审未通过，修复后通过")
+                else:
+                    degraded = True
+                    errors.extend(
+                        f"计划评审未通过：{item}"
+                        for item in review.reasons
+                    )
+            else:
+                degraded = True
+                errors.extend(
+                    f"计划评审未通过：{item}" for item in review.reasons
+                )
+                errors.extend(
+                    f"评审修复仍失败：{item}"
+                    for item in repaired_errors[:5]
+                )
+        elif not review.ok:
+            degraded = True
+            errors.extend(
+                f"计划评审未通过：{item}" for item in review.reasons
+            )
+        if task_contract["unknown"]:
+            errors.append(
+                "契约存在未知项，等待用户澄清："
+                + "；".join(task_contract["unknown"][:8])
+            )
+
+        # S5：规则先验 + 历史分桶；与计划评审并行执行。
+        estimation_card = await estimation_task
         _attach_task_context(tasks, summary, state)
         parallel = parallel_stats(tasks)
         status = _initial_status(tasks, completed_tasks, existing_status)

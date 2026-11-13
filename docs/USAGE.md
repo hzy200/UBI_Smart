@@ -131,6 +131,7 @@ AGENT_WSL_WORKSPACE=/home/you/agent-ws
 |---|---|---|
 | `DEEPSEEK_API_KEY` | — | 单 provider 时必填 |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | 主模型 |
+| `AGENT_ANSWER_MODEL` | 空 | 问答收尾专用模型；空 = 继承主模型，会话显式选择的模型优先 |
 | `AGENT_LLM_PROVIDERS` | 空 | 多 provider JSON；空 = DeepSeek 单 provider |
 | `AGENT_LLM_ROUTING_STRATEGY` | `cost` | `cost` 按价格，`priority` 按配置顺序 |
 | `AGENT_LLM_FALLBACK_ON_ERROR` | `true` | 非 429 错误是否也切下一个 provider |
@@ -510,8 +511,9 @@ AGENT_ORCHESTRATOR_ENABLED=true AGENT_ORCHESTRATOR_WRITE_ENABLED=true \
 运行中可 `/pause` `/resume` `/cancel` `/abort` `/rollback n`
 `/add [角色] <目标>` `/replan` `/patch {json}`；CLI 用 `agent steer` 注入、
 `agent resume` 恢复，Web 提供对应按钮。`rollback` 在运行停止后回退
-checkpoint；`patch` 只改契约（goal/constraints/known/unknown）并递增
-`plan_version`。
+checkpoint；回退是**终态**，本次运行随即结束（历史与回退点都保留），
+要继续请重新发起一次运行。`patch` 只改契约（goal/constraints/known/unknown）
+并递增 `plan_version`。
 
 需要嵌套子编排器时显式开启（默认关闭，起步单层）：
 
@@ -599,6 +601,7 @@ Web 默认按不可信仓库运行（`untrusted`：bwrap + 禁网 + ask + 不信
 ```bash
 mysql -u root -p < packaging/mysql/init.sql
 export AGENT_CONTROL_DB_URL='mysql+pymysql://coding_agent:***@127.0.0.1:3306/coding_agent'
+export AGENT_CONTROL_DB_MIGRATE_URL='mysql+pymysql://coding_agent_migrator:***@127.0.0.1:3306/coding_agent'
 export AGENT_CONTROL_DB_AUTO_CREATE=false
 export AGENT_WEB_ACCOUNTS_ENABLED=true
 export AGENT_WEB_ACCOUNTS_REQUIRE_MYSQL=true

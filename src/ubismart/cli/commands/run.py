@@ -22,7 +22,7 @@ from ubismart.config import (
 )
 from ubismart.events import ApprovalRequested, Event
 from ubismart.llm.deepseek import build_llm
-from ubismart.llm.prompts import SYSTEM_PROMPT
+from ubismart.llm.prompts import PLAIN_TEXT_FORMAT_NOTE, SYSTEM_PROMPT
 from ubismart.protocol.messages import text_of
 from ubismart.protocol.terminal_text import sanitize_terminal_text
 from ubismart.runtime import submit_steering_command
@@ -52,7 +52,9 @@ def _render_plan(steps: list[str], step_idx: int) -> None:
 
 async def _chat_loop(settings: Settings) -> None:
     llm = build_llm(settings, streaming=True, task_type="chat")
-    history: list[Any] = [SystemMessage(content=SYSTEM_PROMPT)]
+    history: list[Any] = [
+        SystemMessage(content=SYSTEM_PROMPT + "\n\n" + PLAIN_TEXT_FORMAT_NOTE)
+    ]
     console.print("[dim]纯对话模式（无工具）。输入 exit 退出。[/]\n")
 
     while True:

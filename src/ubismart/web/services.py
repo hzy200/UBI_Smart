@@ -694,7 +694,7 @@ class SessionCatalog:
         if self.control_store is not None and not self._db_degraded():
             try:
                 active, tombstones = self.control_store.load_sessions(
-                    user.name
+                    user.name, owner=user.name
                 )
                 if not active and not tombstones and legacy:
                     self.control_store.save_sessions(
@@ -705,9 +705,10 @@ class SessionCatalog:
                             for row in legacy
                             if row.get("deleted") and row.get("thread_id")
                         },
+                        owner=user.name,
                     )
                     active, tombstones = self.control_store.load_sessions(
-                        user.name
+                        user.name, owner=user.name
                     )
                 self.install_rows(user, tenant, active, tombstones)
                 return
@@ -753,7 +754,7 @@ class SessionCatalog:
                 return
             try:
                 self.control_store.save_sessions(
-                    user.name, rows, tombstones
+                    user.name, rows, tombstones, owner=user.name
                 )
             except Exception as exc:  # noqa: BLE001 - 运行中故障也要可预期
                 self.mark_db_degraded(exc)

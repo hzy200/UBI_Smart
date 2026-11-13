@@ -8,7 +8,10 @@ declare global {
     DOMPurify?: {
       sanitize: (html: string, options?: Record<string, unknown>) => string;
     };
-    pywebview?: { api: Record<string, (...args: any[]) => any> };
+    pywebview?: {
+      api: Record<string, (...args: any[]) => any>;
+      platform?: string;
+    };
     __APP_CONFIG__?: Record<string, unknown>;
     hljs?: {
       highlightElement: (element: Element) => void;

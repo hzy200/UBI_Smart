@@ -35,6 +35,13 @@
   <span class="status-item status-workspace" x-text="workspaceLabel"></span>
   <span class="status-item" x-show="gitInfo._branch" x-text="gitInfo._branch"></span>
   <span class="spacer"></span>
+  <span class="status-item status-context" x-show="contextLabel" x-cloak
+        :class="contextClasses" :title="contextTitle">
+    <span class="context-meter" x-show="contextHasBudget" aria-hidden="true">
+      <span class="context-meter-fill" :style="contextBarStyle"></span>
+    </span>
+    <span x-text="contextLabel"></span>
+  </span>
   <span class="status-item" x-show="usageLabel" :title="usageTitle" x-text="usageLabel"></span>
   <span class="status-item" x-text="costText"></span>
   <span class="status-item status-health" x-text="healthText"></span>
@@ -69,11 +76,6 @@
   integrity="sha384-QmlWT7zAOvaId/AAkBCNvUxhDKbTOA4Gcgev+jtuRgVPFYZfWUh9bUfPVfmkGQZD"
   crossorigin="anonymous"
 ></script>
-<script
-  src="/static/vendor/alpine-csp.min.js"
-  integrity="sha384-e8CG07Vu3gHPYbMUM0Xk939uX+8s2GCFFDO23/R7yLYmr2jNz2YtLSvMLKervpEu"
-  crossorigin="anonymous"
-></script>
 <nav class="mobile-nav" x-show="ready" x-cloak :aria-label="i18n.mobile.nav">
   <button :class="mobilePaneClasses.sessions" data-action="mobile-pane"
           data-pane="sessions" @click="onAction">
@@ -96,5 +98,11 @@
   </button>
 </nav>
 <script src="/static/app.js"></script>
+<!-- Alpine 必须最后加载：app.js 先注册 alpine:init，再让 Alpine 扫描 DOM。 -->
+<script
+  src="/static/vendor/alpine-csp.min.js"
+  integrity="sha384-/RME6pSq0zKJyBifgNWPb3I8kZckbbyQzvFaUqSyfcw3anF1SmYxV5XUPlkZxTBZ"
+  crossorigin="anonymous"
+></script>
 </body>
 </html>

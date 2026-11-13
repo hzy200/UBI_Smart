@@ -22,8 +22,16 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field
 
-from ubismart.graph.plan import UNKNOWN, PlanStepModel, align_kinds
+from ubismart.graph.plan import (
+    EXPLORE,
+    IMPLEMENT,
+    UNKNOWN,
+    VERIFY,
+    PlanStepModel,
+    align_kinds,
+)
 from ubismart.graph.state import AgentState
+from ubismart.llm.context import ContextBudget
 from ubismart.llm.deepseek import with_json_output
 from ubismart.llm.prompts import (
     PLANNER_DELEGATION_NOTE,
@@ -45,6 +53,133 @@ class TaskPlan(BaseModel):
     )
 
 
+_HANDOFF_ROLE_KINDS = {
+    "implement": IMPLEMENT,
+    "test": VERIFY,
+    "explore": EXPLORE,
+    "review": EXPLORE,
+    "document": EXPLORE,
+    "vision": EXPLORE,
+    "author": EXPLORE,
+}
+
+
+def plan_from_handoff(
+    state: AgentState, *, max_steps: int
+) -> tuple[list[str], list[str]] | None:
+    """把编排 handoff 确定性映射成主图计划。
+
+    fan-in 已经产出带 role/status/merged 的任务级交接；只要每个任务都能
+    映射、且步数不超过 `max_steps`，就不必再问一次 planner 模型。返回
+    `None` 表示映射不完整，调用方回退到原 planner。
+
+    步数上限与 LLM 规划一致，因此 `estimate_recursion_limit` 的推导仍然成立。
+    """
+    handoff = state.get("orchestration_handoff")
+    if not isinstance(handoff, dict):
+        return None
+    tasks = handoff.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        return None
+    steps: list[str] = []
+    kinds: list[str] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            return None
+        role = str(task.get("role") or "").strip().lower()
+        status = str(task.get("status") or "").strip().lower()
+        kind = _HANDOFF_ROLE_KINDS.get(role)
+        if kind is None or status not in {
+            "success",
+            "partial",
+            "failed",
+            "blocked",
+            "cancelled",
+        }:
+            return None
+        task_id = str(task.get("task_id") or "").strip()
+        goal = str(task.get("goal") or "").strip()
+        merged = bool(task.get("merged"))
+        # 已完成且已合并的实现任务、以及成功的只读任务，事实都已经在
+        # worker_context 里，不再占计划步。
+        if status == "success" and (role != "implement" or merged):
+            continue
+        if status == "cancelled":
+            continue
+        if role == "implement":
+            action = (
+                "修复"
+                if status in {"partial", "failed", "blocked"}
+                else "完成"
+            )
+            text = f"{action}编排任务 {task_id}：{goal or task_id}"
+            if status != "success":
+                text += f"（上次状态：{status}）"
+            steps.append(text)
+            kinds.append(IMPLEMENT)
+        else:
+            action = (
+                "补充" if status in {"partial", "failed", "blocked"}
+                else "执行"
+            )
+            steps.append(f"{action}{role}任务 {task_id}：{goal or task_id}")
+            kinds.append(kind)
+    if state.get("pending_verification"):
+        steps.append("验证编排合并结果：运行相关测试/构建并确认没有回归")
+        kinds.append(VERIFY)
+    if not steps:
+        # 编排已完成：主 agent 仍需收尾；只读步骤不会逼出无意义改动。
+        steps.append("汇总编排结果并回答用户")
+        kinds.append(EXPLORE)
+    if len(steps) > max(1, int(max_steps)):
+        return None
+    return steps, kinds
+
+
+def _plan_delta(
+    state: AgentState,
+    steps: list[str],
+    kinds: list[str],
+    *,
+    degraded: bool,
+    retry_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "plan": steps,
+        "plan_kinds": align_kinds(steps, kinds),
+        "plan_degraded": degraded,
+        "plan_version": int(state.get("plan_version", 0) or 0) + 1,
+        "transient_retries": len(retry_events),
+        "step_idx": 0,
+        # 两个重规划额度都是整个任务的，开局归零
+        "replan_count": 0,
+        "tweak_count": 0,
+        # 子智能体委派次数同样是任务级的（不是每步）
+        "delegate_calls": 0,
+        "tool_rounds": 0,
+        "budget_exhausted": False,
+        # 编排合并过补丁时 run_dirty=True：主 agent 的第一步必须被视为
+        # 「有改动」，否则 verify/review 都会因 dirty=False 短路，合并进来的
+        # 代码就绕过了两道质量关。direct 新 run 的 run_dirty 由 runtime 重置
+        # 为 False，行为不变。
+        "dirty": bool(state.get("run_dirty")),
+        # run_dirty 是**整轮**的：orchestrator 合并写 worker 的补丁后会置 True，
+        # planner 不能把它清掉（新一轮由 runtime.run 的 inputs 重置）。
+        "empty_step_nudged": False,
+        "verification": {},
+        "review": {},
+        # 水位线是**整轮**的：新的一轮开始，之前审过的留底都不算数了。
+        # 只有这里归零，advance / repair 都不许碰它（详见 graph/state.py）。
+        "review_watermark": "",
+        "retry": 0,
+        "same_failure_count": 0,
+        "last_failure_signature": "",
+        "review_same_failure_count": 0,
+        "review_failure_signature": "",
+        "last_verification": {},
+    }
+
+
 def make_planner_node(
     llm: BaseChatModel,
     *,
@@ -55,6 +190,7 @@ def make_planner_node(
     retry_base_delay: float = 1.0,
     retry_max_delay: float = 30.0,
     retry_max_total_wait: float = 60.0,
+    context_budget: ContextBudget | None = None,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
     structured = with_json_output(llm, TaskPlan).with_retry(stop_after_attempt=3)
     permission_note = (
@@ -64,6 +200,19 @@ def make_planner_node(
     async def plan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         request = last_human_text(state["messages"])
         worker_context = str(state.get("worker_context") or "").strip()
+        if (
+            worker_context
+            and context_budget is not None
+            and context_budget.max_chars > 0
+        ):
+            worker_context = worker_context[: context_budget.max_chars]
+        # 编排 handoff 能完整映射时，跳过 planner 的结构化 LLM 调用。
+        direct = plan_from_handoff(state, max_steps=max_steps)
+        if direct is not None:
+            steps, kinds = direct
+            return _plan_delta(
+                state, steps, kinds, degraded=False, retry_events=[]
+            )
         degraded = False
         retry_events: list[dict[str, Any]] = []
         # 委派提示依赖本次运行的仓库规模策略，所以按调用时组装。
@@ -126,39 +275,12 @@ def make_planner_node(
             # 与抛异常走的是同一条降级路径，也要如实标记。
             degraded = True
 
-        return {
-            "plan": steps,
-            "plan_kinds": align_kinds(steps, kinds),
-            "plan_degraded": degraded,
-            "plan_version": int(state.get("plan_version", 0) or 0) + 1,
-            "transient_retries": len(retry_events),
-            "step_idx": 0,
-            # 两个重规划额度都是整个任务的，开局归零
-            "replan_count": 0,
-            "tweak_count": 0,
-            # 子智能体委派次数同样是任务级的（不是每步）
-            "delegate_calls": 0,
-            "tool_rounds": 0,
-            "budget_exhausted": False,
-            # 编排合并过补丁时 run_dirty=True：主 agent 的第一步必须被视为
-            # 「有改动」，否则 verify/review 都会因 dirty=False 短路，合并进来的
-            # 代码就绕过了两道质量关。direct 新 run 的 run_dirty 由 runtime 重置
-            # 为 False，行为不变。
-            "dirty": bool(state.get("run_dirty")),
-            # run_dirty 是**整轮**的：orchestrator 合并写 worker 的补丁后会置 True，
-            # planner 不能把它清掉（新一轮由 runtime.run 的 inputs 重置）。
-            "empty_step_nudged": False,
-            "verification": {},
-            "review": {},
-            # 水位线是**整轮**的：新的一轮开始，之前审过的留底都不算数了。
-            # 只有这里归零，advance / repair 都不许碰它（详见 graph/state.py）。
-            "review_watermark": "",
-            "retry": 0,
-            "same_failure_count": 0,
-            "last_failure_signature": "",
-            "review_same_failure_count": 0,
-            "review_failure_signature": "",
-            "last_verification": {},
-        }
+        return _plan_delta(
+            state,
+            steps,
+            kinds,
+            degraded=degraded,
+            retry_events=retry_events,
+        )
 
     return plan

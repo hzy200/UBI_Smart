@@ -275,6 +275,13 @@ def test_a_python_project_without_tests_falls_back_to_a_syntax_check() -> None:
     assert detect_test_command(sandbox, "/ws", allow_manifest=False) == _SYNTAX_CHECK
 
 
+def test_syntax_fallback_uses_an_isolated_interpreter() -> None:
+    """语法兜底以 stdin 执行，必须 -I 隔离 cwd，避免导入工作区 ast.py。"""
+    from ubismart.tools.testrun import _SYNTAX_CHECK
+
+    assert _SYNTAX_CHECK.startswith("python3 -I - <<'__AGENT_SYNTAX__'")
+
+
 def test_project_venv_python_is_used_for_pytest() -> None:
     from ubismart.tools.testrun import detect_test_command
 

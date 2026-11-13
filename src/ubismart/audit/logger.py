@@ -21,6 +21,7 @@ import socket
 import threading
 import time
 import urllib.request
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -467,6 +468,52 @@ class AuditLogger:
             raise AuditError(f"审计日志写入失败（{target or self.path}）：{exc}") from exc
 
 
+def _iter_tail_lines(
+    path: Path, chunk_size: int = 64 * 1024
+) -> Iterator[str]:
+    """从文件尾部按块反向读出非空行（新的在前）。
+
+    只解码完整的行；跨块被切断的半行会与更早的块拼接。无尾换行时最后
+    一行在到达文件头后单独产出。这样大日志也只需读末尾几块。
+    """
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        pos = handle.tell()
+        buffer = b""
+        while pos > 0:
+            read = min(chunk_size, pos)
+            pos -= read
+            handle.seek(pos)
+            buffer = handle.read(read) + buffer
+            lines = buffer.split(b"\n")
+            if pos > 0:
+                buffer = lines[0]
+                complete = lines[1:]
+            else:
+                buffer = b""
+                complete = lines
+            for raw in reversed(complete):
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text:
+                    yield text
+        if buffer:
+            text = buffer.decode("utf-8", errors="replace").strip()
+            if text:
+                yield text
+
+
+def _parse_audit_line(
+    line: str, thread_id: str | None
+) -> AuditRecord | None:
+    try:
+        record = AuditRecord.model_validate_json(line)
+    except ValueError:
+        return None
+    if thread_id and record.thread_id != thread_id:
+        return None
+    return record
+
+
 def read_records(
     path: str | Path,
     *,
@@ -476,27 +523,32 @@ def read_records(
     """读取审计记录。
 
     损坏的行会被跳过而不是让整个查询失败 —— 日志是用来事后排查的，
-    不能因为一行坏数据就读不出来。
+    不能因为一行坏数据就读不出来。`limit > 0` 时从文件尾部反向读取，
+    凑够结果即停，避免把大文件整个解析进内存。
     """
     file_path = Path(path)
     if not file_path.exists():
         return []
 
-    records: list[AuditRecord] = []
-    with file_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = AuditRecord.model_validate_json(line)
-            except ValueError:
-                continue
-            if thread_id and record.thread_id != thread_id:
-                continue
-            records.append(record)
+    if limit <= 0:
+        records: list[AuditRecord] = []
+        with file_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                record = _parse_audit_line(line.strip(), thread_id)
+                if record is not None:
+                    records.append(record)
+        return records
 
-    return records[-limit:] if limit > 0 else records
+    records = []
+    for line in _iter_tail_lines(file_path):
+        record = _parse_audit_line(line, thread_id)
+        if record is None:
+            continue
+        records.append(record)
+        if len(records) >= limit:
+            break
+    records.reverse()
+    return records
 
 
 def read_records_many(
@@ -504,9 +556,21 @@ def read_records_many(
 ) -> list[AuditRecord]:
     """按顺序读多个审计文件（如当天的轮转片段），合并后再取最近 limit 条。
 
-    片段是同一天的、按片号升序传入，所以拼接即时间序。
+    片段是同一天的、按片号升序传入，所以拼接即时间序。读取时按**逆序**
+    处理片段：先读最新片段的尾部，凑够 limit 就停；更早的片段不会被解析。
     """
+    if limit <= 0:
+        records: list[AuditRecord] = []
+        for path in paths:
+            records.extend(
+                read_records(path, thread_id=thread_id, limit=0)
+            )
+        return records
+
     records: list[AuditRecord] = []
-    for path in paths:
-        records.extend(read_records(path, thread_id=thread_id, limit=0))
-    return records[-limit:] if limit > 0 else records
+    for path in reversed(paths):
+        tail = read_records(path, thread_id=thread_id, limit=limit)
+        records = tail + records
+        if len(records) >= limit:
+            break
+    return records[-limit:]

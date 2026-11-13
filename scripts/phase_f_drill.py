@@ -35,6 +35,7 @@ from ubismart.control.migrate import (  # noqa: E402
 )
 from ubismart.control.schema import Base  # noqa: E402
 from ubismart.control.store import ControlStore  # noqa: E402
+from ubismart.control.write_guard import confirmed_writes  # noqa: E402
 
 
 def _head_revision(url: str) -> str:
@@ -65,9 +66,12 @@ def _drill(url: str, workdir: Path, *, reset=None) -> dict:
         raise RuntimeError(f"迁移 revision 不符：{steps['upgrade']}")
 
     store = ControlStore(url, auto_create=False)
-    store.save_sessions(
-        "local", [{"thread_id": "drill", "title": "before"}], set()
-    )
+    with confirmed_writes(
+        actor="phase-f-drill", action="drill seed", source="cli"
+    ):
+        store.save_sessions(
+            "local", [{"thread_id": "drill", "title": "before"}], set()
+        )
     store.close()
 
     result = backup(url, workdir / "backups", keep=2)

@@ -1139,12 +1139,15 @@ def test_author_runner_marks_partial_when_self_check_fails(tmp_path) -> None:
                 "goal": "写报告",
                 "output_format": "md",
                 "output_path": "reports/report.md",
+                "required_sections": ["摘要", "结论"],
             },
             parent_request="写报告",
         )
     )
     assert result.status == "partial"
     assert "自检" in result.summary
+    # 自检必须与最终复核同口径，否则缺章节的报告不会被发现。
+    assert check.calls[0]["required_sections"] == ["摘要", "结论"]
 
 
 class _ReviewLLM:

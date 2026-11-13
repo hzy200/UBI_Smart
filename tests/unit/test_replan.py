@@ -99,7 +99,7 @@ def test_replan_goes_through_the_async_llm_api() -> None:
     """replan 每次步进都可能问一次模型，同样必须走可取消的 ainvoke。"""
     llm = _AsyncOnlyLLM(ReplanDecision(revise=False))
     node, _ = _node_via(llm)
-    assert node(_state(), {}) == {}
+    assert node(_state(), {}) == {"tweak_count": 1}
     assert llm.calls == 1
 
 
@@ -160,11 +160,22 @@ def _node(decision=None, **kwargs):
 # 不改 / 改
 # --------------------------------------------------------------------------
 
-def test_no_revision_returns_empty_update() -> None:
-    """不改计划时不该产生任何状态更新 —— 否则会误发一个"计划已调整"事件。"""
+def test_no_revision_counts_toward_the_budget() -> None:
+    """不改计划也要消耗额度；返回里没有 plan，因此不会误发“计划已调整”事件。"""
     node, llm = _node(ReplanDecision(revise=False))
-    assert node(_state(), {}) == {}
+    out = node(_state(), {})
+    assert out == {"tweak_count": 1}
+    assert "plan" not in out
     assert llm.calls == 1
+
+
+def test_noop_tweaks_stop_asking_after_the_budget() -> None:
+    node, llm = _node(ReplanDecision(revise=False), max_replans=2)
+
+    assert node(_state(tweak_count=0), {})["tweak_count"] == 1
+    assert node(_state(tweak_count=1), {})["tweak_count"] == 2
+    assert node(_state(tweak_count=2), {}) == {}
+    assert llm.calls == 2
 
 
 def test_revision_replaces_only_the_remaining_steps() -> None:

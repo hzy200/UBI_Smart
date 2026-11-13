@@ -219,6 +219,92 @@ def test_sed_is_read_only_unless_in_place(command: str, level: CommandLevel) -> 
     assert classify(command).level == level
 
 
+@pytest.mark.parametrize(
+    ("command", "level"),
+    [
+        ("sed -ni '1,5p' f.py", CommandLevel.MUTATE),
+        ("sed -ri 's/a/b/' f.py", CommandLevel.MUTATE),
+        ("sed -Ei 's/a/b/' f.py", CommandLevel.MUTATE),
+        ("sed -i.bak 's/a/b/' f.py", CommandLevel.MUTATE),
+        # `-e` 的值可能是以 `-i` 开头的脚本，不能把它当选项。
+        ("sed -e 's/-i/x/' f.py", CommandLevel.READ),
+        ("sed -ne 's/a/b/p' f.py", CommandLevel.READ),
+        ("sed -- 's/a/b/' f.py", CommandLevel.READ),
+    ],
+)
+def test_sed_combined_short_options_are_mutate(
+    command: str, level: CommandLevel
+) -> None:
+    """组合短选项与 `-i` 后缀不能绕过原地写判定（L0 会被自动放行）。"""
+    assert classify(command).level == level, classify(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sort -o out.txt in.txt",
+        "sort -oout.txt in.txt",
+        "sort --output out.txt in.txt",
+        "sort --output=out.txt in.txt",
+        "tree -o out.txt",
+        "yq -i .a=1 f.yaml",
+        "yq --inplace '.a=1' f.yaml",
+        "uniq in.txt out.txt",
+        "uniq -f 2 in.txt out.txt",
+        "xxd in.bin out.hex",
+        "xxd -s 16 in.bin out.hex",
+        "date -s '2026-01-01'",
+        "date --set='2026-01-01'",
+        "hostname foo",
+        "hostname -F hostname.txt",
+        "file -C -m magic",
+    ],
+)
+def test_read_commands_with_write_arguments_are_mutate(command: str) -> None:
+    """命令名只读但参数会写文件：必须与 `>` 重定向同级，不能停在 L0。"""
+    verdict = classify(command)
+    assert verdict.level is CommandLevel.MUTATE, verdict
+    assert not verdict.auto_allowed
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sort -k1 f.txt",
+        "sort -t: -k2 f.txt",
+        "sort -n f.txt",
+        "tree -L 2 .",
+        "yq '.a' f.yaml",
+        "uniq -c f.txt -",
+        "uniq --group f.txt",
+        "xxd -r -p in.hex",
+        "xxd -l 16 in.bin",
+        "date -d @0",
+        "date -Iseconds",
+        "hostname -i",
+        "hostname --fqdn",
+        "file -c magic",
+        "file README.md",
+    ],
+)
+def test_read_commands_stay_read_only_for_read_forms(command: str) -> None:
+    assert classify(command).level is CommandLevel.READ, classify(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find . -name x -fprint0 out.txt",
+        "rg --pre cat pattern",
+        "rg --pre=cat pattern",
+        "sort --compress-program=gzip f.txt",
+    ],
+)
+def test_read_command_parameters_that_execute_are_danger(command: str) -> None:
+    """只读命令的参数也可能执行任意命令，必须升到 L3。"""
+    assert classify(command).level is CommandLevel.DANGER, classify(command)
+
+
 # ---------------- 引号感知：搜字符串不该被判危险 ----------------
 
 @pytest.mark.parametrize(

@@ -3,12 +3,18 @@
 崩溃恢复的最后一个漏洞：工具已经执行（shell 改了文件、git 提交了），但
 checkpoint 还没记录结果。如果同一调用被重放，副作用会发生第二次。
 
-这里用 `(thread_id, call_id)` 做键，记录 `started` / `finished`：
+这里用 `(thread_id, call_id)` 做键，记录 `started` / `finished`，并额外记录
+`tool` 与参数摘要 `args_sha`：
 
 - 只有 `started` 没有 `finished` → 结果未知。**不自动重放**，把不确定性
   明确交给模型/用户；
-- 有 `finished` → 直接复用当时的结果；
+- 有 `finished` 且工具/参数一致 → 直接复用当时的结果；
+- 有 `finished` 但工具或参数不同 → 不能复用（否则同 thread 复用
+  `call_id` 会把上一轮的旧结果当成新结果回灌，真实执行被静默跳过）；
 - 没有记录 → 正常执行。
+
+旧版本日志的 `finished` 没有 `args_sha`，按 `tool` 匹配降级，保证崩溃恢复
+仍然可用。
 
 日志写在宿主的审计目录（不是工作区），因此不受沙箱故障影响。写入失败
 只降级为“没有日志”，不能阻断工具执行。
@@ -160,6 +166,7 @@ class ToolJournal:
         ok: bool,
         content: str,
         artifact: Any,
+        args: dict[str, Any] | None = None,
     ) -> None:
         text = redact_secrets(str(content))
         truncated = len(text) > MAX_RESULT_CHARS
@@ -178,25 +185,38 @@ class ToolJournal:
             artifact_truncated = True
         else:
             artifact_truncated = False
-        self._append(
-            {
-                "event": "finished",
-                "thread_id": thread_id,
-                "call_id": call_id,
-                "tool": tool,
-                "ok": bool(ok),
-                "content": text,
-                "artifact": artifact_text,
-                "artifact_truncated": artifact_truncated,
-                "content_truncated": truncated,
-            }
-        )
+        record = {
+            "event": "finished",
+            "thread_id": thread_id,
+            "call_id": call_id,
+            "tool": tool,
+            "ok": bool(ok),
+            "content": text,
+            "artifact": artifact_text,
+            "artifact_truncated": artifact_truncated,
+            "content_truncated": truncated,
+        }
+        if args is not None:
+            # 与 begin 保持同一个摘要，lookup 才能验证“是不是同一次调用”。
+            record["args_sha"] = _digest(args)
+        self._append(record)
 
-    def lookup(self, thread_id: str, call_id: str) -> dict[str, Any] | None:
+    def lookup(
+        self,
+        thread_id: str,
+        call_id: str,
+        *,
+        tool: str = "",
+        args: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         """返回该调用的最新状态；没有记录或读失败时返回 None。
 
         首次查找或文件发生变化时整文件加载一次，之后走内存索引。文件很小
         但也经不起每次副作用调用都全量扫描。
+
+        传入 `tool`/`args` 时做一致性校验：任何一项对不上都返回 None，让调用
+        方正常执行而不是回放旧结果。旧日志的 `finished` 没有 `args_sha`，
+        此时退回按 `tool` 匹配。
         """
         if not self.enabled or self.path is None:
             return None
@@ -204,7 +224,16 @@ class ToolJournal:
         if self._cache is None or state != self._cache_state:
             self._cache = self._load_cache()
             self._cache_state = state
-        return self._cache.get((thread_id, call_id))
+        record = self._cache.get((thread_id, call_id))
+        if record is None:
+            return None
+        if tool and str(record.get("tool") or "") != tool:
+            return None
+        if args is not None:
+            recorded_sha = str(record.get("args_sha") or "")
+            if recorded_sha and recorded_sha != _digest(args):
+                return None
+        return record
 
 
 def replayed_artifact(record: dict[str, Any], tool: str) -> dict[str, Any]:

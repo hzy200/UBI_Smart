@@ -141,9 +141,15 @@ _KEEPALIVE = object()
 def _events_after(
     state: RunState, last: int
 ) -> AsyncIterator[tuple[int, Event]]:
-    for seq, event in list(state.events):
-        if seq > last:
-            yield seq, event
+    # events 是 deque（按 seq 升序）。从尾部反向扫到 last 即停，
+    # 避免每个新事件都把整段 5000 条缓冲复制一遍（O(n²)）。
+    recent: list[tuple[int, Event]] = []
+    for seq, event in reversed(state.events):
+        if seq <= last:
+            break
+        recent.append((seq, event))
+    for seq, event in reversed(recent):
+        yield seq, event
 
 
 async def _next_event(queue: asyncio.Queue) -> Any:
@@ -295,7 +301,14 @@ class _AgentAppHandlers:
                 raise HTTPException(
                     status_code=400, detail="workspace 必须是绝对路径"
                 )
-        if require_workspace_root and self.settings.workspace_registry:
+        # host 工作区没有 WSL 路径，真实根在 A2L 的 root_handle 里；
+        # 用 WSL 的 AGENT_WORKSPACE_ROOT 校验空 workspace 会把所有 host
+        # 会话挡成 403（"/ 不在 ... 内"）。
+        if (
+            require_workspace_root
+            and self.settings.workspace_registry
+            and context.workspace_kind != "host"
+        ):
             allowed = str(self.settings.workspace_root or "").strip()
             if not allowed:
                 raise HTTPException(
@@ -340,7 +353,7 @@ class _AgentAppHandlers:
         except Exception:  # noqa: BLE001
             pass
 
-    def append(self, state: RunState, event: Event) -> None:
+    def append(self, state: RunState, event: Event) -> int:
         state.seq += 1
         state.events.append((state.seq, event))
         state.chars += len(event.model_dump_json())
@@ -354,19 +367,26 @@ class _AgentAppHandlers:
             _, old = state.events.popleft()
             state.chars -= len(old.model_dump_json())
         state.updated = time.monotonic()
-        try:
-            self.transport.publish(
-                f"{state.key[0]}:{state.thread_id}",
-                state.seq,
-                event.model_dump_json(),
-            )
-        except Exception:  # noqa: BLE001
-            pass
         for queue in list(state.subscribers):
             try:
                 queue.put_nowait((state.seq, event))
             except asyncio.QueueFull:
                 pass
+        return state.seq
+
+    async def publish_event(
+        self, state: RunState, seq: int, event: Event
+    ) -> None:
+        """跨进程发布放到线程池，逐条 await 保持 seq 顺序。"""
+        try:
+            await asyncio.to_thread(
+                self.transport.publish,
+                f"{state.key[0]}:{state.thread_id}",
+                seq,
+                event.model_dump_json(),
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     async def consume(
         self, state: RunState, events: AsyncIterator[Event]
@@ -375,14 +395,14 @@ class _AgentAppHandlers:
             async for event in events:
                 if _is_suspended(event):
                     state.suspended = True
-                self.append(state, event)
+                seq = self.append(state, event)
+                await self.publish_event(state, seq, event)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            self.append(
-                state,
-                RunFailed(message=f"{type(exc).__name__}: {exc}"),
-            )
+            failed = RunFailed(message=f"{type(exc).__name__}: {exc}")
+            seq = self.append(state, failed)
+            await self.publish_event(state, seq, failed)
         finally:
             if not state.suspended:
                 await self.drop_runtime(state.key, state.runtime)

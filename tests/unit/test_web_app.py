@@ -187,6 +187,23 @@ def test_runtime_config_marks_desktop_mode(settings) -> None:
     assert data["apiBaseUrl"] == ""
 
 
+def test_runtime_config_prefers_accounts_over_desktop_token(
+    settings, tmp_path
+) -> None:
+    """桌面 GUI 启用账号后必须走登录页，不能继续自动用静态 token。"""
+    secured = settings.model_copy(
+        update={
+            "control_db_url": f"sqlite:///{tmp_path / 'control.db'}",
+            "control_db_auto_create": True,
+            "web_accounts_enabled": True,
+            "web_accounts_require_mysql": False,
+        }
+    )
+    client = TestClient(web.create_app(secured, desktop_mode=True))
+    data = client.get("/config.json").json()
+    assert data["authMode"] == "local-session"
+
+
 def test_runtime_config_stays_public_when_auth_is_enabled(settings) -> None:
     locked = settings.model_copy(
         update={"web_auth_tokens": '{"secret-token": "alice"}'}
@@ -722,6 +739,55 @@ def test_thread_history_reports_unavailable(monkeypatch, settings) -> None:
     resp = TestClient(web.create_app(settings)).get("/api/thread/abc")
     assert resp.status_code == 503
     assert "checkpoint 打不开" in resp.json()["detail"]
+
+
+def test_transcript_persists_to_control_db(settings, tmp_path) -> None:
+    """配置控制面库后，完整轨迹以 MySQL/SQLite 为主，不再写审计文件。"""
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    from ubismart.control.store import ControlStore
+
+    db_path = tmp_path / "control.db"
+    control_settings = settings.model_copy(
+        update={
+            "control_db_url": f"sqlite:///{db_path}",
+            "control_db_auto_create": True,
+        }
+    )
+    client = TestClient(web.create_app(control_settings))
+    messages = [
+        {"role": "user", "text": "第一问"},
+        {"role": "assistant", "text": "第一答"},
+    ]
+    response = client.post(
+        "/api/thread/t1/transcript", json={"messages": messages}
+    )
+    assert response.status_code == 200, response.text
+
+    store = ControlStore(control_settings.control_db_url, auto_create=False)
+    try:
+        with store.engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT tenant, thread_id, owner, messages "
+                    "FROM control_session_transcripts"
+                )
+            ).all()
+    finally:
+        store.close()
+    assert len(rows) == 1
+    assert rows[0][1] == "t1"
+    assert rows[0][2]
+    assert "第一答" in rows[0][3]
+
+    legacy = (
+        Path(control_settings.resolved_audit_dir)
+        / "transcripts"
+        / "t1.json"
+    )
+    assert not legacy.exists()
 
 
 def test_transcript_roundtrip_preserves_tool_cards(settings) -> None:

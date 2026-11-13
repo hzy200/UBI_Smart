@@ -33,17 +33,25 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from ubismart.agents.tool_loop import (
+    ProgressPolicy,
+    ToolOutcome,
+    run_tool_loop,
+)
 from ubismart.config import Settings
 from ubismart.execution.context import tool_execution_context
+from ubismart.llm.context import context_budget_for
 from ubismart.llm.deepseek import with_json_output
 from ubismart.llm.prompts import (
     EXPLORE_PROMPT,
     EXPLORE_REPORT_PROMPT,
     REVIEW_PROMPT,
     REVIEW_REPORT_PROMPT,
+    bounded_memories,
 )
+from ubismart.platform.blocking import run_blocking
 from ubismart.protocol.messages import text_of
 from ubismart.session.recovery import retry_async
 from ubismart.tools.artifacts import SubAgentArtifact, unpack
@@ -80,12 +88,35 @@ class Citation(BaseModel):
     note: str = Field(default="", description="这一行支持了什么结论")
 
 
+class FindingEvidence(BaseModel):
+    """一条 finding 的证据引用。"""
+
+    path: str = Field(description="工作区相对路径")
+    line: int = Field(default=0, description="实际行号；无法确定时填 0")
+
+
+class Finding(BaseModel):
+    """带证据引用的结论；兼容旧的纯字符串输出。"""
+
+    text: str = Field(description="一句话结论")
+    evidence_refs: list[FindingEvidence] = Field(
+        default_factory=list, description="支撑该结论的路径/行号"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_string(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return {"text": value}
+        return value
+
+
 class ExploreReport(BaseModel):
     """子智能体返回给主智能体的结构化探索报告。"""
 
     summary: str = Field(description="一段话回答探索目标")
     relevant_files: list[str] = Field(default_factory=list, description="相关文件路径")
-    findings: list[str] = Field(default_factory=list, description="关键发现")
+    findings: list[Finding] = Field(default_factory=list, description="关键发现")
     citations: list[Citation] = Field(
         default_factory=list,
         description="支撑结论的 file:line 证据；path 必须真实存在",
@@ -135,6 +166,7 @@ def _task_text(
     goal: str,
     paths: list[str],
     session_brief: str = "",
+    acceptance: list[str] | None = None,
 ) -> str:
     path_text = "\n".join(f"- {path}" for path in paths) if paths else "（未指定，自行定位）"
     brief = (
@@ -142,11 +174,18 @@ def _task_text(
         if session_brief.strip()
         else ""
     )
+    acceptance_text = (
+        "\n\n验收标准：\n"
+        + "\n".join(f"- {item}" for item in acceptance)
+        if acceptance
+        else ""
+    )
     return (
         f"{brief}"
         f"当前用户请求：{parent_request or '（未提供）'}\n\n"
         f"探索目标：{goal or '（未提供）'}\n\n"
         f"优先查看的路径：\n{path_text}"
+        f"{acceptance_text}"
     )
 
 
@@ -209,6 +248,33 @@ def _normalize_citation_path(path: str) -> str:
     return posixpath.normpath(text).lstrip("/")
 
 
+def _validated_findings(
+    findings: list[Finding],
+    records: list[dict[str, Any]],
+    citation_validator: Callable[[str, int], bool] | None,
+) -> list[str]:
+    """有证据的结论保留；没有可校验证据的降级为“待核实”。"""
+    seen_paths = _seen_paths(records)
+    out: list[str] = []
+    for finding in findings:
+        text = finding.text.strip()
+        if not text:
+            continue
+        verified = False
+        for ref in finding.evidence_refs:
+            normalized = _normalize_citation_path(ref.path)
+            if normalized and normalized in seen_paths:
+                verified = True
+                break
+            if citation_validator is not None and citation_validator(
+                str(ref.path), int(ref.line or 0)
+            ):
+                verified = True
+                break
+        out.append(text if verified else f"待核实：{text}")
+    return out
+
+
 def _seen_paths(records: list[dict[str, Any]]) -> set[str]:
     """子智能体本次成功读取/检索过的路径。
 
@@ -245,8 +311,12 @@ def _clean_items(items: list[str] | None, limit: int = _MAX_REPORT_ITEMS) -> lis
 
 def render_subagent_result(artifact: SubAgentArtifact, *, limit: int = 6_000) -> str:
     """把结构化结果压成主模型可读的紧凑文本。"""
+    if artifact.citations:
+        provenance = f"[已验证, citations={len(artifact.citations)}]"
+    else:
+        provenance = "[仅摘要，需核对]"
     lines = [
-        f"[探索子智能体] 目标：{artifact.goal}",
+        f"[探索子智能体]{provenance} 目标：{artifact.goal}",
         f"状态：{artifact.status}",
         f"结论：{artifact.summary}",
     ]
@@ -313,6 +383,7 @@ def make_readonly_runner(
     report_llm = with_json_output(llm, ExploreReport, include_raw=True)
     max_rounds = max(int(settings.explore_max_rounds), 1)
     timeout = max(int(settings.explore_timeout), 1)
+    context_budget = context_budget_for(settings, role)
 
     async def run(
         *,
@@ -350,8 +421,17 @@ def make_readonly_runner(
 
         repo_map = str(args.get("repo_map") or "").strip()
         session_brief = str(args.get("session_brief") or "").strip()
+        acceptance = [
+            str(item).strip()
+            for item in (args.get("acceptance") or [])
+            if str(item).strip()
+        ]
         task_text = _task_text(
-            parent_request, goal, paths, session_brief=session_brief
+            parent_request,
+            goal,
+            paths,
+            session_brief=session_brief,
+            acceptance=acceptance,
         )
         if repo_map:
             task_text += (
@@ -362,141 +442,113 @@ def make_readonly_runner(
         system_text = system_prompt.format(
             cwd=cwd or "（未指定）", max_rounds=task_rounds
         )
+        # 静态项目指令放在任务相关记忆之前：同一批 worker 的这段前缀完全
+        # 相同，provider 的 prefix cache 才能复用；记忆按任务检索，放前面
+        # 会让每条 worker 从第一行就分叉。
+        instructions = str(args.get("instructions") or "").strip()
+        if instructions:
+            system_text += f"\n\n{instructions}"
         # 编排器按任务目标筛过的项目约定；与主 agent 的注入同源
-        memories = [
-            str(fact).strip()
-            for fact in (args.get("memories") or [])
-            if str(fact).strip()
-        ]
+        memories = bounded_memories(args.get("memories"))
         if memories:
             system_text += (
                 "\n\n关于这个项目的长期记忆（可信，必须遵守）：\n"
                 + "\n".join(f"- {fact}" for fact in memories)
             )
-        instructions = str(args.get("instructions") or "").strip()
-        if instructions:
-            system_text += f"\n\n{instructions}"
         messages: list[Any] = [
             SystemMessage(content=system_text),
             HumanMessage(content=task_text),
         ]
-        records: list[dict[str, Any]] = []
-        input_tokens = 0
-        output_tokens = 0
-        llm_ms = 0
-        tool_ms = 0
-        rounds = 0
-        error = ""
-        truncated = False
-        responded = False
-        cancelled = False
-        budget_exhausted = False
-        timed_out = False
-        final_text = ""
+        def _evidence_key(call: dict[str, Any]) -> str | None:
+            if str(call.get("name", "")) not in {
+                "file_read",
+                "search_code",
+                "find_files",
+                "symbol_search",
+            }:
+                return None
+            args = call.get("args") or {}
+            value = (
+                args.get("path")
+                or args.get("file")
+                or args.get("target")
+                or args.get("query")
+            )
+            text = str(value or "").strip()
+            return text or None
 
-        async def _loop() -> None:
-            nonlocal input_tokens, output_tokens, rounds, truncated, responded
-            nonlocal cancelled, budget_exhausted, final_text
-            nonlocal llm_ms, tool_ms
-            for round_index in range(1, task_rounds + 1):
-                if cancel is not None and cancel():
-                    cancelled = True
-                    return
-                rounds = round_index
-                llm_started = time.monotonic()
-                response = await retry_async(
-                    lambda: child_llm.ainvoke(messages, child_config),
-                    attempts=settings.retry_attempts,
-                    base_delay=settings.retry_base_delay_s,
-                    max_delay=settings.retry_max_delay_s,
-                    max_total_wait=settings.retry_max_total_wait_s,
-                    label=f"{role}:llm",
+        async def _execute_tool(
+            name: str,
+            call_id: str,
+            call_args: dict[str, Any],
+            round_index: int,
+            index: int,
+        ) -> ToolOutcome:
+            tool = tool_map.get(name)
+            if tool is None:
+                return ToolOutcome(
+                    content=(
+                        f"错误：子智能体没有 {name} 工具。"
+                        f"可用工具：{sorted(tool_map)}"
+                    ),
+                    ok=False,
                 )
-                llm_ms += int((time.monotonic() - llm_started) * 1000)
-                responded = True
-                used_in, used_out = _usage(response)
-                input_tokens += used_in
-                output_tokens += used_out
-                messages.append(response)
-                if (
-                    task_tokens > 0
-                    and input_tokens + output_tokens >= task_tokens
-                ):
-                    budget_exhausted = True
-                    truncated = True
-                    final_text = text_of(response).strip()
-                    return
-
-                calls = getattr(response, "tool_calls", None) or []
-                if not calls:
-                    # 收尾消息若已经是约定 JSON，宿主直接采用，省掉第二次
-                    # 报告 LLM 调用；解析失败才回退。
-                    final_text = text_of(response).strip()
-                    return
-
-                for index, call in enumerate(calls):
-                    if cancel is not None and cancel():
-                        cancelled = True
-                        return
-                    name = str(call.get("name", ""))
-                    tool_call_id = str(call.get("id", "")) or f"r{round_index}-{index}"
-                    call_args = dict(call.get("args") or {})
-                    tool = tool_map.get(name)
-                    ok = False
-                    duration_ms = 0
-                    if tool is None:
-                        content = (
-                            f"错误：子智能体没有 {name} 工具。"
-                            f"可用工具：{sorted(tool_map)}"
-                        )
-                    else:
-                        tool_started = time.monotonic()
-                        try:
-                            with tool_execution_context(
-                                agent_id, tool_call_id
-                            ):
-                                raw = await asyncio.to_thread(
-                                    tool.invoke,
-                                    call_args,
-                                    child_config,
-                                )
-                            content, artifact = unpack(raw)
-                            ok = (
-                                bool(artifact.get("ok", True))
-                                if isinstance(artifact, dict)
-                                else True
-                            )
-                        except Exception as exc:  # noqa: BLE001 - 子工具失败回灌给子模型
-                            content = f"工具执行异常：{type(exc).__name__}: {exc}"
-                        duration_ms = int((time.monotonic() - tool_started) * 1000)
-                        tool_ms += duration_ms
-                    records.append(
-                        {
-                            "call_id": tool_call_id,
-                            "name": name,
-                            "args": call_args,
-                            "ok": ok,
-                            "duration_ms": duration_ms,
-                            "round": round_index,
-                        }
+            tool_started = time.monotonic()
+            try:
+                with tool_execution_context(agent_id, call_id):
+                    raw = await run_blocking(
+                        tool.invoke, call_args, child_config
                     )
-                    messages.append(
-                        ToolMessage(
-                            content=content,
-                            tool_call_id=tool_call_id,
-                            name=name,
-                        )
-                    )
-            # 跑满轮次时仍有工具调用：强制收尾，报告可能不完整
-            truncated = True
+                content, artifact = unpack(raw)
+                ok = (
+                    bool(artifact.get("ok", True))
+                    if isinstance(artifact, dict)
+                    else True
+                )
+            except Exception as exc:  # noqa: BLE001 - 子工具失败回灌给子模型
+                content = f"工具执行异常：{type(exc).__name__}: {exc}"
+                ok = False
+            return ToolOutcome(
+                content=content,
+                ok=ok,
+                duration_ms=int(
+                    (time.monotonic() - tool_started) * 1000
+                ),
+            )
 
-        try:
-            await asyncio.wait_for(_loop(), timeout=task_timeout)
-        except TimeoutError:
-            timed_out = True
-            error = f"探索超时（>{task_timeout}s）"
-        except Exception as exc:  # noqa: BLE001 - 子智能体失败不能拖垮主图
-            error = f"{type(exc).__name__}: {exc}"
+        loop = await run_tool_loop(
+            llm=child_llm,
+            messages=messages,
+            config=child_config,
+            max_rounds=task_rounds,
+            timeout_s=task_timeout,
+            max_tokens=task_tokens,
+            cancel=cancel,
+            executor=_execute_tool,
+            max_concurrent_tools=settings.max_concurrent_tools,
+            retry_attempts=settings.retry_attempts,
+            retry_base_delay=settings.retry_base_delay_s,
+            retry_max_delay=settings.retry_max_delay_s,
+            retry_max_total_wait=settings.retry_max_total_wait_s,
+            label=f"{role}:llm",
+            timeout_error=f"探索超时（>{task_timeout}s）",
+            progress=ProgressPolicy(evidence_key=_evidence_key),
+            context_budget=context_budget,
+        )
+        records = loop.records
+        input_tokens = loop.input_tokens
+        output_tokens = loop.output_tokens
+        llm_ms = loop.llm_ms
+        tool_ms = loop.tool_ms
+        rounds = loop.rounds
+        error = loop.error
+        truncated = loop.truncated
+        responded = loop.responded
+        cancelled = loop.cancelled
+        budget_exhausted = loop.budget_exhausted
+        timed_out = loop.timed_out
+        final_text = loop.final_text
+        stale_exhausted = loop.stale_exhausted
 
         report: ExploreReport | None = None
         if responded and not cancelled:
@@ -576,7 +628,9 @@ def make_readonly_runner(
             )
             summary = report.summary
             relevant_files = report.relevant_files
-            findings = list(report.findings)
+            findings = _validated_findings(
+                report.findings, records, citation_validator
+            )
             if rejected_citations:
                 findings.append(
                     f"引用校验未通过：{rejected_citations} 条（已剔除）"
@@ -594,6 +648,9 @@ def make_readonly_runner(
             findings = []
             open_questions = []
             next_steps = []
+
+        if stale_exhausted:
+            findings.append("连续两轮没有新增证据，已提前收尾")
 
         summary = summary.strip() or "探索未完成。"
         if len(summary) > settings.explore_max_report_chars:

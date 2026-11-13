@@ -33,7 +33,20 @@ def main() -> int:
     )
     parser.add_argument("--out", default="", help="备份目录")
     parser.add_argument("--keep", type=int, default=7, help="保留份数")
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="删除超出 --keep 的旧备份（必须同时传 --confirm）",
+    )
+    parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="确认执行旧备份轮换删除",
+    )
     args = parser.parse_args()
+    if args.prune and not args.confirm:
+        print("--prune 需要同时传 --confirm", file=sys.stderr)
+        return 2
     if not str(args.url or "").strip():
         print("必须提供 --url 或设置 AGENT_CONTROL_DB_URL", file=sys.stderr)
         return 2
@@ -42,6 +55,7 @@ def main() -> int:
             args.url,
             args.out or None,
             keep=max(0, args.keep),
+            prune=bool(args.prune and args.confirm),
         )
     except Exception as exc:  # noqa: BLE001 - CLI 要可读
         print(

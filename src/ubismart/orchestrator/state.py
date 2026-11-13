@@ -122,6 +122,8 @@ class OrchestratorState(TypedDict, total=False):
     # 已成功合并到主工作区的文件路径；顺序写的 stage>0 worker 用它做
     # 基线注入与脏文件归属校验。
     merged_paths: list[str]
+    # 已合并状态对应的临时 commit SHA；同一批 implement 共享，合并后失效。
+    worktree_base: str
     # 本 run 的合并批次审计（最近 20 批）：任务 id、是否增量、合并结果。
     merge_batches: list[dict[str, Any]]
     # 自适应并发/退避状态（墙钟 + 计数），跨 checkpoint 边界保留。

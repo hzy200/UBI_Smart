@@ -56,6 +56,9 @@ class StreamManager:
         self.drop_runtime = drop_runtime
         self.streams: dict[tuple[str, str], StreamEntry] = {}
         self.registry_lock = threading.Lock()
+        # guard 与 start 之间隔着若干 await；两个并发 resume 可能都通过
+        # guard。reserve 在事件循环内同步占位，start 消费、异常时 release。
+        self._reserved: set[tuple[str, str]] = set()
 
     def append_event(self, entry: StreamEntry, event: Event) -> None:
         entry.seq += 1
@@ -70,20 +73,31 @@ class StreamManager:
             for _, old in dropped:
                 entry.chars -= len(old.model_dump_json())
         entry.updated = time.monotonic()
-        if self.transport is not None:
-            try:
-                self.transport.publish(
-                    event_key(entry.key[0], entry.public_thread),
-                    entry.seq,
-                    event.model_dump_json(),
-                )
-            except Exception:  # noqa: BLE001 - 传输故障不能中断运行
-                _LOG.warning("事件传输发布失败", exc_info=True)
         for queue in list(entry.subscribers):
             try:
                 queue.put_nowait((entry.seq, event))
             except asyncio.QueueFull:
                 pass
+
+    async def publish_event(
+        self, entry: StreamEntry, event: Event
+    ) -> None:
+        """把事件发布到跨进程传输；阻塞式 Redis 调用放到线程池。
+
+        发布仍在同一协程里逐条 await，因此 seq 顺序不变；只是不再阻塞
+        事件循环。传输故障只记日志，不中断运行。
+        """
+        if self.transport is None:
+            return
+        try:
+            await asyncio.to_thread(
+                self.transport.publish,
+                event_key(entry.key[0], entry.public_thread),
+                entry.seq,
+                event.model_dump_json(),
+            )
+        except Exception:  # noqa: BLE001 - 传输故障不能中断运行
+            _LOG.warning("事件传输发布失败", exc_info=True)
 
     async def record_event_notification(
         self, user_name: str, public_thread: str, event: Event
@@ -133,6 +147,7 @@ class StreamManager:
                 if is_suspended(event):
                     entry.suspended = True
                 self.append_event(entry, event)
+                await self.publish_event(entry, event)
                 await self.record_event_notification(
                     entry.key[0], entry.public_thread, event
                 )
@@ -141,8 +156,15 @@ class StreamManager:
         except Exception as exc:  # noqa: BLE001 - 错误以事件形式送达订阅者
             failed = RunFailed(message=f"{type(exc).__name__}: {exc}")
             self.append_event(entry, failed)
+            await self.publish_event(entry, failed)
         finally:
-            if not entry.suspended:
+            # 只有“当前流仍是这个 key 的登记项”且 runtime 没有被另一个流
+            # 驱动时才关闭。后到者的 busy 流不能把胜者的共享 runtime 关掉。
+            if (
+                not entry.suspended
+                and self.streams.get(entry.key) is entry
+                and not getattr(entry.runtime, "_stream_active", False)
+            ):
                 await self.drop_runtime(entry.key, entry.runtime)
             entry.done = True
             entry.updated = time.monotonic()
@@ -152,10 +174,44 @@ class StreamManager:
                 except asyncio.QueueFull:
                     pass
 
+    def reserve(
+        self, key: tuple[str, str], *, require_suspended: bool = False
+    ) -> None:
+        """同步占位：防止两个并发请求都通过 guard 后再各自 start。
+
+        跨进程 resume 没有本地流时仍然放行（与 `guard` 语义一致）。
+        """
+        if key in self._reserved:
+            raise HTTPException(
+                status_code=409,
+                detail="该会话已有正在启动的事件流；请稍后重试",
+            )
+        old = self.streams.get(key)
+        if old is not None:
+            if not old.done:
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话已有运行中的事件流；请等待或先取消",
+                )
+            if require_suspended and not old.suspended:
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话没有待审批的挂起",
+                )
+        self._reserved.add(key)
+
+    def release(self, key: tuple[str, str]) -> None:
+        self._reserved.discard(key)
+
     def guard(
         self, key: tuple[str, str], *, require_suspended: bool = False
     ) -> None:
         """拒绝在 active 流上再启动 resume；跨进程 resume 没有流时放行。"""
+        if key in self._reserved:
+            raise HTTPException(
+                status_code=409,
+                detail="该会话已有正在启动的事件流；请稍后重试",
+            )
         old = self.streams.get(key)
         if old is None:
             return
@@ -177,6 +233,7 @@ class StreamManager:
         runtime: Any,
         events: AsyncIterator[Event],
     ) -> StreamEntry:
+        self._reserved.discard(key)
         old = self.streams.pop(key, None)
         # 序号跨 resume/进程重启保持单调；传输层可能保留旧进程的事件。
         base_seq = old.seq if old is not None else 0
@@ -323,7 +380,8 @@ class StreamManager:
                     entry = self.get_entry(*key)
                     if entry is not None:
                         entry.last_active = time.monotonic()
-                else:
+                elif not getattr(runtime, "_stream_active", False):
+                    # 与 buffered 路径同源：不能关闭另一个流正在驱动的 runtime。
                     await self.drop_runtime(key, runtime)
 
         return StreamingResponse(

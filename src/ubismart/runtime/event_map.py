@@ -202,6 +202,9 @@ class EventMapMixin:
 
         trim = update.get("context_trim")
         if isinstance(trim, dict):
+            reported = getattr(
+                _last_message(update), "usage_metadata", None
+            ) or {}
             yield ContextTrimmed(
                 node=str(trim.get("node") or node),
                 trimmed=int(trim.get("trimmed", 0) or 0),
@@ -210,6 +213,9 @@ class EventMapMixin:
                 before_tokens=int(trim.get("before_tokens", 0) or 0),
                 after_tokens=int(trim.get("after_tokens", 0) or 0),
                 escalated=bool(trim.get("escalated")),
+                budget_chars=int(trim.get("budget_chars", 0) or 0),
+                budget_tokens=int(trim.get("budget_tokens", 0) or 0),
+                reported_tokens=int(reported.get("input_tokens") or 0),
             )
 
         # Phase 3D：四个 steering 消费点共用同一套事件载荷。
@@ -240,6 +246,22 @@ class EventMapMixin:
                 task_id=str(applied.get("task_id", "")),
                 detail=str(applied.get("detail", "")),
             )
+        if "plan" in update:
+            # direct 模式 /add 会直接改写计划。事件层必须同步，否则下一次
+            # StepStarted 用的是旧 plan，文案为空、total 也不对。
+            steps = [step for step in (update.get("plan") or []) if step]
+            kinds = [str(kind) for kind in (update.get("plan_kinds") or [])]
+            ctx.plan = steps
+            ctx.progress["plan"] = steps
+            if kinds:
+                ctx.plan_kinds = kinds
+                ctx.progress["plan_kinds"] = kinds
+            yield PlanRevised(
+                steps=steps,
+                kinds=kinds or ctx.plan_kinds,
+                step_idx=ctx.step_idx,
+                plan_version=int(ctx.progress.get("plan_version", 0) or 0),
+            )
         if update.get("steering_cancelled"):
             yield from self._close_step(ctx, cancelled=True)
 
@@ -252,6 +274,7 @@ class EventMapMixin:
         ctx.progress["plan"] = ctx.plan
         ctx.progress["plan_kinds"] = ctx.plan_kinds
         ctx.progress["step_idx"] = 0
+        ctx.progress["plan_version"] = int(update.get("plan_version") or 0)
         if ctx.plan:
             # 降级必须同时进事件与审计：只在事件里说的话，
             # 事后复盘仍然查不到「这次规划其实是失败的」。
@@ -618,6 +641,7 @@ class EventMapMixin:
         ctx.plan = revised
         ctx.progress["plan"] = ctx.plan
         ctx.progress["plan_kinds"] = plan_kinds
+        ctx.progress["plan_version"] = int(update.get("plan_version") or 0)
         self._audit(
             AuditRecord(
                 ts=now_iso(),

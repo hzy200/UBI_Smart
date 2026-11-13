@@ -18,6 +18,7 @@ from ubismart.control.credentials import (
     find_master_key_material,
 )
 from ubismart.control.store import ControlStore
+from ubismart.control.write_guard import confirmed_writes
 
 OLD = b"a" * 32
 NEW = b"b" * 32
@@ -30,14 +31,22 @@ def main() -> int:
         store = ControlStore(url)
         try:
             credentials = CredentialStore(store.engine, OLD)
-            credentials.set("default", "alice", "deepseek", "sk-drill-1234")
+            with confirmed_writes(
+                actor="secret-key-drill", action="seed", source="cli"
+            ):
+                credentials.set(
+                    "default", "alice", "deepseek", "sk-drill-1234"
+                )
             backup_dir = root / "backups"
             backup(url, backup_dir, keep=1)
             before = find_master_key_material(backup_dir, OLD)
             if before:
                 raise AssertionError(f"备份目录误含主密钥：{before}")
 
-            rotated = credentials.rotate(OLD, NEW, new_version=2)
+            with confirmed_writes(
+                actor="secret-key-drill", action="rotate", source="cli"
+            ):
+                rotated = credentials.rotate(OLD, NEW, new_version=2)
             if rotated != 1:
                 raise AssertionError("轮换行数不正确")
             if credentials.get("default", "alice", "deepseek") != (

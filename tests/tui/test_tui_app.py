@@ -35,6 +35,7 @@ from ubismart.events import (
     SteeringApplied,
     StepFinished,
     StepStarted,
+    TaskBlocked,
     TaskGraphCreated,
     TaskGraphExtended,
     ToolCallFinished,
@@ -1238,6 +1239,36 @@ def test_task_panel_tracks_workers() -> None:
             assert "t1" in text
             assert "explore" in text
             assert "success" in text
+
+    _run(scenario())
+
+
+def test_task_blocked_marks_task_panel() -> None:
+    async def scenario() -> None:
+        runtime = FakeRuntime(
+            [
+                TaskGraphCreated(
+                    tasks=[
+                        {"id": "t1", "role": "explore", "goal": "定位"},
+                    ]
+                ),
+                TaskBlocked(
+                    task_id="t1", role="explore", reason="依赖失败"
+                ),
+                RunFinished(thread_id="t"),
+            ]
+        )
+        app = AgentTuiApp(runtime_factory=lambda: runtime)
+
+        async with app.run_test() as pilot:
+            app.query_one("#prompt", Input).value = "go"
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.pause()
+
+            text = _widget_text(app, "#tasks")
+            assert "blocked" in text
+            assert "依赖失败" in text
 
     _run(scenario())
 

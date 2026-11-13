@@ -96,9 +96,23 @@ def build_orchestrator_subgraph(
         )
     repo_map_builder = None
     if bool(getattr(settings, "orchestrator_repo_map_lazy", False)):
-        repo_map_builder = lambda: build_repo_map_summary(  # noqa: E731
-            sandbox, root, settings
-        )
+
+        def _build_repo_map(request: str, knowledge_run_id: str) -> dict:
+            store = None
+            if knowledge_run_id:
+                from ubismart.knowledge.store import KnowledgeStore
+
+                store = KnowledgeStore(sandbox, root)
+            return build_repo_map_summary(
+                sandbox,
+                root,
+                settings,
+                request=request,
+                knowledge_store=store,
+                knowledge_run_id=knowledge_run_id,
+            )
+
+        repo_map_builder = _build_repo_map
 
     graph.add_node("survey", make_survey_node(sandbox, root, settings))
     graph.add_node(

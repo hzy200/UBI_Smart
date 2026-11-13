@@ -31,6 +31,10 @@ export const view_modelMixin = {
     return this.loginError || '输入访问 token（桌面端会自动填入）';
   },
   get workspaceLabel() { return this.workspace || '未选择工作区'; },
+  get workspaceTitle() { return `当前工作文件夹：${this.workspaceLabel}`; },
+  get libraryEntryLabel() {
+    return `${this.t('nav.library')}：${this.t('library.entryHint')}`;
+  },
   providerKey(provider) { return `${provider.name}:${provider.model}`; },
   providerLabel(provider) { return `${provider.name} / ${provider.model}`; },
   syncModel() {
@@ -69,6 +73,7 @@ export const view_modelMixin = {
       tool_calls: Number(task.tool_calls || 0),
       attempt: Number(task.attempt || 1),
       merge_error: task.merge_error || '',
+      blocked_reason: task.blocked_reason || '',
       _status: status,
       _cls: `task-${status}`,
       _text: `${task.id || task.task_id || ''} ${task.goal || ''}`,

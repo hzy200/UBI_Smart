@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from ubismart.control.leases import LeaseHeartbeat, LeaseHeld, RunLeaseStore
 from ubismart.control.schema import Base, RunLease
+from ubismart.control.write_guard import confirmed_writes
 from ubismart.web.routes.runs import lease_conflict_detail
 from ubismart.web.services import AgentGateway, _terminal_marker
 
@@ -129,10 +130,13 @@ def test_concurrent_acquire_grants_exactly_one_lease(tmp_path) -> None:
 
     def _worker(index: int) -> None:
         try:
-            barrier.wait(timeout=10)
-            granted.append(
-                leases.acquire("alice:t1", f"a2-{index}", ttl_s=60)
-            )
+            with confirmed_writes(
+                actor="test", action="concurrency", source="test"
+            ):
+                barrier.wait(timeout=10)
+                granted.append(
+                    leases.acquire("alice:t1", f"a2-{index}", ttl_s=60)
+                )
         except LeaseHeld as exc:
             rejected.append(exc)
         except BaseException as exc:  # noqa: BLE001 - 线程里要收集意外失败

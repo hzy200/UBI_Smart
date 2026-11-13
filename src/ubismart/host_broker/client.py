@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 import time
 from typing import Any
@@ -27,6 +28,8 @@ from ubismart.host_broker.protocol import (
     make_request,
 )
 from ubismart.host_broker.transport import Transport
+
+_LOG = logging.getLogger(__name__)
 
 
 class HostBrokerError(RuntimeError):
@@ -282,16 +285,19 @@ class HostBrokerClient:
                 self._handle_frame(frame)
         except asyncio.CancelledError:
             return
-        except ProtocolError:
+        except ProtocolError as exc:
             self.state = "offline"
+            _LOG.warning("A2L 读循环协议错误：%s", exc)
             self._fail_pending("协议错误")
             return
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 读循环异常必须转离线
             self.state = "offline"
+            _LOG.warning("A2L 读循环异常：%s", exc)
             self._fail_pending("A2L 连接异常")
             return
         if not self._closing:
             self.state = "offline"
+            _LOG.warning("A2L 连接已断开（对端关闭）")
             self._fail_pending("A2L 连接已断开")
 
     def _handle_frame(self, frame: Frame) -> None:
@@ -321,14 +327,19 @@ class HostBrokerClient:
             while not self._closing and self.state == "online":
                 await self._send(make_heartbeat())
                 await asyncio.sleep(self.heartbeat_s)
-                if time.monotonic() - self._last_seen > self.heartbeat_s * 3:
+                idle = time.monotonic() - self._last_seen
+                if idle > self.heartbeat_s * 3:
                     self.state = "offline"
+                    _LOG.warning(
+                        "A2L 心跳超时：%.1fs 未收到任何帧", idle
+                    )
                     self._fail_pending("心跳超时")
                     return
         except asyncio.CancelledError:
             return
-        except HostBrokerError:
+        except HostBrokerError as exc:
             self.state = "offline"
+            _LOG.warning("A2L 心跳发送失败：%s", exc)
             self._fail_pending("心跳发送失败")
 
     def _fail_pending(self, message: str) -> None:

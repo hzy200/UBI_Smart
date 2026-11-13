@@ -8,14 +8,235 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_openai import ChatOpenAI
 
 from ubismart.config import Settings
 from ubismart.llm.ratelimit import GLOBAL_LIMITER
 from ubismart.llm.router import ProviderRouter
 from ubismart.platform.secrets_store import SecretStore
+from ubismart.protocol.messages import reasoning_of
+
+# 流式分块里累计的“完整思考”暂存键；合并后再提升为 reasoning_content。
+_FULL_REASONING_KEY = "__reasoning_full__"
+# thinking 模式下，历史上每条 assistant 消息都必须带 reasoning_content；
+# 有些短回答本来就没有思考内容，用空格占位即可（DeepSeek 不校验语义）。
+_MISSING_REASONING = " "
+
+
+class DeepSeekChatOpenAI(ChatOpenAI):
+    """把 thinking 模式的 reasoning_content 原样带回请求。
+
+    DeepSeek 的 thinking 模型（如 deepseek-flash）要求下一轮请求里保留
+    上一轮 assistant 消息的 `reasoning_content`，否则多轮工具调用会 400：
+    `The reasoning_content in the thinking mode must be passed back`。
+    langchain-openai 的转换会丢弃这个字段，这里在流式/非流式两条路径
+    都捕获，并在构造请求载荷时写回 assistant 消息。
+
+    流式路径不能在每个 chunk 上写完整值（LangChain 合并 additional_kwargs
+    时保留第一个值），所以逐块保留 delta 供 UI 显示，另用临时键把完整值
+    带到最后一个 chunk，再在 invoke/ainvoke 返回前提升。
+    """
+
+    @staticmethod
+    def _promote_full_reasoning(result: Any) -> Any:
+        if isinstance(result, AIMessage):
+            extra = dict(getattr(result, "additional_kwargs", {}) or {})
+            full = extra.pop(_FULL_REASONING_KEY, "")
+            if isinstance(full, str) and full:
+                extra["reasoning_content"] = full
+                result.additional_kwargs = extra
+        return result
+
+    def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        return self._promote_full_reasoning(
+            super().invoke(input, config, **kwargs)
+        )
+
+    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        return self._promote_full_reasoning(
+            await super().ainvoke(input, config, **kwargs)
+        )
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: dict | None,
+    ) -> Any:
+        generation = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if generation is None:
+            return generation
+        choices = (
+            chunk.get("choices")
+            or chunk.get("chunk", {}).get("choices")
+            or []
+        )
+        if not choices:
+            return generation
+        delta = choices[0].get("delta") or {}
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        message = getattr(generation, "message", None)
+        if reasoning and isinstance(message, AIMessageChunk):
+            # 逐块 delta，供 UI 的 reasoning_of 实时展示。
+            message.additional_kwargs["reasoning_content"] = str(reasoning)
+        return generation
+
+    @staticmethod
+    def _reasoning_delta(generation: Any) -> str:
+        message = getattr(generation, "message", None)
+        if isinstance(message, AIMessageChunk):
+            value = message.additional_kwargs.get("reasoning_content")
+            if isinstance(value, str) and value:
+                return value
+        return ""
+
+    @staticmethod
+    def _stamp_full_reasoning(generation: Any, parts: list[str]) -> None:
+        message = getattr(generation, "message", None)
+        if isinstance(message, AIMessageChunk) and parts:
+            message.additional_kwargs[_FULL_REASONING_KEY] = "".join(
+                parts
+            ).strip()
+
+    def _stream(
+        self,
+        messages: list[Any],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        *,
+        stream_usage: bool | None = None,
+        **kwargs: Any,
+    ) -> Iterator[Any]:
+        parts: list[str] = []
+        pending = None
+        for generation in super()._stream(
+            messages,
+            stop=stop,
+            run_manager=run_manager,
+            stream_usage=stream_usage,
+            **kwargs,
+        ):
+            delta = self._reasoning_delta(generation)
+            if delta:
+                parts.append(delta)
+            if pending is not None:
+                yield pending
+            pending = generation
+        if pending is not None:
+            self._stamp_full_reasoning(pending, parts)
+            yield pending
+
+    async def _astream(
+        self,
+        messages: list[Any],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        *,
+        stream_usage: bool | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[Any]:
+        parts: list[str] = []
+        pending = None
+        async for generation in super()._astream(
+            messages,
+            stop=stop,
+            run_manager=run_manager,
+            stream_usage=stream_usage,
+            **kwargs,
+        ):
+            delta = self._reasoning_delta(generation)
+            if delta:
+                parts.append(delta)
+            if pending is not None:
+                yield pending
+            pending = generation
+        if pending is not None:
+            self._stamp_full_reasoning(pending, parts)
+            yield pending
+
+    def _create_chat_result(
+        self, response: Any, generation_info: dict | None = None
+    ) -> Any:
+        result = super()._create_chat_result(response, generation_info)
+        if isinstance(response, dict):
+            choices = response.get("choices") or []
+        else:
+            try:
+                choices = response.model_dump(warnings=False).get("choices") or []
+            except Exception:  # noqa: BLE001 - 捕获失败不影响主响应
+                choices = []
+        for generation, choice in zip(
+            result.generations, choices, strict=False
+        ):
+            raw = choice.get("message") or {}
+            reasoning = raw.get("reasoning_content") or raw.get("reasoning")
+            message = getattr(generation, "message", None)
+            if reasoning and isinstance(message, AIMessage):
+                message.additional_kwargs = {
+                    **dict(message.additional_kwargs or {}),
+                    "reasoning_content": str(reasoning),
+                }
+        return result
+
+    def _thinking_model(self) -> bool:
+        """只有 DeepSeek thinking 模型才要求回传 reasoning_content。"""
+        name = str(getattr(self, "model_name", "") or "").lower()
+        base = str(getattr(self, "openai_api_base", "") or "").lower()
+        if "deepseek" not in base and "deepseek" not in name:
+            return False
+        return any(
+            token in name for token in ("flash", "reasoner", "thinking", "r1")
+        )
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        try:
+            messages = self._convert_input(input_).to_messages()
+        except Exception:  # noqa: BLE001 - 转换失败时保持原载荷
+            return payload
+        wire = payload.get("messages")
+        if not isinstance(wire, list) or len(wire) != len(messages):
+            return payload
+        thinking = self._thinking_model()
+        # 只有最近一条 assistant 的推理会被后续生成用到；历史推理每轮
+        # 重复回传是纯输入成本。thinking 模式要求字段存在，旧消息压成
+        # 占位符即可（DeepSeek 不校验语义）。
+        last_assistant = -1
+        for index, source in enumerate(messages):
+            if isinstance(source, AIMessage):
+                last_assistant = index
+        for index, (source, target) in enumerate(
+            zip(messages, wire, strict=False)
+        ):
+            if (
+                not isinstance(source, AIMessage)
+                or not isinstance(target, dict)
+                or target.get("role") != "assistant"
+            ):
+                continue
+            reasoning = reasoning_of(source)
+            if reasoning:
+                target["reasoning_content"] = (
+                    reasoning
+                    if index == last_assistant
+                    else _MISSING_REASONING
+                )
+            elif thinking:
+                # 短回答可能没有思考内容，但 thinking 模式要求字段存在。
+                target["reasoning_content"] = _MISSING_REASONING
+        return payload
 
 
 class MissingApiKeyError(RuntimeError):
@@ -188,7 +409,7 @@ def build_llm(
     for spec in specs:
         model = model_override or spec["model"]
         models.append(
-            ChatOpenAI(
+            DeepSeekChatOpenAI(
                 model=model,
                 api_key=spec["api_key"],
                 base_url=spec["base_url"],

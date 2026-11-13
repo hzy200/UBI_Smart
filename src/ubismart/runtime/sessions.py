@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -18,6 +19,21 @@ from ubismart.llm.context import summarize_messages
 from ubismart.memory.sessions import SessionIndex
 from ubismart.orchestrator.merge_journal import MergeJournal
 from ubismart.protocol.messages import text_of
+
+
+def _checkpoint_epoch(value: Any) -> float:
+    """把 LangGraph checkpoint 的 `ts` 转成 wall-clock epoch；解析失败返回 0。"""
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +121,12 @@ class SessionsMixin:
             if tuple_ is None:
                 return {}
             checkpoint = getattr(tuple_, "checkpoint", None) or {}
-            return dict(checkpoint.get("channel_values") or {})
+            state = dict(checkpoint.get("channel_values") or {})
+            # 挂起时刻用于 resume 时把审批/暂停等待时间从总时限中扣除。
+            state["__checkpoint_ts__"] = _checkpoint_epoch(
+                checkpoint.get("ts")
+            )
+            return state
         except Exception:  # noqa: BLE001 - 读取失败不阻断运行
             return {}
 

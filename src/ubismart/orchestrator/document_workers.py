@@ -26,6 +26,7 @@ from ubismart.knowledge.attribution import find_attribution_issues
 from ubismart.llm.deepseek import with_json_output
 from ubismart.orchestrator.contracts import WorkerResult
 from ubismart.orchestrator.implement import _within_scope
+from ubismart.platform.blocking import run_blocking
 from ubismart.tools.artifacts import unpack
 from ubismart.tools.documents import DOCUMENT_READ, PDF_PAGE_IMAGE
 from ubismart.tools.report import (
@@ -1145,7 +1146,7 @@ class _DocumentRun:
     async def _read(
         self, path: str, **kwargs: Any
     ) -> tuple[str, dict[str, Any] | None]:
-        raw = await asyncio.to_thread(
+        raw = await run_blocking(
             self.tool.invoke,
             {"path": path, "reason": self.goal, **kwargs},
         )
@@ -1270,7 +1271,7 @@ class _DocumentRun:
         limit = int(getattr(self.settings, "document_image_max_items", 5))
         for index, image_path in enumerate(image_paths[:limit], 1):
             try:
-                raw = await asyncio.to_thread(
+                raw = await run_blocking(
                     self.image_tool.invoke,
                     {
                         "path": image_path,
@@ -1298,7 +1299,7 @@ class _DocumentRun:
         )
         for page_no in range(1, limit + 1):
             try:
-                raw = await asyncio.to_thread(
+                raw = await run_blocking(
                     self.page_tool.invoke,
                     {"path": path, "page": page_no, "reason": self.goal},
                 )
@@ -1308,7 +1309,7 @@ class _DocumentRun:
                 )
                 if not image_path:
                     continue
-                raw = await asyncio.to_thread(
+                raw = await run_blocking(
                     self.image_tool.invoke,
                     {
                         "path": image_path,
@@ -2135,7 +2136,7 @@ def make_vision_runner(*, tools: list[Any]) -> Any:
                     goal=goal, status="cancelled", summary="已取消",
                 )
             try:
-                raw = await asyncio.to_thread(
+                raw = await run_blocking(
                     tool.invoke,
                     {"path": path, "reason": goal, "question": goal},
                 )
@@ -2417,7 +2418,7 @@ async def _author_export(
     goal: str,
     fmt: str,
 ) -> tuple[str, dict[str, Any] | None]:
-    raw = await asyncio.to_thread(
+    raw = await run_blocking(
         tool.invoke,
         {
             "content": content,
@@ -2437,18 +2438,25 @@ async def _author_export(
 
 
 async def _author_self_check(
-    tools: list[Any], out_path: str, goal: str, fmt: str
+    tools: list[Any],
+    out_path: str,
+    goal: str,
+    fmt: str,
+    *,
+    required_sections: list[str] | None = None,
 ) -> tuple[list[str], str]:
     findings = [f"输出格式：{fmt}"]
     check_error = ""
     checker = _find_tool(tools, REPORT_CHECK)
     if checker is None:
         return findings, check_error
+    payload: dict[str, Any] = {"path": out_path, "reason": goal}
+    if required_sections:
+        # 与最终报告复核同口径：缺章节必须在自检阶段被发现。
+        payload["required_sections"] = list(required_sections)
     try:
         check_text, check = unpack(
-            await asyncio.to_thread(
-                checker.invoke, {"path": out_path, "reason": goal}
-            )
+            await run_blocking(checker.invoke, payload)
         )
     except Exception as exc:  # noqa: BLE001 - 自检失败不丢报告
         check_text, check = "", {"ok": False, "warnings": [str(exc)]}
@@ -2547,7 +2555,11 @@ async def _run_author(
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
     findings, check_error = await _author_self_check(
-        tools, out_path, goal, fmt
+        tools,
+        out_path,
+        goal,
+        fmt,
+        required_sections=required_sections,
     )
     input_tokens, output_tokens = (
         _usage(response) if response is not None else (0, 0)
@@ -2655,7 +2667,7 @@ def make_report_review_runner(
         for path in paths:
             try:
                 text, artifact = unpack(
-                    await asyncio.to_thread(
+                    await run_blocking(
                         tool.invoke,
                         {
                             "path": path,
@@ -2703,7 +2715,7 @@ def make_report_review_runner(
                 for path in paths:
                     try:
                         text, artifact = unpack(
-                            await asyncio.to_thread(
+                            await run_blocking(
                                 read_tool.invoke,
                                 {"path": path, "reason": goal},
                             )

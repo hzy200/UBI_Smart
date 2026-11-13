@@ -18,6 +18,7 @@ from ubismart.config import Settings
 from ubismart.graph.state import AgentState
 from ubismart.orchestrator.artifacts import ArtifactStore, make_run_id
 from ubismart.orchestrator.graph import mark_blocked
+from ubismart.platform.blocking import run_blocking
 from ubismart.protocol.messages import text_of
 from ubismart.sandbox.wsl_exec import WslSandbox
 
@@ -182,8 +183,9 @@ def _save_artifacts(
     )
     run_id = make_run_id(thread_id, time.strftime("%Y%m%dT%H%M%S"))
     store = ArtifactStore(sandbox, root, run_id)
-    for result in ordered:
-        rel = store.save_result(result)
+    # 一次 write_many 落完整批，避免每个 worker 一次沙箱进程启动。
+    rels = store.save_many(ordered)
+    for result, rel in zip(ordered, rels, strict=True):
         if not rel:
             continue
         key = _artifact_key(result)
@@ -222,6 +224,28 @@ def _render_sources(sources: list[Any]) -> str:
     return "、".join(rendered)
 
 
+def _provenance_label(result: dict[str, Any], task_id: str) -> str:
+    """区分宿主校验过的事实与 worker 模型的概括。
+
+    - citations / sources 是宿主校验过的证据；
+    - implement 已合并说明补丁被宿主应用；
+    - verification=ok 说明自动验证跑过且通过。
+    其余一律标“仅摘要”，避免主 agent 把模型概括当成事实。
+    """
+    citations = result.get("citations") or []
+    if citations:
+        return f"[已验证: {task_id}, citations={len(citations)}]"
+    sources = result.get("sources") or []
+    if sources:
+        return f"[已验证: {task_id}, sources={len(sources)}]"
+    verification = result.get("verification") or {}
+    if str(verification.get("status") or "") == "ok":
+        return f"[已验证: {task_id}, verification=ok]"
+    if result.get("role") == "implement" and result.get("merged"):
+        return f"[已验证: {task_id}, merged]"
+    return f"[仅摘要: {task_id}，需核对]"
+
+
 def _render_block(
     result: dict[str, Any],
     artifact_by_key: dict[tuple[str, int], str],
@@ -235,7 +259,8 @@ def _render_block(
     summary = str(result.get("summary", "")).strip()
     merge_note = _merge_note(result)
     block_lines = [
-        f"- {task_id} ({role}/{state_text}){retry_note}"
+        f"- {_provenance_label(result, str(task_id))} "
+        f"({role}/{state_text}){retry_note}"
         f"{merge_note}: {summary}"
     ]
     files = result.get("files") or []
@@ -254,6 +279,12 @@ def _render_block(
         if rendered:
             block_lines.append("  引用：" + rendered)
     block = "\n".join(block_lines)
+    block_lines = block.splitlines()
+    if len(block_lines) > 12:
+        block = (
+            "\n".join(block_lines[:12])
+            + f"\n  …（已省略 {len(block_lines) - 12} 行，完整结果见 artifact）"
+        )
     artifact = artifact_by_key.get((str(task_id), attempt), "")
     artifact_line = f"\n  完整结果：{artifact}" if artifact else ""
     if len(block) + len(artifact_line) > per_task:
@@ -272,7 +303,8 @@ def _build_head(
 ) -> list[str]:
     head = [
         "[编排器汇总]\n"
-        "注意：以下为 worker 已确认的只读事实；"
+        "注意：标“已验证”的条目有宿主校验过的引用/合并/验证结果；"
+        "标“仅摘要”的是 worker 模型生成的概括，引用前需核对。"
         "直接据此规划与实现，不要重复探索。"
     ]
     if contract_note:
@@ -394,8 +426,10 @@ def make_synthesize_node(
     sandbox: WslSandbox | None = None,
     root: str = "",
     artifacts: bool = False,
-) -> Callable[[AgentState, RunnableConfig], dict[str, Any]]:
-    def synthesize(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    async def synthesize(
+        state: AgentState, config: RunnableConfig
+    ) -> dict[str, Any]:
         tasks = state.get("tasks") or []
         status = mark_blocked(tasks, state.get("task_status") or {})
         results = state.get("worker_results") or []
@@ -409,7 +443,9 @@ def make_synthesize_node(
         ordered = sorted(latest.values(), key=_fanin_rank)
         per_task = max(200, limit // max(len(ordered), 1))
 
-        run_id, artifact_by_key, artifact_items = _save_artifacts(
+        # 落盘是同步沙箱 IO；下放线程，避免 fan-in 收尾阻塞事件循环。
+        run_id, artifact_by_key, artifact_items = await run_blocking(
+            _save_artifacts,
             settings=settings,
             sandbox=sandbox,
             root=root,
@@ -541,7 +577,7 @@ def make_fan_in_node(
     async def fan_in(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
-        result = synthesize(state, config)
+        result = await synthesize(state, config)
         context = str(result.get("worker_context") or "")
         limit = max(int(settings.orchestrator_context_chars), 500)
         should_reduce = bool(

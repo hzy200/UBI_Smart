@@ -12,6 +12,7 @@ from typing import Any
 
 from ubismart.orchestrator.merge import (
     merge_implement_patches_atomic,
+    select_mergeable_component_groups,
     select_mergeable_components,
 )
 from ubismart.orchestrator.merge_journal import MergeJournal
@@ -113,6 +114,41 @@ class MergeQueue:
             if str(record.get("task_id", "")) not in selected_ids
         ]
         return selected
+
+    def take_next_mergeable_group(
+        self,
+        *,
+        blocked_paths: set[str],
+        paths_by_task: dict[str, list[str]],
+    ) -> list[dict[str, Any]]:
+        """取出**一个**可合并的连通分量并移出 pending。
+
+        流水线合并用它一次处理一个分量：review 完就能立刻 merge，不必
+        等其它分量。共享文件的分量仍整组进出，保持原子性。
+        """
+        if not self._pending:
+            return []
+        task_ids = {
+            str(record.get("task_id", "")) for record in self._pending
+        }
+        # 任一补丁路径未知都无法证明不相交；交给调用方等整批 flush。
+        if any(not paths_by_task.get(task_id) for task_id in task_ids):
+            return []
+        groups = select_mergeable_component_groups(
+            self._pending, paths_by_task, blocked_paths
+        )
+        if not groups:
+            return []
+        group = groups[0]
+        selected_ids = {
+            str(record.get("task_id", "")) for record in group
+        }
+        self._pending = [
+            record
+            for record in self._pending
+            if str(record.get("task_id", "")) not in selected_ids
+        ]
+        return group
 
     async def flush(
         self,

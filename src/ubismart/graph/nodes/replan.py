@@ -239,9 +239,11 @@ def _apply_decision(
     plan_version: int,
 ) -> dict[str, Any]:
     if not decision.revise and not failed:
-        # 步进入口说"不用改"就是真不改 —— 返回空更新，连事件都不该发。
+        # 步进入口说“不用改”也要计入额度：否则每个步进都会固定多一次
+        # 模型调用。返回里没有 plan，所以不会触发 PlanRevised；也不递增
+        # plan_version（计划本身没变）。
         # （失败入口不能这么返回，见上文：那会被路由送回 act 变成死循环。）
-        return cleared
+        return {counter: used + 1, **cleared}
 
     revised = [
         (step.text.strip(), step.kind)

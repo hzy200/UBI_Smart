@@ -12,9 +12,11 @@ from langgraph.types import Command
 from ubismart.audit import AuditLogger, read_records
 from ubismart.config import Settings
 from ubismart.events import (
+    PlanRevised,
     RunFailed,
     RunFinished,
     SteeringApplied,
+    StepStarted,
     WorkflowRevised,
 )
 from ubismart.runtime import AgentRuntime
@@ -169,6 +171,73 @@ def test_steering_update_becomes_an_event_and_closes_the_step(tmp_path) -> None:
     assert applied and applied[0].action == "add"
     assert applied[0].task_id == "user-1"
     assert isinstance(events[-1], RunFinished)
+
+
+def test_add_steering_syncs_plan_for_the_next_step(tmp_path) -> None:
+    """direct /add 后，事件层必须用新计划开下一步（文案与 total 都正确）。"""
+    runtime = _runtime(tmp_path)
+    runtime._graph = FakeGraph(
+        [
+            _updates(
+                planner={
+                    "plan": ["第一步", "第二步"],
+                    "plan_kinds": ["implement", "implement"],
+                    "plan_version": 3,
+                }
+            ),
+            _updates(
+                steering_step={
+                    "plan": ["第一步", "第二步", "第三步"],
+                    "plan_kinds": ["implement", "implement", "explore"],
+                    "steering_applied": [
+                        {
+                            "action": "add",
+                            "task_id": "",
+                            "detail": "已追加计划步骤：第三步",
+                        }
+                    ],
+                }
+            ),
+            _updates(advance={"step_idx": 2}),
+            _updates(respond={"messages": [AIMessage(content="完成")]}),
+        ]
+    )
+
+    events = _collect(runtime)
+
+    revised = [event for event in events if isinstance(event, PlanRevised)]
+    assert revised
+    assert revised[-1].steps == ["第一步", "第二步", "第三步"]
+    assert revised[-1].plan_version == 3
+    started = [event for event in events if isinstance(event, StepStarted)]
+    assert started[-1].index == 2
+    assert started[-1].total == 3
+    assert started[-1].text == "第三步"
+
+
+def test_abort_marker_does_not_leak_into_the_next_run(tmp_path) -> None:
+    """上一轮 /abort 后，下一轮 fresh run 的 inputs 必须把它清掉。"""
+    runtime = _runtime(tmp_path)
+    runtime._graph = FakeGraph(
+        [
+            _updates(
+                steering_dispatch={
+                    "steering_aborted": True,
+                    "steering_cancelled": True,
+                }
+            ),
+            _updates(respond={"messages": [AIMessage(content="已中止")]}),
+        ]
+    )
+    _collect(runtime)
+
+    second = FakeGraph(
+        [_updates(respond={"messages": [AIMessage(content="新任务")]})]
+    )
+    runtime._graph = second
+    _collect(runtime)
+
+    assert second.payloads[0]["steering_aborted"] is False
 
 
 def test_workflow_revised_is_emitted_after_task_graph_created(tmp_path) -> None:

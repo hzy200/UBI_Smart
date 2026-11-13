@@ -12,6 +12,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 from ubismart.config import Settings
+from ubismart.orchestrator import plan as plan_module
 from ubismart.orchestrator import scheduler_run as scheduler_runtime
 from ubismart.orchestrator.contracts import (
     AcceptanceRule,
@@ -39,6 +40,12 @@ from ubismart.orchestrator.nodes import (
     route_after_select,
     route_entry,
 )
+from ubismart.orchestrator.plan import (
+    _filter_task_paths,
+    _implement_repo_map,
+    _salvage_task_graph,
+)
+from ubismart.orchestrator.plan_review import PlanReview
 from ubismart.orchestrator.scheduler_plan import wire_implement_dependents
 from ubismart.orchestrator.survey import compact_repo_summary
 from ubismart.orchestrator.workers import make_worker_runner
@@ -974,6 +981,7 @@ def test_survey_persists_arch_index_when_enabled(monkeypatch) -> None:
         knowledge_artifacts_enabled=True,
         arch_workflow_enabled=True,
         arch_incremental_index=False,
+        orchestrator_repo_map_lazy=False,
     )
     node = make_survey_node(
         _SurveySandbox(settings), "/ws", settings  # type: ignore[arg-type]
@@ -1195,11 +1203,130 @@ def test_plan_tasks_skips_repair_when_disabled() -> None:
     assert out["orchestrator_degraded"] is True
 
 
-def test_plan_tasks_builds_repo_map_lazily_once() -> None:
-    calls: list[int] = []
+def test_plan_review_failure_triggers_one_repair(monkeypatch) -> None:
+    initial = TaskGraph(
+        tasks=[TaskSpec(id="t1", role="explore", goal="定位")]
+    )
+    repaired = TaskGraph(
+        tasks=[
+            TaskSpec(
+                id="t1",
+                role="explore",
+                goal="定位",
+                acceptance=["找到入口"],
+            )
+        ]
+    )
+    structured = _SequenceStructured([initial, repaired])
+    reviews: list[bool] = []
 
-    def builder() -> dict[str, Any]:
-        calls.append(1)
+    def fake_review(contract, tasks, *, request):  # noqa: ANN001
+        reviews.append(True)
+        if len(reviews) == 1:
+            return PlanReview(ok=False, reasons=["缺少验收映射"])
+        return PlanReview(ok=True, reasons=[])
+
+    monkeypatch.setattr(plan_module, "review_plan", fake_review)
+    node = make_plan_tasks_node(
+        _StructuredLLM(structured),
+        _settings(orchestrator_plan_repair=True),
+    )
+    out = _run(
+        node(
+            {
+                "messages": [HumanMessage(content="定位入口")],
+                "repo_summary": {
+                    "file_count": 50,
+                    "top_dirs": ["app"],
+                },
+            },
+            None,
+        )
+    )
+
+    assert structured.calls == 2
+    assert len(reviews) == 2
+    assert out["plan_review_failed"] is False
+    assert "修复后通过" in out["orchestrator_summary"]
+
+
+def test_filter_task_paths_drops_unknown_top_dirs() -> None:
+    summary = {
+        "top_dirs": ["app", "pkg", "tests", "docs", "scripts"],
+        "top_files": ["README.md"],
+    }
+    tasks = [
+        {
+            "inputs": ["app/a.py", "missing/b.py", "README.md"],
+            "write_scope": ["app", "ghost"],
+        }
+    ]
+
+    out, removed = _filter_task_paths(tasks, summary)
+
+    assert out[0]["inputs"] == ["app/a.py", "README.md"]
+    assert out[0]["write_scope"] == ["app"]
+    assert set(removed) == {"missing/b.py", "ghost"}
+
+
+def test_salvage_task_graph_fixes_only_safe_noise() -> None:
+    tasks = [
+        {
+            "id": "t1",
+            "role": "explore",
+            "goal": "看",
+            "depends_on": ["t1", "missing"],
+        },
+        {
+            "id": "t2",
+            "role": "implement",
+            "goal": "改",
+            "write_scope": ["app"],
+            "depends_mode": "any",
+        },
+        {
+            "id": "t3",
+            "role": "review",
+            "goal": "审",
+            "write_scope": ["app"],
+        },
+    ]
+
+    out = _salvage_task_graph(tasks)
+
+    assert out[0]["depends_on"] == []
+    assert out[1]["depends_mode"] == "full"
+    assert out[2]["write_scope"] == []
+    parsed, degraded, errors = validate_tasks(
+        out, request="改", max_tasks=6, allow_write=True
+    )
+    assert degraded is False
+    assert errors == []
+
+
+def test_implement_repo_map_keeps_only_the_write_scope() -> None:
+    full = "\n".join(
+        [f"src/a/mod{i}.py: def f{i}" for i in range(60)]
+        + [f"src/b/mod{i}.py: def f{i}" for i in range(60)]
+    )
+    task = {
+        "role": "implement",
+        "write_scope": ["src/b"],
+        "inputs": [],
+    }
+
+    text = _implement_repo_map(full, task)
+
+    assert "src/b/mod0.py" in text
+    assert "src/a/mod0.py" not in text
+    assert len(text) < len(full)
+
+
+def test_plan_tasks_builds_repo_map_lazily_once() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def builder(request: str, knowledge_run_id: str) -> dict[str, Any]:
+        calls.append((request, knowledge_run_id))
         return {"python_files": 2, "repo_map": "app/a.py: def a"}
 
     graph = TaskGraph(
@@ -1220,7 +1347,7 @@ def test_plan_tasks_builds_repo_map_lazily_once() -> None:
         )
     )
 
-    assert calls == [1]
+    assert calls == [("改功能", "")]
     assert out["tasks"][0]["repo_map"] == "app/a.py: def a"
 
 
@@ -1660,16 +1787,18 @@ def test_failed_task_without_retries_blocks_dependents() -> None:
     )
     assert out["task_status"]["t1"] == "failed"
 
-    synth = make_synthesize_node(_settings())(
-        {
-            "tasks": [
-                {"id": "t1", "depends_on": []},
-                {"id": "t2", "depends_on": ["t1"]},
-            ],
-            "task_status": out["task_status"],
-            "worker_results": out["worker_results"],
-        },
-        None,
+    synth = asyncio.run(
+        make_synthesize_node(_settings())(
+            {
+                "tasks": [
+                    {"id": "t1", "depends_on": []},
+                    {"id": "t2", "depends_on": ["t1"]},
+                ],
+                "task_status": out["task_status"],
+                "worker_results": out["worker_results"],
+            },
+            None,
+        )
     )
     assert synth["task_status"]["t2"] == "blocked"
 
@@ -1847,16 +1976,18 @@ def test_synthesize_uses_latest_attempt_and_reports_file_overlap() -> None:
             attempt=1,
         ).model_dump(),
     ]
-    out = node(
-        {
-            "tasks": [
-                {"id": "t1", "depends_on": []},
-                {"id": "t2", "depends_on": []},
-            ],
-            "task_status": {"t1": "success", "t2": "success"},
-            "worker_results": results,
-        },
-        None,
+    out = asyncio.run(
+        node(
+            {
+                "tasks": [
+                    {"id": "t1", "depends_on": []},
+                    {"id": "t2", "depends_on": []},
+                ],
+                "task_status": {"t1": "success", "t2": "success"},
+                "worker_results": results,
+            },
+            None,
+        )
     )
     context = out["worker_context"]
     assert "第 2 次尝试" in context
@@ -2059,23 +2190,25 @@ def test_dispatch_marks_a_conflicting_patch_failed() -> None:
 
 def test_synthesize_marks_merged_implement_tasks() -> None:
     node = make_synthesize_node(_settings())
-    out = node(
-        {
-            "tasks": [{"id": "t1", "depends_on": []}],
-            "task_status": {"t1": "success"},
-            "worker_results": [
-                WorkerResult(
-                    task_id="t1",
-                    role="implement",
-                    status="success",
-                    summary="完成",
-                    files=["app/a.py"],
-                    patch_path="/ws/.agent/patches/t1.patch",
-                    merged=True,
-                ).model_dump()
-            ],
-        },
-        None,
+    out = asyncio.run(
+        node(
+            {
+                "tasks": [{"id": "t1", "depends_on": []}],
+                "task_status": {"t1": "success"},
+                "worker_results": [
+                    WorkerResult(
+                        task_id="t1",
+                        role="implement",
+                        status="success",
+                        summary="完成",
+                        files=["app/a.py"],
+                        patch_path="/ws/.agent/patches/t1.patch",
+                        merged=True,
+                    ).model_dump()
+                ],
+            },
+            None,
+        )
     )
     assert "已合并" in out["worker_context"]
     assert "不要重做" in out["worker_context"]
@@ -2116,23 +2249,25 @@ def test_peer_dependency_failure_does_not_consume_repairs() -> None:
 
 def test_synthesize_blocks_dependents_and_counts() -> None:
     node = make_synthesize_node(_settings())
-    out = node(
-        {
-            "tasks": [
-                {"id": "t1", "depends_on": []},
-                {"id": "t2", "depends_on": ["t1"]},
-            ],
-            "task_status": {"t1": "failed", "t2": "pending"},
-            "worker_results": [
-                WorkerResult(
-                    task_id="t1",
-                    role="explore",
-                    status="failed",
-                    summary="没找到",
-                ).model_dump()
-            ],
-        },
-        None,
+    out = asyncio.run(
+        node(
+            {
+                "tasks": [
+                    {"id": "t1", "depends_on": []},
+                    {"id": "t2", "depends_on": ["t1"]},
+                ],
+                "task_status": {"t1": "failed", "t2": "pending"},
+                "worker_results": [
+                    WorkerResult(
+                        task_id="t1",
+                        role="explore",
+                        status="failed",
+                        summary="没找到",
+                    ).model_dump()
+                ],
+            },
+            None,
+        )
     )
     assert out["task_status"]["t2"] == "blocked"
     assert out["orchestrator_completed"] == 0
@@ -2148,8 +2283,11 @@ def test_synthesize_caps_the_worker_context() -> None:
         ).model_dump()
         for i in range(5)
     ]
-    out = node(
-        {"tasks": [], "task_status": {}, "worker_results": results}, None
+    out = asyncio.run(
+        node(
+            {"tasks": [], "task_status": {}, "worker_results": results},
+            None,
+        )
     )
     assert len(out["worker_context"]) <= 520
     assert "汇总已截断" in out["worker_context"]

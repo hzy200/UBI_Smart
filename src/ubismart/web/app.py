@@ -58,6 +58,7 @@ from ubismart.web.middleware import (
     ApiVersionRewriteMiddleware,
     AuditorReadOnlyMiddleware,
     BodySizeLimitMiddleware,
+    ControlWriteConfirmationMiddleware,
     FixedWindowRateLimiter,
     FrontendVersionMiddleware,
     HttpMetricsMiddleware,
@@ -289,11 +290,8 @@ def create_app(
     webhook_service = None
     share_store = None
     if control_store is not None:
-        try:
-            # 只清理过期预留；其他实例仍在运行的预留不能被误清零。
-            control_store.purge_expired_reservations()
-        except Exception:  # noqa: BLE001 - 清理失败不阻断启动
-            _LOG.warning("清理配额预留失败", exc_info=True)
+        # 保留期清理必须人工确认：启动时不再自动删除过期预留。
+        _LOG.info("控制面自动保留期清理已禁用；请通过显式维护操作执行")
         from ubismart.control.shares import ShareStore
         from ubismart.control.webhooks import (
             WebhookService,
@@ -740,6 +738,9 @@ def create_app(
             "workspace_upload_max_bytes": int(
                 settings.workspace_upload_max_bytes
             ),
+            # 前端打开历史会话时用于估算上下文占用。
+            "context_max_chars": int(settings.context_max_chars),
+            "context_max_tokens": int(settings.context_max_tokens),
             "desktop_mode": desktop_mode,
             "security_profile": settings.security_profile,
             "workspace": config.workspace if config is not None else "",
@@ -814,6 +815,8 @@ def create_app(
     # 放在 HttpMetrics 内层：只读拒绝也要计入指标。
     app.add_middleware(AuditorReadOnlyMiddleware)
     app.add_middleware(HttpMetricsMiddleware)
+    # HTTP 请求是用户的主动动作；后台任务继承该确认上下文。
+    app.add_middleware(ControlWriteConfirmationMiddleware)
     # 最后添加 = 最外层：保证 CORS/BodySize/Security 提前返回的错误也带 request id。
     app.add_middleware(RequestIdMiddleware)
     app.state.auth = auth
@@ -892,9 +895,9 @@ def create_app(
                 "apiBaseUrl": "",
                 "apiVersion": WEB_API_VERSION,
                 "authMode": (
-                    "desktop-token"
-                    if desktop_mode
-                    else ("local-session" if account_store is not None else "bearer")
+                    "local-session"
+                    if account_store is not None
+                    else ("desktop-token" if desktop_mode else "bearer")
                 ),
                 "auth": {
                     "csrfHeader": "X-CSRF-Token",
@@ -1057,6 +1060,8 @@ def create_app(
         drop_runtime=_drop_runtime,
     )
     _stream_guard = stream_manager.guard
+    _stream_reserve = stream_manager.reserve
+    _stream_release = stream_manager.release
     _start_stream = stream_manager.start
     _buffered_sse = stream_manager.buffered_sse
     _transport_sse = stream_manager.transport_sse
@@ -1065,11 +1070,11 @@ def create_app(
 
     async def _runtime_for_resume(
         user: AuthUser, public_thread: str
-    ) -> tuple[tuple[str, str], Any]:
+    ) -> tuple[tuple[str, str], Any, bool]:
         key = (user.name, public_thread)
         entry = _get_entry(*key)
         if entry is not None:
-            return key, entry.runtime
+            return key, entry.runtime, False
         # 进程重启/TTL 清理后，从 per-user checkpoint 重建。
         tenant = _tenant(user)
         # 进程重启后首次恢复可能触发控制面读取；不要在事件循环线程里做 DB I/O。
@@ -1079,7 +1084,8 @@ def create_app(
         runtime = _new_runtime(tenant, config)
         with registry_lock:
             runtimes.put(key, runtime)
-        return key, runtime
+        # created=True 让调用方在恢复失败时只清理本次新建的 runtime。
+        return key, runtime, True
     register_push_routes(
         app,
         PushDeps(push=push_service, rate_limit=_rate_limit),
@@ -1333,6 +1339,7 @@ def create_app(
             config_and_tenant=_config_and_tenant,
             load_transcript=load_transcript,
             rate_limit=_rate_limit,
+            control_store=control_store,
         ),
     )
 
@@ -1357,6 +1364,8 @@ def create_app(
             agent_failure=gateway.failure,
             proxy_agent=gateway.proxy,
             stream_guard=_stream_guard,
+            stream_reserve=_stream_reserve,
+            stream_release=_stream_release,
             start_stream=_start_stream,
             buffered_sse=_buffered_sse,
             sse_response=_sse_response,

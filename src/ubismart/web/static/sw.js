@@ -4,7 +4,7 @@
  * 避免把认证数据或事件流写进缓存。
  */
 
-const CACHE = 'codingagent-shell-v4';
+const CACHE = 'codingagent-shell-v5';
 const SHELL = [
   '/',
   '/static/index.html',
@@ -66,6 +66,7 @@ self.addEventListener('fetch', (event) => {
     request.mode === 'navigate'
     || url.pathname === '/static/app.js'
     || url.pathname === '/static/index.html'
+    || url.pathname === '/static/style.css'
   ) {
     event.respondWith(
       fetch(request)

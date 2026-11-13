@@ -19,6 +19,7 @@ from ubismart.control.schema import (
     Base,
     ControlMeta,
 )
+from ubismart.control.write_guard import install_engine_guard
 
 _LOG = logging.getLogger(__name__)
 
@@ -97,7 +98,9 @@ class BaseMixin:
         if text_url.startswith("sqlite"):
             self._apply_sqlite_pragmas()
         if auto_create:
+            # schema 初始化本身是受控的 DDL/DML，必须在守卫安装前完成。
             self.ensure_schema()
+        install_engine_guard(self.engine)
 
     def _apply_sqlite_pragmas(self) -> None:
         """SQLite 的并发参数；缺了它们多 worker 会直接 `database is locked`。

@@ -41,6 +41,16 @@ ROLE_TOKEN_RESERVE = {
     "test": 500,
 }
 
+# 上表是**准入预留**，不是执行预算：项目指令（最多 24k 字符）本身就可能
+# 超过 2k/3k token。worker 的硬上限需要一个独立下限，否则首批任务会在
+# 第一次模型响应后就被 budget_exhausted 截断。
+ROLE_TOKEN_FLOOR = {
+    "implement": 64_000,
+    "sub_orchestrator": 64_000,
+    "review": 32_000,
+    "explore": 32_000,
+}
+
 _RATE_LIMIT_HINTS = (
     "429",
     "rate limit",

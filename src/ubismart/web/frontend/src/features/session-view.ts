@@ -22,6 +22,7 @@ export const SESSION_VIEW_FIELDS = [
   'stateText',
   'costText',
   'usage',
+  'contextUsage',
   'busy',
   'paused',
   'reasoningBlocks',

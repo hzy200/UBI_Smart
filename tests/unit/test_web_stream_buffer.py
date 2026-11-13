@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from ubismart import web
@@ -17,6 +20,9 @@ from ubismart.events import (
     RunStarted,
 )
 from ubismart.web import local_runtime
+from ubismart.web.local_runtime import LocalRuntimeRegistry, RuntimeEntry
+from ubismart.web.sse import StreamEntry
+from ubismart.web.streaming import StreamManager
 
 
 class FakeRuntime:
@@ -285,6 +291,148 @@ def test_transport_sequence_continues_after_restart(
     )
     assert second_frames[0][0] == last + 1
     assert second_frames[-1][1]["type"] == "run_finished"
+
+
+def _stream_manager(drops: list) -> StreamManager:
+    async def drop(key, runtime):  # noqa: ANN001
+        drops.append(runtime)
+
+    return StreamManager(
+        transport=None,
+        control_store=None,
+        push_service=None,
+        webhook_service=None,
+        lookup_runtime=lambda *_args: None,
+        drop_runtime=drop,
+    )
+
+
+def test_reserve_rejects_a_second_launch() -> None:
+    """guard 与 start 之间有 await：同步预留必须挡住第二个并发请求。"""
+    manager = _stream_manager([])
+    key = ("u", "t")
+    manager.reserve(key)
+
+    with pytest.raises(HTTPException) as exc:
+        manager.reserve(key)
+    assert exc.value.status_code == 409
+    with pytest.raises(HTTPException) as exc:
+        manager.guard(key)
+    assert exc.value.status_code == 409
+
+    manager.release(key)
+    manager.reserve(key)
+
+
+def test_transport_publish_does_not_block_the_event_loop() -> None:
+    """Redis/慢传输的 publish 放到线程池；事件循环仍能跑 ticker。"""
+
+    class _SlowTransport:
+        def __init__(self) -> None:
+            self.published: list[tuple[str, int]] = []
+
+        def publish(self, key: str, seq: int, payload: str) -> None:
+            time.sleep(0.05)
+            self.published.append((key, seq))
+
+    transport = _SlowTransport()
+    manager = StreamManager(
+        transport=transport,
+        control_store=None,
+        push_service=None,
+        webhook_service=None,
+        lookup_runtime=lambda *_args: None,
+        drop_runtime=lambda *_args: asyncio.sleep(0),
+    )
+    entry = StreamEntry(
+        key=("u", "t"), public_thread="t", runtime=FakeRuntime()
+    )
+
+    async def events():
+        yield RunStarted(thread_id="t")
+        yield RunFinished(thread_id="t", answer="x")
+
+    async def scenario() -> tuple[int, list[int]]:
+        ticks = 0
+
+        async def ticker() -> None:
+            nonlocal ticks
+            for _ in range(3):
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        await asyncio.gather(manager._consume(entry, events()), ticker())
+        return ticks, [seq for _key, seq in transport.published]
+
+    ticks, published = asyncio.run(scenario())
+
+    assert ticks == 3
+    assert published == [1, 2]
+
+
+def test_start_consumes_the_reservation() -> None:
+    async def scenario():
+        drops: list = []
+        manager = _stream_manager(drops)
+        key = ("u", "t")
+        manager.reserve(key)
+
+        async def events():
+            yield RunFinished(thread_id="t", answer="x")
+
+        entry = manager.start(key, "t", FakeRuntime(), events())
+        assert key not in manager._reserved
+        await entry.task
+        return drops
+
+    assert len(asyncio.run(scenario())) == 1
+
+
+def test_consume_does_not_close_a_replaced_or_active_runtime() -> None:
+    async def scenario():
+        drops: list = []
+        manager = _stream_manager(drops)
+        key = ("u", "t")
+        runtime = FakeRuntime()
+        runtime._stream_active = True
+        entry = StreamEntry(key=key, public_thread="t", runtime=runtime)
+        manager.streams[key] = entry
+
+        async def events():
+            yield RunFinished(thread_id="t", answer="x")
+
+        await manager._consume(entry, events())
+        return drops, entry
+
+    drops, entry = asyncio.run(scenario())
+    assert drops == []
+    assert entry.done is True
+
+
+def test_local_registry_does_not_close_an_active_runtime() -> None:
+    registry = LocalRuntimeRegistry(
+        allow_write=False,
+        governor=None,
+        default_access=None,
+        approval_mode="ask",
+        max_runtimes=4,
+        max_per_user=4,
+        runtime_ttl=60,
+        secret_store_for=lambda _tenant: None,
+    )
+    key = ("u", "t")
+    runtime = FakeRuntime()
+    runtime._stream_active = True
+    registry.entries[key] = RuntimeEntry(runtime=runtime)
+
+    asyncio.run(registry.drop(key, runtime))
+    assert runtime.closed is False
+    assert key in registry.entries
+
+    runtime._stream_active = False
+    asyncio.run(registry.drop(key, runtime))
+    assert runtime.closed is True
+    assert key not in registry.entries
 
 
 def test_transport_replay_stops_at_approval(settings, monkeypatch) -> None:

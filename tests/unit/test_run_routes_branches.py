@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -60,11 +61,17 @@ class _Control:
 class _Runtimes:
     contains_value = False
 
+    def __init__(self) -> None:
+        self.dropped: list[tuple[object, object]] = []
+
     def contains(self, key) -> bool:
         return self.contains_value
 
     def put(self, key, runtime) -> None:
         pass
+
+    async def drop(self, key, runtime) -> None:
+        self.dropped.append((key, runtime))
 
 
 class _Runtime:
@@ -74,6 +81,15 @@ class _Runtime:
 
     async def run(self, prompt: str, *, thread_id: str):
         yield SimpleNamespace(type="run_finished")
+
+    async def resume(self, thread_id: str, decisions: dict[str, bool]):
+        yield SimpleNamespace(type="run_finished")
+
+    async def resume_steering(self, thread_id: str):
+        yield SimpleNamespace(type="run_finished")
+
+    def is_paused(self, thread_id: str) -> bool:
+        return False
 
     def steer(self, *args, **kwargs) -> None:
         if self.steer_error is not None:
@@ -178,7 +194,7 @@ def _deps(**overrides) -> RunDeps:
         "buffered_sse": lambda *_a, **_k: _response(),
         "sse_response": lambda *_a, **_k: _response(),
         "get_entry": lambda *_a: None,
-        "runtime_for_resume": _resume_tuple(runtime),
+        "runtime_for_resume": lambda *_a, **_k: _resume_tuple(runtime),
         "new_runtime": lambda *_a, **_k: runtime,
         "event_key": lambda *_a: "k:t",
         "transport_sse": lambda *_a, **_k: _response(),
@@ -203,7 +219,7 @@ async def _async_noop(*_args, **_kwargs):
 
 
 async def _resume_tuple(runtime: _Runtime):
-    return ("k:t", runtime)
+    return ("k:t", runtime, False)
 
 
 async def _proxy(stream, **kwargs):
@@ -227,13 +243,15 @@ def _response() -> StreamingResponse:
     return StreamingResponse(body(), media_type="text/event-stream")
 
 
-def _client(deps: RunDeps) -> TestClient:
+def _client(
+    deps: RunDeps, *, raise_server_exceptions: bool = False
+) -> TestClient:
     app = FastAPI()
     register_run_routes(app, deps)
     app.dependency_overrides[current_user] = lambda: AuthUser(
         name="alice", tenant="default"
     )
-    return TestClient(app, raise_server_exceptions=False)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def test_run_rejects_long_prompt_and_active_runtime() -> None:
@@ -272,6 +290,73 @@ def test_run_quota_exceeded_and_release_on_stream_error() -> None:
         "/api/run", json={"prompt": "hi", "thread_id": "t"}
     ).status_code == 500
     assert control.settled == ["r1"]
+
+
+def test_run_releases_the_stream_reservation_when_start_fails() -> None:
+    reservations: set[Any] = set()
+    released: list[Any] = []
+
+    def reserve(key, *, require_suspended=False):  # noqa: ANN001
+        reservations.add(key)
+
+    def release(key):  # noqa: ANN001
+        released.append(key)
+        reservations.discard(key)
+
+    deps, _runtime, _agent, _leases, _control = _deps(
+        agent_client=None,
+        stream_reserve=reserve,
+        stream_release=release,
+        start_stream=lambda *_a, **_k: (_ for _ in ()).throw(
+            RuntimeError("stream broke")
+        ),
+    )
+    client = _client(deps)
+
+    assert client.post(
+        "/api/run", json={"prompt": "hi", "thread_id": "t"}
+    ).status_code == 500
+
+    assert reservations == set()
+    assert released
+
+
+def test_run_quota_failure_drops_the_new_runtime() -> None:
+    deps, runtime, _agent, _leases, control = _deps(agent_client=None)
+    control.raise_quota = True
+    client = _client(deps)
+
+    assert client.post(
+        "/api/run", json={"prompt": "hi", "thread_id": "t"}
+    ).status_code == 429
+
+    assert deps.runtimes.dropped == [(("alice", "t"), runtime)]
+
+
+def test_resume_quota_failure_drops_only_a_new_runtime() -> None:
+    deps, runtime, _agent, _leases, control = _deps(agent_client=None)
+    control.raise_quota = True
+    client = _client(deps)
+
+    assert client.post(
+        "/api/resume/t", json={"decisions": {}}
+    ).status_code == 429
+    # 已存在的挂起实例不能因一次配额失败被关闭。
+    assert deps.runtimes.dropped == []
+
+    deps2, runtime2, _agent2, _leases2, control2 = _deps(agent_client=None)
+
+    async def created(_user, _thread):  # noqa: ANN001
+        return ("k:t", runtime2, True)
+
+    deps2 = replace(deps2, runtime_for_resume=created)
+    control2.raise_quota = True
+    client2 = _client(deps2)
+
+    assert client2.post(
+        "/api/resume/t", json={"decisions": {}}
+    ).status_code == 429
+    assert deps2.runtimes.dropped == [("k:t", runtime2)]
 
 
 def test_run_via_agent_client_reserves_and_releases() -> None:

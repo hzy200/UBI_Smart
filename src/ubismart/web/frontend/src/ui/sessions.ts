@@ -1,5 +1,20 @@
 /* 会话列表展示：最后消息摘要与元信息。 */
 
+/** 注册表模式下创建会话是否还缺项目选择。 */
+export function sessionCreateMissingProject(
+  registry: unknown,
+  projectId: unknown,
+): boolean {
+  return Boolean(registry) && !String(projectId ?? '').trim();
+}
+
+/** 缺项目时的提示：有项目让用户选，没项目引导去选文件夹。 */
+export function sessionCreateProjectHint(projectCount: unknown): string {
+  return Number(projectCount) > 0
+    ? '请选择项目，或点击「选择文件夹」添加本机目录'
+    : '请点击「选择文件夹」添加本机目录';
+}
+
 export function sessionPreviewText(message: unknown, limit = 90): string {
   const text = String(message ?? '').replace(/\s+/g, ' ').trim();
   if (!text) return '';

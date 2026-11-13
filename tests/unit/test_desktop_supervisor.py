@@ -329,6 +329,24 @@ def test_launcher_config_roundtrip_workspace_fields(
     assert json.loads(path.read_text(encoding="utf-8"))["workspace_id"] == "wid"
 
 
+def test_control_url_can_omit_static_token(tmp_path) -> None:
+    plain = supervisor.ControlServer(
+        proc=object(),  # type: ignore[arg-type]
+        token="tok",
+        port=8780,
+        log_path=tmp_path / "control.log",
+        include_token_in_url=False,
+    )
+    assert plain.url == "http://127.0.0.1:8780/"
+    tokenized = supervisor.ControlServer(
+        proc=object(),  # type: ignore[arg-type]
+        token="tok",
+        port=8780,
+        log_path=tmp_path / "control.log",
+    )
+    assert tokenized.url == "http://127.0.0.1:8780/#token=tok"
+
+
 def test_build_control_command_uses_config_db(monkeypatch) -> None:
     monkeypatch.delenv("AGENT_CONTROL_DB_URL", raising=False)
     command = supervisor.build_control_command(
@@ -348,6 +366,10 @@ def test_start_control_injects_config_db(tmp_path, monkeypatch) -> None:
         )
         or object(),
     )
+    monkeypatch.setenv(
+        "AGENT_CONTROL_DB_MIGRATE_URL",
+        "mysql+pymysql://m:p@127.0.0.1/db",
+    )
     supervisor.start_control(
         _config(control_db_url="mysql+pymysql://u:p@127.0.0.1/db"),
         agent_port=8790,
@@ -357,7 +379,33 @@ def test_start_control_injects_config_db(tmp_path, monkeypatch) -> None:
         token="control-token",
     )
     assert captured["env"]["AGENT_CONTROL_DB_URL"].startswith("mysql")
+    assert captured["env"]["AGENT_CONTROL_DB_MIGRATE_URL"].startswith("mysql")
     assert "--migrate" in captured["command"]
+
+
+def test_start_control_skips_migrate_without_migrator_url(
+    tmp_path, monkeypatch
+) -> None:
+    captured: dict[str, object] = {}
+    monkeypatch.delenv("AGENT_CONTROL_DB_MIGRATE_URL", raising=False)
+    monkeypatch.setattr(supervisor, "_port_available", lambda port: True)
+    monkeypatch.setattr(
+        supervisor,
+        "_spawn",
+        lambda command, *, env=None, **kwargs: captured.update(
+            {"command": command, "env": env}
+        )
+        or object(),
+    )
+    supervisor.start_control(
+        _config(control_db_url="mysql+pymysql://u:p@127.0.0.1/db"),
+        agent_port=8790,
+        agent_token="agent-token",
+        log_path=tmp_path / "control.log",
+        port=8780,
+        token="control-token",
+    )
+    assert "--migrate" not in captured["command"]
 
 
 def test_start_agent_fails_closed_on_hardening(

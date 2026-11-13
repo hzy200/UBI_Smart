@@ -8,12 +8,16 @@ import html
 import logging
 import os
 import secrets
+import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from ubismart.desktop.api import (
     DesktopApi,
+    apply_work_area_maximize,
     is_loopback_origin,
     origin_of,
 )
@@ -22,6 +26,7 @@ from ubismart.desktop.config import (
     bundled_rootfs,
     logs_dir,
     state_dir,
+    webview_storage_dir,
     wsl_install_dir,
 )
 from ubismart.desktop.setup import run_setup
@@ -29,6 +34,7 @@ from ubismart.desktop.supervisor import (
     AgentServer,
     ControlServer,
     HostBrokerProc,
+    resolve_agent_port,
     start_agent,
     start_control,
     start_host_broker,
@@ -74,6 +80,61 @@ def _icon_path() -> str:
     return str(candidate) if candidate.is_file() else ""
 
 
+def _cleanup_stale_webview(storage: Path) -> None:
+    """结束仍占用本应用配置目录的 WebView2 子进程。
+
+    WebView2 的浏览器进程可能比窗口/启动器晚几秒退出；配置目录被占用时
+    下一次启动会卡在初始化。启动前和退出后各清理一次，保证快速重启可用。
+    """
+    if os.name != "nt":
+        return
+    needle = str(storage).replace("'", "''")
+    script = (
+        f"$needle = '{needle}'; "
+        "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" "
+        "| Where-Object { $_.CommandLine -and "
+        "$_.CommandLine.Contains($needle) } "
+        "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+        "-ErrorAction SilentlyContinue }"
+    )
+    try:
+        subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            timeout=15,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001 - 清理失败不应阻止启动
+        _LOG.exception("清理残留 WebView2 进程失败")
+
+
+def _start_gui() -> None:
+    """以持久化 WebView2 配置目录启动 GUI。
+
+    pywebview 默认 `private_mode=True`，每次启动都用临时目录，Cookie 与
+    localStorage（主题、草稿、登录态）都会丢失。这里改用固定目录。
+    """
+    import webview
+
+    storage = webview_storage_dir()
+    storage.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_webview(storage)
+    webview.start(
+        icon=_icon_path(),
+        private_mode=False,
+        storage_path=str(storage),
+    )
+    time.sleep(1.0)
+    _cleanup_stale_webview(storage)
+
+
 def _restore_resize_border(window: object) -> None:
     """给无边框窗口补回可缩放边框。
 
@@ -100,6 +161,125 @@ def _restore_resize_border(window: object) -> None:
         _LOG.exception("恢复无边框窗口缩放边框失败")
 
 
+def _bring_to_front(window: object) -> None:
+    """把窗口提到最前并抢到焦点。
+
+    Windows 不允许后台进程随意抢焦点，用 AttachThreadInput 暂时挂到当前
+    前台线程；最后用 TOPMOST→NOTOPMOST 强制重排一次 Z 序。
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        handle = getattr(getattr(window, "native", None), "Handle", None)
+        if handle is None:
+            return
+        hwnd = int(handle.ToInt64())
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW，保持最大化状态
+        foreground = user32.GetForegroundWindow()
+        foreground_thread = user32.GetWindowThreadProcessId(foreground, None)
+        current_thread = kernel32.GetCurrentThreadId()
+        attached = bool(
+            foreground_thread and foreground_thread != current_thread
+        )
+        if attached:
+            user32.AttachThreadInput(
+                current_thread, foreground_thread, True
+            )
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(
+                    current_thread, foreground_thread, False
+                )
+        flags = 0x0001 | 0x0002 | 0x0040  # NOSIZE | NOMOVE | SHOWWINDOW
+        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)  # HWND_TOPMOST
+        user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, flags)  # HWND_NOTOPMOST
+    except Exception:  # noqa: BLE001 - 置前失败不应阻止窗口显示
+        _LOG.exception("将桌面窗口置前失败")
+
+
+_FALSEY = {"0", "false", "no", "off"}
+
+
+def _control_accounts(config: LauncherConfig) -> tuple[bool, str]:
+    """桌面 GUI 是否启用账号登录；返回 (enabled, control_db_url)。
+
+    默认开启（只要配置了控制面数据库）；显式 `AGENT_WEB_ACCOUNTS_ENABLED=0`
+    可关闭。数据库地址既接受 launcher.json 的 `control_db_url`，也接受项目
+    `.env` / 环境变量。
+    """
+    raw = os.environ.get("AGENT_WEB_ACCOUNTS_ENABLED", "").strip().lower()
+    if raw in _FALSEY:
+        return False, ""
+    db = str(config.control_db_url or "").strip()
+    try:
+        from ubismart.config import get_settings
+
+        settings = get_settings()
+    except Exception:  # noqa: BLE001 - 配置读取失败按未配置处理
+        _LOG.exception("读取控制面配置失败；账户登录保持关闭")
+        return bool(db), db
+    if settings.web_accounts_enabled:
+        return True, db or str(settings.control_db_url or "").strip()
+    db = db or str(settings.control_db_url or "").strip()
+    return bool(db), db
+
+
+def _start_services(
+    steps: dict[str, Callable[[], object]],
+) -> dict[str, object]:
+    """并行启动互不依赖的服务；任一失败就停掉已经起来的。
+
+    Agent 的健康检查要等 Windows→WSL 的 localhost 转发建立（实测 7–10s），
+    控制面并不依赖 A3 已就绪（启动握手失败也会继续，后台会持续探测），
+    因此两者并行可以把首屏时间压到接近较短的那个。
+    """
+    results: dict[str, object] = {}
+    errors: dict[str, Exception] = {}
+    guard = threading.Lock()
+
+    def run(name: str, step: Callable[[], object]) -> None:
+        try:
+            service = step()
+        except Exception as exc:  # noqa: BLE001 - 汇总后统一抛出
+            with guard:
+                errors[name] = exc
+        else:
+            with guard:
+                results[name] = service
+
+    threads = [
+        threading.Thread(
+            target=run,
+            args=(name, step),
+            name=f"start-{name}",
+            daemon=True,
+        )
+        for name, step in steps.items()
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        for service in results.values():
+            try:
+                service.stop()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - 回滚失败不能盖住原始错误
+                _LOG.exception("回滚启动中的服务失败")
+        raise next(iter(errors.values()))
+    return results
+
+
 def _open_window(
     control: ControlServer,
     agent: AgentServer,
@@ -122,16 +302,29 @@ def _open_window(
         width=1440,
         height=920,
         min_size=(980, 620),
-        maximized=True,
+        # 先以普通窗口创建，shown 后再设置工作区边界并最大化，
+        # 避免无边框窗口默认最大化时盖住 Windows 任务栏。
+        maximized=False,
         frameless=True,
         easy_drag=False,
         background_color="#0f1117",
         text_select=True,
         zoomable=True,
-        confirm_close=True,
+        confirm_close=False,
         js_api=DesktopApi(config, allowed_origin=origin),
     )
-    window.events.shown += lambda: _restore_resize_border(window)
+
+    def on_shown() -> None:
+        _LOG.info("桌面窗口已显示")
+        _restore_resize_border(window)
+        apply_work_area_maximize(window)
+        try:
+            window.maximize()
+        except Exception:  # noqa: BLE001 - 最大化失败保持普通窗口
+            _LOG.exception("最大化窗口失败")
+        _bring_to_front(window)
+
+    window.events.shown += on_shown
 
     holder = {
         "agent": agent,
@@ -184,12 +377,36 @@ def _open_window(
 
     def on_closing() -> bool:
         nonlocal shutdown_thread
+        smoke = float(
+            os.environ.get("AGENT_DESKTOP_SMOKE_CLOSE", "0") or 0
+        ) > 0
+        if not smoke:
+            try:
+                confirmed = window.create_confirmation_dialog(
+                    "退出 UBISmart",
+                    "确定退出？正在运行的任务会被取消。",
+                )
+            except Exception:  # noqa: BLE001 - 对话框失败按确认处理
+                confirmed = True
+            if not confirmed:
+                # 用户取消：不能停服务，也不能强制退出。
+                return False
         stop_event.set()
         # 关闭窗口的 UI 线程不能被进程清理阻塞，否则 Windows 会显示“未响应”。
         shutdown_thread = threading.Thread(
             target=stop_all, name="desktop-shutdown", daemon=True
         )
         shutdown_thread.start()
+
+        def force_exit() -> None:
+            # WebView2 偶尔卡在退出流程；超过阈值直接结束，释放单实例锁。
+            shutdown_thread.join(timeout=20)
+            _LOG.warning("桌面清理完成或超时，退出进程")
+            os._exit(0)
+
+        threading.Thread(
+            target=force_exit, name="desktop-force-exit", daemon=True
+        ).start()
         return True
 
     def restart_agent() -> AgentServer:
@@ -257,6 +474,7 @@ def _open_window(
             log_path=logs_dir() / "control.log",
             port=current.port,
             token=current.token,
+            include_token_in_url=current.include_token_in_url,
         )
         with lock:
             holder["control"] = fresh
@@ -300,7 +518,7 @@ def _open_window(
                 except Exception:  # noqa: BLE001
                     pass
         threading.Thread(target=closer, daemon=True).start()
-    webview.start(icon=_icon_path())
+    _start_gui()
     # 窗口已经消失，这里只等待后台清理完成后进程再退出。
     if shutdown_thread is not None:
         shutdown_thread.join(timeout=12)
@@ -426,46 +644,76 @@ def main(argv: list[str] | None = None) -> int:
         _LOG.error("已有 UBISmart 实例在运行")
         return 2
     try:
-        agent = start_agent(config, log_path=logs_dir() / "agent.log")
-        _LOG.info("agent server started on %s", agent.port)
-        host_broker = None
-        try:
-            if host_root:
-                host_broker = start_host_broker(
-                    config,
-                    workspace_root=host_root,
-                    workspace_id=host_workspace_id,
-                    root_handle=host_root_handle,
-                    log_path=logs_dir() / "host-broker.log",
-                    security_tier=config.host_security_tier,
-                    allow_write=config.host_allow_write,
-                    allow_exec=config.host_exec_enabled,
-                    toolchains=config.host_toolchains,
-                    snapshot_dir=config.host_snapshot_dir,
-                    policy_file=config.host_policy_file,
-                    policy_pubkey=config.host_policy_pubkey,
-                    policy_pubkey_file=config.host_policy_pubkey_file,
-                    attestation=config.host_attestation,
-                    attestation_key=config.host_attestation_key,
+        # 账号登录默认开启：只要配置了控制面数据库就走 local-session。
+        accounts_enabled, control_db_url = _control_accounts(config)
+        if accounts_enabled:
+            os.environ["AGENT_WEB_ACCOUNTS_ENABLED"] = "1"
+            if control_db_url:
+                os.environ.setdefault(
+                    "AGENT_CONTROL_DB_URL", control_db_url
                 )
-                _LOG.info("A2L started on %s", host_broker.port)
-        except Exception:
-            agent.stop()
-            raise
-        try:
-            control = start_control(
+            try:
+                from ubismart.config import get_settings
+
+                migrate_url = str(
+                    get_settings().control_db_migrate_url or ""
+                ).strip()
+            except Exception:  # noqa: BLE001 - 配置读取失败时按未配置处理
+                migrate_url = ""
+            if migrate_url:
+                os.environ.setdefault(
+                    "AGENT_CONTROL_DB_MIGRATE_URL", migrate_url
+                )
+            _LOG.info("GUI 账号登录已启用（控制面数据库）")
+        else:
+            _LOG.warning("未配置控制面数据库，GUI 账号登录未启用")
+        # 端口和 token 提前生成，控制面无需等 A3 握手完成就能启动。
+        agent_port = resolve_agent_port()
+        agent_token = secrets.token_urlsafe(32)
+        steps: dict[str, Callable[[], object]] = {
+            "agent": lambda: start_agent(
                 config,
-                agent_port=agent.port,
-                agent_token=agent.token,
+                log_path=logs_dir() / "agent.log",
+                port=agent_port,
+                token=agent_token,
+            ),
+            "control": lambda: start_control(
+                config,
+                agent_port=agent_port,
+                agent_token=agent_token,
                 log_path=logs_dir() / "control.log",
                 extra_env=host_env,
+                include_token_in_url=not accounts_enabled,
+            ),
+        }
+        if host_root:
+            steps["host_broker"] = lambda: start_host_broker(
+                config,
+                workspace_root=host_root,
+                workspace_id=host_workspace_id,
+                root_handle=host_root_handle,
+                log_path=logs_dir() / "host-broker.log",
+                security_tier=config.host_security_tier,
+                allow_write=config.host_allow_write,
+                allow_exec=config.host_exec_enabled,
+                toolchains=config.host_toolchains,
+                snapshot_dir=config.host_snapshot_dir,
+                policy_file=config.host_policy_file,
+                policy_pubkey=config.host_policy_pubkey,
+                policy_pubkey_file=config.host_policy_pubkey_file,
+                attestation=config.host_attestation,
+                attestation_key=config.host_attestation_key,
             )
-        except Exception:
-            if host_broker is not None:
-                host_broker.stop()
-            agent.stop()
-            raise
+        services = _start_services(steps)
+        agent = cast(AgentServer, services["agent"])
+        control = cast(ControlServer, services["control"])
+        host_broker = cast(
+            HostBrokerProc | None, services.get("host_broker")
+        )
+        _LOG.info("agent server started on %s", agent.port)
         _LOG.info("control plane started on %s", control.port)
+        if host_broker is not None:
+            _LOG.info("A2L started on %s", host_broker.port)
         if host_broker is None:
             _open_window(control, agent, config)
         else:
@@ -486,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
                 width=720,
                 height=420,
             )
-            webview.start(icon=_icon_path())
+            _start_gui()
         except Exception:  # noqa: BLE001
             pass
         return 3

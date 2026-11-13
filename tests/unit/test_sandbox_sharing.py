@@ -52,6 +52,23 @@ def test_build_tools_uses_the_injected_sandbox() -> None:
     assert any("command -v rg" in command for command in sandbox.runs)
 
 
+def test_build_tools_can_be_limited_to_groups() -> None:
+    """只建文件工具时，不该顺带构造 shell 或探测 rg。"""
+    sandbox = _CountingSandbox(_settings())
+    tools = build_tools(
+        sandbox.settings,  # type: ignore[arg-type]
+        allow_write=True,
+        sandbox=sandbox,
+        groups=frozenset({"files"}),
+    )
+    names = {tool.name for tool in tools}
+
+    assert "file_read" in names
+    assert "shell_exec" not in names
+    assert "search_code" not in names
+    assert not any("command -v rg" in command for command in sandbox.runs)
+
+
 def test_verify_node_uses_the_root_it_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
     """verify 与工具共用沙箱，但工作区由**本次运行的 settings** 决定。
 

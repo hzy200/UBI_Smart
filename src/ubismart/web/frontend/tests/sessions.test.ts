@@ -3,10 +3,20 @@ import assert from 'node:assert/strict';
 
 import {
   mergeSessionPayloads,
+  sessionCreateMissingProject,
+  sessionCreateProjectHint,
   sessionMetaText,
   sessionPayloadHasMore,
   sessionPreviewText,
 } from '../src/ui/sessions';
+
+test('session creation requires a project only in registry mode', () => {
+  assert.equal(sessionCreateMissingProject(true, ''), true);
+  assert.equal(sessionCreateMissingProject(true, 'ws-1'), false);
+  assert.equal(sessionCreateMissingProject(false, ''), false);
+  assert.match(sessionCreateProjectHint(0), /选择文件夹/);
+  assert.match(sessionCreateProjectHint(2), /请选择项目/);
+});
 
 test('session preview collapses whitespace and truncates', () => {
   assert.equal(sessionPreviewText('  hello\n\nworld  '), 'hello world');

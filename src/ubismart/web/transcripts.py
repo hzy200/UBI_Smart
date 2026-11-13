@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import Any
 from fastapi import HTTPException
 
 from ubismart.identity.tenancy import WebTenant
+
+_LOG = logging.getLogger(__name__)
 
 MAX_MESSAGES = 500
 MAX_CHARS = 4_000_000
@@ -68,14 +71,13 @@ def clean_transcript(raw: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
-def load_transcript(
+def _load_file(
     tenant: WebTenant,
     public_thread: str,
     *,
     limit: int | None = None,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """按“从最新往回”分页读取；offset = 已加载的最新条目数。"""
     path = transcript_path(tenant, public_thread)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -95,7 +97,7 @@ def load_transcript(
     return items[start:end], start > 0
 
 
-def save_transcript(
+def _save_file(
     tenant: WebTenant,
     public_thread: str,
     messages: list[dict[str, Any]],
@@ -111,3 +113,63 @@ def save_transcript(
         encoding="utf-8",
     )
     os.replace(temp, path)
+
+
+def load_transcript(
+    tenant: WebTenant,
+    public_thread: str,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+    control_store: Any | None = None,
+    owner: str = "",
+) -> tuple[list[dict[str, Any]], bool]:
+    """按“从最新往回”分页读取；控制面可用时以 MySQL 为主。"""
+    scope = str(owner or tenant.user)
+    if control_store is not None:
+        try:
+            result = control_store.load_session_transcript(
+                scope,
+                public_thread,
+                tenant=scope,
+                limit=limit,
+                offset=offset,
+            )
+            if result is not None:
+                return result
+        except Exception:  # noqa: BLE001 - DB 故障回退文件
+            _LOG.warning("读取 MySQL 会话轨迹失败，回退文件", exc_info=True)
+    items, has_more = _load_file(
+        tenant, public_thread, limit=limit, offset=offset
+    )
+    if control_store is not None:
+        # 旧 JSON 轨迹懒迁移到 MySQL；必须回填全文，不能只回填当前分页。
+        full_items, _ = _load_file(tenant, public_thread)
+        if full_items:
+            try:
+                control_store.save_session_transcript(
+                    scope, public_thread, full_items, tenant=scope
+                )
+            except Exception:  # noqa: BLE001 - 迁移失败保留文件
+                _LOG.warning("旧会话轨迹回填 MySQL 失败", exc_info=True)
+    return items, has_more
+
+
+def save_transcript(
+    tenant: WebTenant,
+    public_thread: str,
+    messages: list[dict[str, Any]],
+    *,
+    control_store: Any | None = None,
+    owner: str = "",
+) -> None:
+    scope = str(owner or tenant.user)
+    if control_store is not None:
+        try:
+            control_store.save_session_transcript(
+                scope, public_thread, messages, tenant=scope
+            )
+            return
+        except Exception:  # noqa: BLE001 - DB 失败回退文件
+            _LOG.warning("写入 MySQL 会话轨迹失败，回退文件", exc_info=True)
+    _save_file(tenant, public_thread, messages)

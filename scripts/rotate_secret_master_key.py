@@ -26,6 +26,7 @@ from ubismart.control.credentials import (  # noqa: E402
     load_master_key,
 )
 from ubismart.control.store import ControlStore  # noqa: E402
+from ubismart.control.write_guard import confirmed_writes  # noqa: E402
 
 
 def _key(raw: str, path: str) -> bytes:
@@ -85,11 +86,14 @@ def main() -> int:
             return 0
         if args.backup:
             backup(url, args.backup_dir or None)
-        rotated = credentials.rotate(
-            old_key,
-            new_key,
-            new_version=args.new_version or None,
-        )
+        with confirmed_writes(
+            actor="rotate-secret-key", action="rotate", source="cli"
+        ):
+            rotated = credentials.rotate(
+                old_key,
+                new_key,
+                new_version=args.new_version or None,
+            )
     except Exception as exc:  # noqa: BLE001 - CLI 边界
         print(
             json.dumps(

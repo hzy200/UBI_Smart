@@ -112,6 +112,8 @@ class LocalRuntimeRegistry:
             model_override=(config.model if config else ""),
             provider_name=(config.provider if config else ""),
             secret_store=self.secret_store_for(tenant),
+            # Web 前端用 marked 渲染 Markdown，收尾提示词可以放开格式。
+            rich_text=True,
         )
 
     def ops(self, tenant: WebTenant, config: Any | None) -> AgentRuntime:
@@ -151,6 +153,11 @@ class LocalRuntimeRegistry:
             return list(self.entries.values())
 
     async def drop(self, key: tuple[str, str], runtime: AgentRuntime) -> None:
+        # 另一个请求的流可能仍在驱动这个 runtime。关闭它会让胜者写
+        # checkpoint/执行工具时落在已关闭的 saver 上；交给流的拥有者释放，
+        # 或由 sweep 在空闲 TTL 后回收。
+        if getattr(runtime, "_stream_active", False):
+            return
         with self.lock:
             entry = self.entries.get(key)
             if entry is not None and entry.runtime is runtime:

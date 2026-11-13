@@ -16,6 +16,7 @@ from ubismart.sandbox.fs import (
 )
 from ubismart.sandbox.pathguard import ensure_inside
 from ubismart.tools import files as files_module
+from ubismart.tools.artifacts import unpack
 from ubismart.tools.files import _STALE_READ_MESSAGE
 
 pytestmark = pytest.mark.regression
@@ -423,6 +424,26 @@ def test_edit_many_scope_path_and_write_failure() -> None:
     )
 
 
+def test_edit_many_rollback_failure_marks_partial() -> None:
+    fs = _FakeFs({"/ws/a.py": "a\n"})
+    snap = _FakeSnapshots()
+
+    def boom(_entries):  # noqa: ANN001
+        raise SandboxFsError("批量写入失败：ROLLBACK_FAILED=/ws/a.py")
+
+    snap.write_many_with_snapshots = boom  # type: ignore[method-assign]
+    raw = _tools(fs, snap)["file_edit_many"].invoke(
+        {
+            "reason": "批量",
+            "edits": [{"path": "a.py", "old_string": "a", "new_string": "b"}],
+        }
+    )
+
+    _text, artifact = unpack(raw)
+    assert artifact is not None
+    assert artifact["partial"] is True
+
+
 # ---------------- restore ----------------
 
 
@@ -504,6 +525,68 @@ def test_move_write_failure_and_remove_failure() -> None:
     assert "删除源文件失败" in _tools(fs, snap2)["file_move"].invoke(
         {"source": "a.py", "destination": "c.py", "reason": "x"}
     )
+
+
+class _RemoveSourceFailsOnce(_FakeFs):
+    """只让源文件的第一次 remove 失败，便于验证目标回滚。"""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        super().__init__(files)
+        self._failed = False
+
+    def remove(self, path: str, *, known_file: bool = False) -> bool:
+        if self.lexical(path) == "/ws/a.py" and not self._failed:
+            self._failed = True
+            raise SandboxFsError("boom")
+        return super().remove(path, known_file=known_file)
+
+
+def test_move_rolls_back_destination_when_source_remove_fails() -> None:
+    fs = _RemoveSourceFailsOnce({"/ws/a.py": "a\n", "/ws/c.py": "old\n"})
+    snap = _FakeSnapshots(fs)
+    out = _tools(fs, snap)["file_move"].invoke(
+        {
+            "source": "a.py",
+            "destination": "c.py",
+            "reason": "x",
+            "overwrite": True,
+        }
+    )
+
+    assert "删除源文件失败" in out
+    assert "已回滚目标" in out
+    assert fs.files["/ws/c.py"] == "old\n"
+    assert fs.files["/ws/a.py"] == "a\n"
+
+    # 目标原本不存在：回滚应删除新写入的目标。
+    new = _RemoveSourceFailsOnce({"/ws/a.py": "a\n"})
+    out2 = _tools(new, _FakeSnapshots(new))["file_move"].invoke(
+        {"source": "a.py", "destination": "c.py", "reason": "x"}
+    )
+
+    assert "已回滚目标" in out2
+    assert "/ws/c.py" not in new.files
+    assert new.files["/ws/a.py"] == "a\n"
+
+
+def test_move_rollback_failure_marks_partial() -> None:
+    fs = _RemoveSourceFailsOnce({"/ws/a.py": "a\n", "/ws/c.py": "old\n"})
+    fs.raises["write_text"] = SandboxFsError("rollback boom")
+    snap = _FakeSnapshots(fs)
+
+    raw = _tools(fs, snap)["file_move"].invoke(
+        {
+            "source": "a.py",
+            "destination": "c.py",
+            "reason": "x",
+            "overwrite": True,
+        }
+    )
+
+    text, artifact = unpack(raw)
+    assert "回滚失败" in str(text)
+    assert artifact is not None
+    assert artifact["partial"] is True
 
 
 def test_delete_branches() -> None:

@@ -342,9 +342,9 @@
       collapse: "\u6536\u8D77\u4FA7\u680F",
       project: "\u9879\u76EE",
       chooseProject: "\u9009\u62E9\u9879\u76EE\u2026",
-      local: "+ \u672C\u673A",
+      local: "\u9009\u62E9\u6587\u4EF6\u5939",
       localHint: "\u9009\u62E9\u4E00\u4E2A\u672C\u673A\u6587\u4EF6\u5939\u4F5C\u4E3A\u5DE5\u4F5C\u533A",
-      noProjects: "\u8FD8\u6CA1\u6709\u9879\u76EE\uFF1B\u5728\u8BBE\u7F6E\u91CC\u5BFC\u5165\u6587\u4EF6\u5939\u6216\u4E0A\u4F20\u5F52\u6863\u3002",
+      noProjects: "\u8FD8\u6CA1\u6709\u9879\u76EE\uFF1B\u70B9\u51FB\u300C\u9009\u62E9\u6587\u4EF6\u5939\u300D\u6DFB\u52A0\u672C\u673A\u76EE\u5F55\uFF0C\u6216\u4E0A\u4F20\u5F52\u6863\u3002",
       switchProjectNote: "\u5207\u6362\u9879\u76EE\u540E\uFF0C\u53D1\u9001\u65F6\u4F1A\u81EA\u52A8\u65B0\u5EFA\u4F1A\u8BDD\uFF08\u5DF2\u6709\u4F1A\u8BDD\u7684\u5DE5\u4F5C\u533A\u4E0D\u53EF\u6539\u7ED1\uFF09\u3002",
       boundLabel: "\u5F53\u524D\u4F1A\u8BDD\u7ED1\u5B9A\uFF1A",
       immutable: "\uFF08\u4E0D\u53EF\u66F4\u6539\uFF09",
@@ -484,6 +484,7 @@
       localPreset: "\u672C\u5730\u7AEF\u70B9\u9884\u8BBE",
       edit: "\u7F16\u8F91",
       delete: "\u5220\u9664",
+      remove: "\u5220\u9664",
       modelKeys: "\u6A21\u578B\u5BC6\u94A5",
       keyNote: "\u5BC6\u94A5\u53EA\u5199\u5165\u64CD\u4F5C\u7CFB\u7EDF\u5BC6\u94A5\u73AF\uFF0C\u4E0D\u4F1A\u56DE\u4F20\u6216\u5199\u5165 .env\u3002",
       provider: "Provider",
@@ -727,6 +728,9 @@
     },
     library: {
       title: "\u8D44\u6599\u5E93",
+      shortLabel: "\u8D44\u6599\u5E93",
+      entryHint: "\u4E2A\u4EBA\u53C2\u8003\u8D44\u6599 \xB7 \u8DE8\u4F1A\u8BDD\u4FDD\u7559",
+      intro: "\u8D44\u6599\u5E93\u4FDD\u5B58\u4F60\u4E0A\u4F20\u7684\u53C2\u8003\u8D44\u6599\uFF1A\u4E0D\u5C5E\u4E8E\u5F53\u524D\u5DE5\u4F5C\u533A\uFF0C\u8DE8\u4F1A\u8BDD\u4FDD\u7559\uFF1BAI \u53EA\u4F1A\u6309\u9700\u53EA\u8BFB\u68C0\u7D22\u5F15\u7528\uFF0C\u4E0D\u4F1A\u6267\u884C\u6216\u4FEE\u6539\u5176\u4E2D\u5185\u5BB9\u3002",
       upload: "\u4E0A\u4F20\u8D44\u6599",
       refresh: "\u5237\u65B0",
       uploading: "\u6B63\u5728\u4E0A\u4F20\u5E76\u5EFA\u7ACB\u7D22\u5F15\u2026",
@@ -752,8 +756,9 @@
       cancelFailed: "\u53D6\u6D88\u4EFB\u52A1\u5931\u8D25",
       deleteConfirm: "\u5220\u9664\u8FD9\u4EFD\u8D44\u6599\uFF1F\u5220\u9664\u540E\u6A21\u578B\u5C06\u65E0\u6CD5\u518D\u68C0\u7D22\u5230\u5B83\u3002",
       delete: "\u5220\u9664",
+      remove: "\u5220\u9664",
       reindex: "\u91CD\u5EFA\u7D22\u5F15",
-      empty: "\u8FD8\u6CA1\u6709\u8D44\u6599\u3002\u652F\u6301 PDF\u3001DOCX\u3001PPTX\u3001Markdown\u3001TXT\u3001XLSX\u3001HTML\u3001EPUB\u3001CSV\u3002",
+      empty: "\u8FD8\u6CA1\u6709\u8D44\u6599\u3002\u4E0A\u4F20 PDF\u3001DOCX\u3001PPTX\u3001Markdown\u3001TXT\u3001XLSX\u3001HTML\u3001EPUB\u3001CSV \u7B49\u53C2\u8003\u8D44\u6599\u540E\uFF0CAI \u4F1A\u5728\u5BF9\u8BDD\u4E2D\u6309\u9700\u68C0\u7D22\u5F15\u7528\u3002",
       resultsEmpty: "\u6CA1\u6709\u5339\u914D\u7684\u7247\u6BB5",
       filters: "\u7B5B\u9009",
       statusAll: "\u5168\u90E8\u72B6\u6001",
@@ -1138,9 +1143,9 @@
       collapse: "Collapse sidebar",
       project: "Project",
       chooseProject: "Choose a project\u2026",
-      local: "+ Local",
+      local: "Choose folder",
       localHint: "Choose a local folder as the workspace",
-      noProjects: "No projects yet. Import a folder or upload an archive in Settings.",
+      noProjects: 'No projects yet. Click "Choose folder" to add a local folder, or upload an archive.',
       switchProjectNote: "Sending after switching projects creates a new session; an existing session cannot be rebound.",
       boundLabel: "Bound to: ",
       immutable: " (cannot be changed)",
@@ -1280,6 +1285,7 @@
       localPreset: "Local endpoint preset",
       edit: "Edit",
       delete: "Delete",
+      remove: "Delete",
       modelKeys: "Model keys",
       keyNote: "Keys are written to the OS keyring, never returned or stored in .env.",
       provider: "Provider",
@@ -1523,6 +1529,9 @@
     },
     library: {
       title: "Library",
+      shortLabel: "Library",
+      entryHint: "Personal reference docs \xB7 kept across sessions",
+      intro: "The library stores reference documents you upload. They are not part of the current workspace and are kept across sessions; the model only retrieves them read-only on demand.",
       upload: "Upload",
       refresh: "Refresh",
       uploading: "Uploading and indexing\u2026",
@@ -1548,8 +1557,9 @@
       cancelFailed: "Failed to cancel the job",
       deleteConfirm: "Delete this item? The model will no longer retrieve it.",
       delete: "Delete",
+      remove: "Delete",
       reindex: "Reindex",
-      empty: "No items yet. Supports PDF, DOCX, PPTX, Markdown, TXT, XLSX, HTML, EPUB and CSV.",
+      empty: "No items yet. Upload PDF, DOCX, PPTX, Markdown, TXT, XLSX, HTML, EPUB or CSV reference files; the model can retrieve them read-only in chat.",
       resultsEmpty: "No matching snippets",
       filters: "Filters",
       statusAll: "All statuses",
@@ -2244,6 +2254,13 @@
         this.desktopAvailable = true;
         this.applyDesktopShell();
         void this.syncDesktopWindowState();
+        void this.loadProjects().then(() => {
+          const project = this.selectedProject();
+          if (project && project.kind === "host" && project.host_path) {
+            this.workspace = project.host_path;
+            this.workspaceInput = project.host_path;
+          }
+        });
         this.probeProject();
       });
       this.loadSettings();
@@ -2266,6 +2283,12 @@
       if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
       const register = () => {
         navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {
+        });
+        let reloading = false;
+        navigator.serviceWorker.addEventListener("controllerchange", () => {
+          if (reloading) return;
+          reloading = true;
+          location.reload();
         });
       };
       if (document.readyState === "complete") register();
@@ -2356,6 +2379,7 @@
     },
     async boot() {
       await Promise.all([
+        this.loadMe(),
         this.loadCapabilities(),
         this.loadProviders(),
         this.loadSessions(),
@@ -2363,6 +2387,7 @@
         this.loadProfiles()
       ]);
       this.ready = true;
+      if (this.capabilities.library_enabled) void this.loadLibrary();
       void this.loadServerNotifications();
       void this.connectNotificationStream();
       void this.setupPush();
@@ -2888,12 +2913,26 @@
         }
         this.loginPassword = "";
         this.loginError = "";
+        this.dismissError();
+        this.currentUser = null;
         await this.bootstrap();
       } catch (err) {
         this.loginError = `\u767B\u5F55\u5931\u8D25\uFF1A${String(err)}`;
       }
     },
-    async loadSessions() {
+    async loadMe() {
+      if (this.authMode !== "local-session" && this.authMode !== "bff-cookie") return;
+      try {
+        const data = await readJson(
+          await authFetch("/api/me"),
+          "\u8BFB\u53D6\u8D26\u53F7\u4FE1\u606F\u5931\u8D25"
+        );
+        this.currentUser = data && data.user ? data.user : null;
+      } catch (err) {
+        this.currentUser = null;
+      }
+    },
+    async loadAuthSessions() {
       if (this.authMode !== "local-session") return;
       this.authSessionsLoading = true;
       this.authSessionsError = "";
@@ -2920,7 +2959,7 @@
             count: Number(data.revoked || 0)
           })
         );
-        await this.loadSessions();
+        await this.loadAuthSessions();
       } catch (err) {
         this.authSessionsError = String(err);
       }
@@ -2992,6 +3031,7 @@
       clearGetCache();
       void clearHistoryCache();
       this.tokenInput = "";
+      this.currentUser = null;
       this.clearAllDrafts();
       this.resetSessionViews();
       this._boundProjectId = "";
@@ -3276,7 +3316,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       return Math.max(0, Math.min(100, Number(this.projectPercent || 0)));
     },
     get projectBarStyle() {
-      return `width: ${this.projectDisplayPercent()}%;`;
+      return { width: `${this.projectDisplayPercent()}%` };
     },
     selectedProject() {
       return this.projects.find(
@@ -3286,19 +3326,38 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
     sleep(ms) {
       return new Promise((resolve) => setTimeout(resolve, ms));
     },
+    async loadHostWorkspacePaths() {
+      const bridge = window.pywebview && window.pywebview.api;
+      if (!bridge || typeof bridge.host_workspace_paths !== "function") return;
+      try {
+        const data = await bridge.host_workspace_paths();
+        if (data && data.ok && data.roots) {
+          this.hostWorkspacePaths = { ...data.roots };
+        }
+      } catch (err) {
+      }
+    },
+    hostPathFor(workspaceId) {
+      return this.hostWorkspacePaths[workspaceId] || "";
+    },
     async loadProjects() {
       if (!this.capabilities.workspace_registry) return;
       try {
+        await this.loadHostWorkspacePaths();
         const response = await authFetch("/api/workspaces");
         const data = await readJson(response, "\u8BFB\u53D6\u9879\u76EE\u5931\u8D25");
         this.projects = (data.workspaces || []).map((project) => ({
           ...project,
+          host_path: this.hostPathFor(project.workspace_id),
           _label: this.projectLabel(project)
         }));
         if (this.projectId && !this.projects.some((p) => p.workspace_id === this.projectId)) {
           this.projectId = "";
         }
         this.filterSessions();
+        if (this.capabilities.workspace_registry && !this.projects.length && !this.threadId) {
+          this.sessionFormOpen = true;
+        }
       } catch (err) {
         this.projectMessage = `\u9879\u76EE\u5217\u8868\u5931\u8D25\uFF1A${err}`;
       }
@@ -3726,6 +3785,61 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
   function escapeHtml(text) {
     return String(text || "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
   }
+  function relativeSessionTime(value) {
+    const timestamp = Date.parse(String(value || ""));
+    if (!Number.isFinite(timestamp)) return "";
+    const minutes = Math.floor(
+      Math.max(0, Date.now() - timestamp) / 6e4
+    );
+    if (minutes < 1) return "now";
+    if (minutes < 60) return `${minutes}m`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h`;
+    const days = Math.floor(hours / 24);
+    if (days < 7) return `${days}d`;
+    const weeks = Math.floor(days / 7);
+    if (weeks < 5) return `${weeks}w`;
+    return `${Math.floor(days / 30)}mo`;
+  }
+  function estimateContextTokens(text) {
+    const source = String(text || "");
+    let cjk = 0;
+    for (const char of source) {
+      const code = char.codePointAt(0) || 0;
+      if (code >= 13312 && code <= 40959 || code >= 63744 && code <= 64255) cjk += 1;
+    }
+    const rest = source.length - cjk;
+    return cjk + Math.ceil(rest / 4);
+  }
+  function contextUsageFromMessages(messages, budgetChars = 0, budgetTokens = 0) {
+    let chars = 0;
+    let tokens = 0;
+    for (const message of messages || []) {
+      if (!message || message.role === "system") continue;
+      const text = String(message.text || "");
+      chars += text.length;
+      tokens += estimateContextTokens(text);
+    }
+    return {
+      tokens,
+      chars,
+      beforeChars: chars,
+      budgetChars: Number(budgetChars || 0),
+      budgetTokens: Number(budgetTokens || 0),
+      reported: 0,
+      trimmed: 0,
+      escalated: false
+    };
+  }
+  function formatCount(value) {
+    const number = Number(value || 0);
+    if (!Number.isFinite(number) || number <= 0) return "0";
+    if (number < 1e3) return String(Math.round(number));
+    if (number < 1e6) {
+      return `${(number / 1e3).toFixed(number < 1e4 ? 1 : 0)}k`;
+    }
+    return `${(number / 1e6).toFixed(1)}M`;
+  }
   function formatDuration(ms) {
     const value = Number(ms || 0);
     if (!value) return "";
@@ -3801,6 +3915,12 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
     get workspaceLabel() {
       return this.workspace || "\u672A\u9009\u62E9\u5DE5\u4F5C\u533A";
     },
+    get workspaceTitle() {
+      return `\u5F53\u524D\u5DE5\u4F5C\u6587\u4EF6\u5939\uFF1A${this.workspaceLabel}`;
+    },
+    get libraryEntryLabel() {
+      return `${this.t("nav.library")}\uFF1A${this.t("library.entryHint")}`;
+    },
     providerKey(provider) {
       return `${provider.name}:${provider.model}`;
     },
@@ -3851,6 +3971,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         tool_calls: Number(task.tool_calls || 0),
         attempt: Number(task.attempt || 1),
         merge_error: task.merge_error || "",
+        blocked_reason: task.blocked_reason || "",
         _status: status,
         _cls: `task-${status}`,
         _text: `${task.id || task.task_id || ""} ${task.goal || ""}`,
@@ -4205,6 +4326,12 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
   }
 
   // src/ui/sessions.ts
+  function sessionCreateMissingProject(registry, projectId) {
+    return Boolean(registry) && !String(projectId ?? "").trim();
+  }
+  function sessionCreateProjectHint(projectCount) {
+    return Number(projectCount) > 0 ? "\u8BF7\u9009\u62E9\u9879\u76EE\uFF0C\u6216\u70B9\u51FB\u300C\u9009\u62E9\u6587\u4EF6\u5939\u300D\u6DFB\u52A0\u672C\u673A\u76EE\u5F55" : "\u8BF7\u70B9\u51FB\u300C\u9009\u62E9\u6587\u4EF6\u5939\u300D\u6DFB\u52A0\u672C\u673A\u76EE\u5F55";
+  }
   function sessionPreviewText(message, limit = 90) {
     const text = String(message ?? "").replace(/\s+/g, " ").trim();
     if (!text) return "";
@@ -4351,6 +4478,15 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       row._title = row.title || row.thread_id;
       row._preview = sessionPreviewText(row.last_message);
       row._meta = sessionMetaText(row);
+      row._relative = relativeSessionTime(
+        row.last_active || row.updated_at || row.created_at
+      );
+      row._tooltip = [
+        row._title,
+        row._preview,
+        row._meta,
+        (row.tags || []).map((tag) => `#${tag}`).join(" ")
+      ].filter(Boolean).join("\n");
       row._pinLabel = row.pinned ? "\u53D6\u6D88\u7F6E\u9876" : "\u7F6E\u9876";
       row._archiveLabel = row.archived ? "\u53D6\u6D88\u5F52\u6863" : "\u5F52\u6863";
       row._unreadLabel = row.unread ? "\u6807\u8BB0\u5DF2\u8BFB" : "\u6807\u8BB0\u672A\u8BFB";
@@ -4406,6 +4542,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         this.applySessionPayload(data);
         this.sessionHasMore = sessionPayloadHasMore(active, archived);
         void writeCachedSessions(data);
+        if (this._errorRetryKind === "sessions") this.dismissError();
       } catch (e) {
         if (usedCache) this.toastMessage(`\u4F1A\u8BDD\u5217\u8868\u5237\u65B0\u5931\u8D25\uFF1A${e}`);
         else this.reportError(`\u65E0\u6CD5\u8BFB\u53D6\u4F1A\u8BDD\uFF1A${e}`, "sessions");
@@ -4659,6 +4796,12 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         failed ? `\u5DF2\u5B8C\u6210 ${ok} \u4E2A\uFF0C\u5931\u8D25 ${failed} \u4E2A` : `\u5DF2\u5B8C\u6210 ${ok} \u4E2A\u4F1A\u8BDD`
       );
     },
+    shortWorkspaceLabel(label) {
+      const text = String(label || "").trim();
+      const path = text.replace(/^WSL · /, "");
+      const parts = path.split("/").filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : text;
+    },
     sessionWorkspaceLabel(item) {
       const project = this.projects.find(
         (entry) => entry.workspace_id === item.workspace_id
@@ -4685,33 +4828,69 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       filtered.forEach((row) => {
         row._groupLabel = this.sessionWorkspaceLabel(row);
       });
-      const recency = /* @__PURE__ */ new Map();
-      for (const row of filtered) {
-        const when = Date.parse(row.last_active || "") || 0;
-        recency.set(
-          row._groupLabel,
-          Math.max(recency.get(row._groupLabel) || 0, when)
-        );
+      const byRecency = (a, b) => String(b.last_active || "").localeCompare(
+        String(a.last_active || "")
+      );
+      const pinned = filtered.filter((row) => row.pinned).sort(byRecency);
+      const rest = filtered.filter((row) => !row.pinned);
+      const grouped = /* @__PURE__ */ new Map();
+      for (const row of rest) {
+        if (!grouped.has(row._groupLabel)) grouped.set(row._groupLabel, []);
+        grouped.get(row._groupLabel).push(row);
       }
-      const groups = [...recency.keys()].sort((a, b) => {
-        const diff = (recency.get(b) || 0) - (recency.get(a) || 0);
-        return diff !== 0 ? diff : a.localeCompare(b);
-      });
-      const rows = [];
-      for (const group of groups) {
-        const items = filtered.filter((row) => row._groupLabel === group).sort((a, b) => {
-          const pin = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-          if (pin !== 0) return pin;
-          return String(b.last_active || "").localeCompare(
-            String(a.last_active || "")
-          );
-        });
-        items.forEach((row, index) => {
-          row._showGroup = index === 0;
-          rows.push(row);
+      const workspaceGroups = [...grouped.entries()].map(([label, items]) => {
+        const sessions = items.sort(byRecency);
+        const key = `ws:${label}`;
+        const open = !this.sessionCollapsed[key];
+        return {
+          key,
+          _label: this.shortWorkspaceLabel(label),
+          _tooltip: label,
+          _icon: "#i-folder",
+          _count: sessions.length,
+          _open: open,
+          _chevron: open ? "\u25BE" : "\u25B8",
+          _latest: sessions[0] ? sessions[0]._relative : "",
+          _heading: "",
+          sessions
+        };
+      }).sort((a, b) => String(b.sessions[0]?.last_active || "").localeCompare(
+        String(a.sessions[0]?.last_active || "")
+      ));
+      const groups = [];
+      if (pinned.length) {
+        const key = "__pinned__";
+        const open = !this.sessionCollapsed[key];
+        groups.push({
+          key,
+          _label: `${this.t("sidebar.pinned")} (${pinned.length})`,
+          _tooltip: this.t("sidebar.pinned"),
+          _icon: "#i-tasks",
+          _count: pinned.length,
+          _open: open,
+          _chevron: open ? "\u25BE" : "\u25B8",
+          _latest: pinned[0] ? pinned[0]._relative : "",
+          _heading: "",
+          sessions: pinned
         });
       }
-      this.sessionRows = rows;
+      if (workspaceGroups.length) {
+        workspaceGroups[0]._heading = `${this.t("sidebar.workspace")} (${workspaceGroups.length})`;
+        groups.push(...workspaceGroups);
+      }
+      this.sessionGroups = groups;
+      this.sessionRows = groups.flatMap((group) => group.sessions);
+    },
+    toggleSessionForm() {
+      this.sessionFormOpen = !this.sessionFormOpen;
+    },
+    toggleSessionGroup(key) {
+      if (!key) return;
+      this.sessionCollapsed = {
+        ...this.sessionCollapsed,
+        [key]: !this.sessionCollapsed[key]
+      };
+      this.filterSessions();
     },
     formatBytes(value) {
       const size = Number(value || 0);
@@ -4721,8 +4900,13 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
     },
     async createSession() {
       const registry = Boolean(this.capabilities.workspace_registry);
-      if (registry && !this.projectId) {
-        this.toastMessage("\u8BF7\u5148\u9009\u62E9\u6216\u521B\u5EFA\u4E00\u4E2A\u9879\u76EE");
+      if (sessionCreateMissingProject(registry, this.projectId)) {
+        this.sessionFormOpen = true;
+        this.toastMessage(sessionCreateProjectHint(this.projects.length));
+        this.$nextTick(() => {
+          const select = document.querySelector(".session-form select");
+          if (select) select.focus();
+        });
         return void 0;
       }
       const body = {
@@ -4743,7 +4927,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       this._boundProjectId = data.workspace_id || "";
       if (data.workspace_id) this.projectId = data.workspace_id;
       const project = this.selectedProject();
-      const label = data.workspace || (project ? project.display_name || project.root_path : "");
+      const label = data.workspace || (project ? project.host_path || project.display_name || project.root_path : "");
       this.workspace = label;
       this.workspaceInput = label;
       this.accessMode = data.access_mode;
@@ -5026,6 +5210,16 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       this.decisions = {};
       this.costText = "";
       this.usage = { input: 0, output: 0, cost: 0, budget: 0, ratio: 0, cache: 0 };
+      this.contextUsage = {
+        tokens: 0,
+        chars: 0,
+        beforeChars: 0,
+        budgetChars: 0,
+        budgetTokens: 0,
+        reported: 0,
+        trimmed: 0,
+        escalated: false
+      };
       this._toolsVersion = 0;
       if (this._virtualRaf) cancelAnimationFrame(this._virtualRaf);
       this._virtualRaf = 0;
@@ -5074,7 +5268,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       if (row) {
         this.projectId = row.workspace_id || "";
         const project = this.selectedProject();
-        const label = project && project.kind === "host" ? project.display_name || project.workspace_id : row.workspace || (project ? project.display_name || project.root_path : "");
+        const label = project && project.kind === "host" ? project.host_path || project.display_name || project.workspace_id : row.workspace || (project ? project.host_path || project.display_name || project.root_path : "");
         if (label) {
           this.workspace = label;
           this.workspaceInput = label;
@@ -5106,6 +5300,16 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
           this.pushMessage(item.role, item.text, true);
         }
       }
+      this.syncContextEstimate();
+    },
+    /** 打开历史会话时先给出估算值；实时 context_trimmed 事件会覆盖它。 */
+    syncContextEstimate() {
+      if (this.busy || !this.messages || !this.messages.length) return;
+      this.contextUsage = contextUsageFromMessages(
+        this.messages,
+        this.capabilities.context_max_chars,
+        this.capabilities.context_max_tokens
+      );
     },
     async loadSessionHistory(view = this.activeView) {
       const id = view.threadId;
@@ -5384,7 +5588,10 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       message._isFinal = message.role === "assistant" && resolved === "final";
       message._label = message._isTool ? "\u5DE5\u5177" : message.role === "user" ? "\u4F60" : message.role === "system" ? "\u8FC7\u7A0B" : message.role === "assistant" ? resolved === "final" ? "\u6700\u7EC8\u56DE\u7B54" : resolved === "process" ? "\u5DE5\u4F5C\u4E2D" : "\u56DE\u7B54" : message.role || "";
       const text = String(message.text || "");
-      message._longAnswer = !message._isTool && (text.length > 1200 || text.split("\n").length > 24);
+      message._longAnswer = !message._isTool && Boolean(message.done) && (text.length > 1200 || text.split("\n").length > 24);
+      const processOneLine = !message._isTool && Boolean(message.done) && resolved === "process" && (text.includes("\n") || text.length > 80);
+      message._processCollapsed = processOneLine && !message._expanded;
+      message._canToggle = message._longAnswer || processOneLine;
       message._hasToolText = Boolean(message.summary || message.preview);
       if (message._isTool) {
         const page = outputPage(
@@ -5399,12 +5606,20 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       }
       message._badgeClass = `badge-${resolved}`;
       message._hit = Boolean(message._hit);
-      message._renderClass = `${message._cls || ""}${message._hit ? " msg-hit" : ""}`;
+      message._streaming = Boolean(message._streaming && !message.done);
+      message._renderClass = `${message._cls || ""}${message._hit ? " msg-hit" : ""}${message._streaming ? " is-streaming" : ""}`;
       message._timing = message._timing || "";
       message._longOutput = Boolean(message._longOutput);
       message._dotClass = (message._cls || "").includes("tool-ok") ? "dot-ok" : (message._cls || "").includes("tool-error") || (message._cls || "").includes("tool-rejected") ? "dot-bad" : "dot-run";
       message._outputClass = !message._expanded && message._longOutput ? "is-collapsed" : "";
-      message._answerClass = !message._expanded && message._longAnswer ? "msg-collapsed" : "";
+      const answerClasses = [];
+      if (!message._expanded && message._longAnswer) {
+        answerClasses.push("msg-collapsed");
+      }
+      if (message._processCollapsed) {
+        answerClasses.push("msg-collapsed-line");
+      }
+      message._answerClass = answerClasses.join(" ");
       return message;
     },
     messageLabel(m) {
@@ -5568,6 +5783,8 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
       if (!this._currentMessage || this._currentNode !== node) {
         if (this._currentMessage) {
           this._currentMessage.done = true;
+          this._currentMessage._streaming = false;
+          this.decorateMessage(this._currentMessage);
         }
         this._currentNode = node;
         this._currentMessage = {
@@ -5578,6 +5795,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
           html: "",
           done: false,
           _expanded: false,
+          _streaming: true,
           _cls: "msg-assistant msg-process"
         };
         this.decorateMessage(this._currentMessage, "process");
@@ -5603,7 +5821,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
           this.decorateMessage(target);
         }
         if (view === this.activeView) this.scrollBottom(false);
-      }, 60));
+      }, 40));
     },
     flushAssistantToken(id) {
       const timer = renderTimers.get(id);
@@ -5617,6 +5835,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         const cache = markdownCaches.get(id) || { head: "", html: "" };
         target.text = raw;
         target.html = renderMarkdownIncremental(raw, cache, renderMarkdown);
+        target._streaming = false;
         this.decorateMessage(target);
       }
       markdownCaches.delete(id);
@@ -5627,6 +5846,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         if (this._currentMessage) {
           this.flushAssistantToken(this._currentMessage.id);
           this._currentMessage.done = true;
+          this._currentMessage._streaming = false;
           this.decorateMessage(this._currentMessage);
         }
         this._currentMessage = null;
@@ -5714,18 +5934,45 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         const element = this.$refs.transcript;
         if (!element) return;
         if (!force && this.showJumpLatest) return;
-        const apply = () => {
-          element.scrollTop = element.scrollHeight;
+        const top = element.scrollHeight - element.clientHeight;
+        const raf = this._scrollRaf;
+        if (raf) cancelAnimationFrame(raf);
+        const finish = () => {
+          element.scrollTop = top;
+          this._scrollRaf = null;
           this.showJumpLatest = false;
+          this.scheduleVirtualRange();
         };
-        apply();
-        this.recomputeVirtualRange();
-        this.$nextTick(apply);
+        if (force || Math.abs(top - element.scrollTop) < 2) {
+          finish();
+          return;
+        }
+        const step = () => {
+          const remain = top - element.scrollTop;
+          if (remain <= 1) {
+            finish();
+            return;
+          }
+          element.scrollTop += remain * 0.35;
+          this._scrollRaf = requestAnimationFrame(step);
+        };
+        this._scrollRaf = requestAnimationFrame(step);
       });
+    },
+    onTranscriptWheel() {
+      const raf = this._scrollRaf;
+      if (raf) {
+        cancelAnimationFrame(raf);
+        this._scrollRaf = null;
+      }
     },
     onTranscriptScroll(event) {
       const element = event && event.target;
       if (!element) return;
+      if (this._scrollRaf) {
+        this.scheduleVirtualRange();
+        return;
+      }
       const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
       this.showJumpLatest = remaining > 120;
       this.scheduleVirtualRange();
@@ -6141,6 +6388,8 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
   };
 
   // src/features/events.ts
+  var reasoningBuffers = /* @__PURE__ */ new WeakMap();
+  var reasoningTimers = /* @__PURE__ */ new WeakMap();
   var eventsMixin = {
     handleEvent(event) {
       switch (event.type) {
@@ -6204,7 +6453,18 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
             block = { node, text: "", _open: true };
             this.reasoningBlocks.push(block);
           }
-          block.text += event.text || "";
+          reasoningBuffers.set(
+            block,
+            (reasoningBuffers.get(block) || "") + (event.text || "")
+          );
+          if (!reasoningTimers.has(block)) {
+            reasoningTimers.set(block, setTimeout(() => {
+              reasoningTimers.delete(block);
+              const pending2 = reasoningBuffers.get(block) || "";
+              reasoningBuffers.delete(block);
+              if (pending2) block.text += pending2;
+            }, 60));
+          }
           break;
         }
         case "tool_call_started":
@@ -6301,6 +6561,36 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         case "worker_finished":
           this.finishWorker(event);
           break;
+        case "task_blocked": {
+          let task = this.tasks.find(
+            (item) => (item.id || item.task_id) === event.task_id
+          );
+          if (!task) {
+            task = this.decorateTask({
+              id: event.task_id,
+              role: event.role,
+              goal: event.role || event.task_id,
+              status: "blocked"
+            });
+            this.tasks.push(task);
+          }
+          task.status = "blocked";
+          task._status = "blocked";
+          task._cls = "task-blocked";
+          task.blocked_reason = event.reason || "";
+          this.tasksDirty = true;
+          const label = task.goal || task._idText || event.task_id;
+          this.pushMessage(
+            "system",
+            `\u4EFB\u52A1\u963B\u585E\uFF1A${label}\uFF08${event.reason || "\u672A\u77E5\u539F\u56E0"}\uFF09`
+          );
+          this.pushTimeline(
+            "warning",
+            "\u4EFB\u52A1\u963B\u585E",
+            `${label}\uFF1A${event.reason || ""}`
+          );
+          break;
+        }
         case "subagent_started":
           this.upsertTool({
             call_id: event.agent_id,
@@ -6324,6 +6614,16 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
           this.pushMessage("system", `\u5DE5\u4F5C\u6D41\uFF1A${event.workflow}${event.reason ? "\uFF08" + event.reason + "\uFF09" : ""}`);
           break;
         case "context_trimmed":
+          this.contextUsage = {
+            tokens: Number(event.after_tokens || 0),
+            chars: Number(event.after_chars || 0),
+            beforeChars: Number(event.before_chars || 0),
+            budgetChars: Number(event.budget_chars || 0),
+            budgetTokens: Number(event.budget_tokens || 0),
+            reported: Number(event.reported_tokens || 0),
+            trimmed: Number(event.trimmed || 0),
+            escalated: Boolean(event.escalated)
+          };
           if (event.trimmed) {
             this.pushMessage("system", `\u4E0A\u4E0B\u6587\u88C1\u526A\uFF1A${event.trimmed} \u6761\uFF0C${event.before_tokens} \u2192 ${event.after_tokens} tokens`);
             this.pushTimeline(
@@ -7725,7 +8025,8 @@ ${paths}`);
     const total = Math.max(0, Number(depth) || 0);
     return Array.from({ length: total }, (_, index) => ({
       _key: `guide-${index}`,
-      _style: `left:${14 * (index + 1)}px`
+      // 对象形式：CSP 会丢弃内联 style 属性。
+      _style: { left: `${14 * (index + 1)}px` }
     }));
   }
 
@@ -8266,6 +8567,15 @@ ${paths}`);
   }
 
   // src/features/inspector.ts
+  function friendlyGitError(value) {
+    const text = String(value || "").trim();
+    if (!text) return "\u4E0D\u662F Git \u4ED3\u5E93";
+    if (/not a git repository/i.test(text)) return "\u5F53\u524D\u5DE5\u4F5C\u533A\u4E0D\u662F Git \u4ED3\u5E93";
+    if (/not found|不是内部或外部命令|command not found/i.test(text)) {
+      return "\u672A\u68C0\u6D4B\u5230 Git";
+    }
+    return text;
+  }
   function escapeXmlAttr(text) {
     return String(text || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
@@ -8856,11 +9166,11 @@ ${paths}
         const data = await readJson(response, "\u8BFB\u53D6 Git \u72B6\u6001\u5931\u8D25");
         if (this.threadId !== threadId) return;
         this.treeGit = data && data.is_repo ? buildGitStatusMap(data.changes) : {};
-        this.treeGitState = data && data.is_repo ? "" : data && data.error || "\u4E0D\u662F Git \u4ED3\u5E93";
+        this.treeGitState = data && data.is_repo ? "" : friendlyGitError(data && data.error);
       } catch (err) {
         if (this.threadId !== threadId) return;
         this.treeGit = {};
-        this.treeGitState = String(err);
+        this.treeGitState = friendlyGitError(err);
       } finally {
         if (this.threadId === threadId) this._treeGitLoaded = true;
       }
@@ -8916,7 +9226,7 @@ ${paths}
             _expandAttr: entry.is_dir ? expanded ? "true" : "false" : "",
             _tabindex: entry.path === this.treeActivePath ? 0 : -1,
             _kind: entry.is_dir ? loading ? "\u2026" : expanded ? "\u25BE" : "\u25B8" : "\xB7",
-            _style: `padding-left:${indent}px`
+            _style: { "padding-left": `${indent}px` }
           });
           if (entry.is_dir && expanded) walk(entry.path, depth + 1);
         }
@@ -8943,7 +9253,7 @@ ${paths}
             _expandAttr: entry.is_dir ? this.treeExpanded[entry.path] ? "true" : "false" : "",
             _tabindex: entry.path === this.treeActivePath ? 0 : -1,
             _kind: entry.is_dir ? "\u76EE\u5F55" : "\xB7",
-            _style: "padding-left:8px"
+            _style: { "padding-left": "8px" }
           });
           if (entry.is_dir) walk(entry.path);
         }
@@ -9651,7 +9961,7 @@ ${paths}
             _key: row.hash,
             _text: `${row.hash} ${row.date} ${row.subject}`
           }))
-        } : { ...data, _state: data.error || "\u4E0D\u662F Git \u4ED3\u5E93", _changes: [], _commits: [] };
+        } : { ...data, _state: friendlyGitError(data.error), _changes: [], _commits: [] };
         this.gitDiffText = diff ? `${data.diff || ""}
 ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931\u8D25\uFF1A${data.diff_error}` : "\uFF08\u6CA1\u6709\u5DEE\u5F02\uFF09") : "";
         if (diff) {
@@ -9830,6 +10140,37 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
         await bridge.window_minimize();
       } catch (err) {
       }
+    },
+    startWindowDrag(event) {
+      if (!event || event.button !== 0) return;
+      const target = event.target;
+      if (target && target.closest(
+        "button, a, input, select, textarea, .command-trigger, .header-actions, .window-controls"
+      )) return;
+      const bridge = desktopBridge();
+      if (!bridge || !this.desktopAvailable) return;
+      if (window.pywebview && window.pywebview.platform === "edgechromium") {
+        event.preventDefault();
+        event.stopPropagation();
+        const now = Date.now();
+        const isDouble = now - (this._lastHeaderClick || 0) < 400;
+        this._lastHeaderClick = isDouble ? 0 : now;
+        if (isDouble) {
+          void this.toggleDesktopMaximize();
+          return;
+        }
+        void bridge.window_start_drag();
+      }
+    },
+    onHeaderDblClick(event) {
+      if (window.pywebview && window.pywebview.platform === "edgechromium") {
+        return;
+      }
+      const target = event.target;
+      if (target && target.closest(
+        "button, a, input, select, textarea, .command-trigger, .header-actions, .window-controls"
+      )) return;
+      void this.toggleDesktopMaximize();
     },
     async toggleDesktopMaximize() {
       const bridge = desktopBridge();
@@ -10278,9 +10619,9 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
   var LAYOUT_KEY = "codingagent.layout";
   var ACTIVITY_WIDTH = 52;
   var MIN_SIDEBAR = 220;
-  var MAX_SIDEBAR = 460;
+  var MAX_SIDEBAR = 640;
   var MIN_INSPECTOR = 260;
-  var MAX_INSPECTOR = 560;
+  var MAX_INSPECTOR = 820;
   var MIN_SPLIT = 320;
   var MAX_SPLIT = 760;
   function clamp(value, min, max) {
@@ -10344,7 +10685,11 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
     get layoutStyle() {
       const sidebar = this.sidebarCollapsed ? 0 : this.sidebarWidth;
       const inspector = this.inspectorCollapsed ? 0 : this.inspectorWidth;
-      return `--sidebar-width: ${sidebar}px; --inspector-width: ${inspector}px; --split-width: ${this.splitWidth}px;`;
+      return {
+        "--sidebar-width": `${sidebar}px`,
+        "--inspector-width": `${inspector}px`,
+        "--split-width": `${this.splitWidth}px`
+      };
     },
     focusPaneMain() {
       this.activePane = "main";
@@ -10361,9 +10706,15 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
       this.saveLayout();
     },
     startResize(side, event) {
+      if (this._resizing) return;
       const pointer = event;
+      if (pointer.button !== void 0 && pointer.button !== 0) return;
       pointer.preventDefault();
       this._resizing = side;
+      this._resizeMoved = false;
+      if (side === "split") {
+        this.splitWidth = clamp(this.splitWidth, MIN_SPLIT, this.splitMax());
+      }
       document.body.classList.add("is-resizing");
       const move = (moveEvent) => this.onResize(moveEvent);
       const stop = () => {
@@ -10371,30 +10722,106 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
         document.body.classList.remove("is-resizing");
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", stop);
+        window.removeEventListener("pointercancel", stop);
+        window.removeEventListener("mousemove", move);
+        window.removeEventListener("mouseup", stop);
         this.saveLayout();
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", stop, { once: true });
+      window.addEventListener("pointercancel", stop, { once: true });
+      window.addEventListener("mousemove", move);
+      window.addEventListener("mouseup", stop, { once: true });
+    },
+    paneMax(kind) {
+      const ratio = kind === "sidebar" ? 0.42 : 0.5;
+      const base = kind === "sidebar" ? MAX_SIDEBAR : MAX_INSPECTOR;
+      const floor = kind === "sidebar" ? MIN_SIDEBAR : MIN_INSPECTOR;
+      return Math.min(base, Math.max(floor, window.innerWidth * ratio));
+    },
+    splitMax() {
+      const main = document.querySelector(".main");
+      const width = main ? main.getBoundingClientRect().width : window.innerWidth;
+      return Math.min(MAX_SPLIT, width * 0.7);
     },
     onResize(event) {
+      const previous = {
+        sidebar: this.sidebarWidth,
+        inspector: this.inspectorWidth,
+        split: this.splitWidth
+      }[this._resizing];
       if (this._resizing === "sidebar") {
         this.sidebarWidth = clamp(
           event.clientX - ACTIVITY_WIDTH,
           MIN_SIDEBAR,
-          MAX_SIDEBAR
+          this.paneMax("sidebar")
         );
       } else if (this._resizing === "inspector") {
         this.inspectorWidth = clamp(
           window.innerWidth - event.clientX,
           MIN_INSPECTOR,
-          MAX_INSPECTOR
+          this.paneMax("inspector")
         );
       } else if (this._resizing === "split") {
         const main = document.querySelector(".main");
         const right = main ? main.getBoundingClientRect().right : window.innerWidth;
-        const max = Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, right * 0.7));
-        this.splitWidth = clamp(right - event.clientX, MIN_SPLIT, max);
+        this.splitWidth = clamp(
+          right - event.clientX,
+          MIN_SPLIT,
+          this.splitMax()
+        );
       }
+      if (previous !== void 0) {
+        const current = {
+          sidebar: this.sidebarWidth,
+          inspector: this.inspectorWidth,
+          split: this.splitWidth
+        }[this._resizing];
+        if (Math.abs(current - previous) > 0.5) this._resizeMoved = true;
+      }
+    },
+    resetPaneWidth(side) {
+      if (side === "sidebar") this.sidebarWidth = 280;
+      else if (side === "inspector") this.inspectorWidth = 340;
+      else if (side === "split") this.splitWidth = 480;
+      this.saveLayout();
+    },
+    onSplitterDblClick(event) {
+      if (this._resizeMoved) {
+        this._resizeMoved = false;
+        event.preventDefault();
+        return;
+      }
+      const side = event.currentTarget.dataset.side || "";
+      this.resetPaneWidth(side);
+      event.preventDefault();
+    },
+    onSplitterKeydown(event) {
+      const side = event.currentTarget.dataset.side || "";
+      const step = event.shiftKey ? 48 : 16;
+      const delta = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
+      if (!delta) return;
+      event.preventDefault();
+      if (side === "sidebar") {
+        this.sidebarWidth = clamp(
+          this.sidebarWidth + delta,
+          MIN_SIDEBAR,
+          this.paneMax("sidebar")
+        );
+      } else if (side === "inspector") {
+        this.inspectorWidth = clamp(
+          this.inspectorWidth - delta,
+          MIN_INSPECTOR,
+          this.paneMax("inspector")
+        );
+      } else if (side === "split") {
+        this.splitWidth = clamp(
+          this.splitWidth - delta,
+          MIN_SPLIT,
+          this.splitMax()
+        );
+      }
+      this.saveLayout();
     },
     applyViewClasses() {
       const next = {};
@@ -11651,6 +12078,9 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
         case "settings-tab":
           this.setSettingsTab(data.tab);
           break;
+        case "session-group":
+          this.toggleSessionGroup(data.group);
+          break;
         case "inspector-tab":
           this.setTab(data.tab);
           break;
@@ -11744,8 +12174,9 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
         case "message":
           this.onMessageAction(data.op, data.id);
           break;
+        // 后端记忆序号是 1 基，列表渲染的下标是 0 基。
         case "memory-forget":
-          this.forget(Number(data.index));
+          this.forget(Number(data.index) + 1);
           break;
         case "library-delete":
           this.deleteLibraryItem(data.id);
@@ -12035,6 +12466,12 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
     get authLocalVisible() {
       return this.authMode === "local-session" && !this.mfaRequired;
     },
+    get desktopLoginHint() {
+      if (!this.desktopAvailable || this.authMode !== "local-session") {
+        return "";
+      }
+      return "\u9996\u6B21\u4F7F\u7528\u8BF7\u5148\u5728\u9879\u76EE\u76EE\u5F55\u6267\u884C\uFF1Aagent admin create";
+    },
     get mfaVisible() {
       return this.authMode === "local-session" && this.mfaRequired;
     },
@@ -12054,7 +12491,13 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
       return this.splitOpen && this.activePane === "split" ? "pane-active split-pane-active" : "";
     },
     get settingsViewVisible() {
-      return settingsVisibility(this.settingsQuery);
+      const query = String(this.settingsQuery || "").trim();
+      const matched = settingsVisibility(query);
+      if (query) return matched;
+      const active = this.settingsTab || "appearance";
+      const result = {};
+      for (const key of Object.keys(matched)) result[key] = key === active;
+      return result;
     },
     get settingsMatchCount() {
       return Object.values(this.settingsViewVisible).filter(Boolean).length;
@@ -12146,6 +12589,15 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
     get noWorkspaceRegistry() {
       return !this.capabilities.workspace_registry;
     },
+    get sessionFormClosed() {
+      return !this.sessionFormOpen;
+    },
+    get sessionFormToggleText() {
+      return this.sessionFormOpen ? "\u6536\u8D77\u65B0\u4F1A\u8BDD\u8BBE\u7F6E" : "\u65B0\u4F1A\u8BDD\u8BBE\u7F6E";
+    },
+    get sessionFormToggleChevron() {
+      return this.sessionFormOpen ? "\u25B4" : "\u25BE";
+    },
     get applyModelDisabled() {
       return !this.threadId || this.busy;
     },
@@ -12161,11 +12613,12 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
     get messageSearchClosed() {
       return !this.messageSearchOpen;
     },
+    // 返回对象而非字符串：CSP 禁止内联 style 属性，对象走 CSSOM。
     get virtualTopStyle() {
-      return `height:${this.virtualTop}px`;
+      return { height: `${this.virtualTop}px` };
     },
     get virtualBottomStyle() {
-      return `height:${this.virtualBottom}px`;
+      return { height: `${this.virtualBottom}px` };
     },
     get pauseDisabled() {
       return !this.busy;
@@ -12372,9 +12825,97 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
     get approvalToolText() {
       return this.approval ? `\u5DE5\u5177\uFF1A${String(this.approval.tool || "")}` : "";
     },
+    get accountLabel() {
+      const user = this.currentUser || {};
+      if (!user.username) return "";
+      const roles = {
+        owner: "\u6240\u6709\u8005",
+        admin: "\u7BA1\u7406\u5458",
+        approver: "\u5BA1\u6279\u4EBA",
+        auditor: "\u5BA1\u8BA1\u5458",
+        member: "\u6210\u5458"
+      };
+      const role = roles[String(user.role || "")] || String(user.role || "");
+      return role ? `${user.username} \xB7 ${role}` : String(user.username);
+    },
+    get accountTitle() {
+      const user = this.currentUser || {};
+      if (!user.username) return "";
+      const parts = [`\u8D26\u53F7\uFF1A${user.username}`, `\u89D2\u8272\uFF1A${user.role || ""}`];
+      if (user.tenant) parts.push(`\u79DF\u6237\uFF1A${user.tenant}`);
+      if (user.email) parts.push(`\u90AE\u7BB1\uFF1A${user.email}`);
+      return parts.join("\n");
+    },
     get usageLabel() {
       if (!this.usage.input && !this.usage.output) return "";
       return `${this.usage.input} in / ${this.usage.output} out`;
+    },
+    get contextHasBudget() {
+      const usage = this.contextUsage || {};
+      return Number(usage.budgetTokens || 0) > 0 || Number(usage.budgetChars || 0) > 0;
+    },
+    get contextRatio() {
+      const usage = this.contextUsage || {};
+      const tokenBudget = Number(usage.budgetTokens || 0);
+      const charBudget = Number(usage.budgetChars || 0);
+      if (tokenBudget > 0) {
+        return Math.min(1, Number(usage.tokens || 0) / tokenBudget);
+      }
+      if (charBudget > 0) {
+        return Math.min(1, Number(usage.chars || 0) / charBudget);
+      }
+      return 0;
+    },
+    get contextLabel() {
+      const usage = this.contextUsage || {};
+      const tokens = Number(usage.tokens || 0);
+      const chars = Number(usage.chars || 0);
+      const tokenBudget = Number(usage.budgetTokens || 0);
+      const charBudget = Number(usage.budgetChars || 0);
+      if (!tokens && !chars) return "";
+      const percent = Math.round(this.contextRatio * 100);
+      if (tokenBudget > 0) {
+        return `\u4E0A\u4E0B\u6587 ${formatCount(tokens)} / ${formatCount(tokenBudget)} tok\uFF08${percent}%\uFF09`;
+      }
+      if (charBudget > 0) {
+        return `\u4E0A\u4E0B\u6587 ${formatCount(chars)} / ${formatCount(charBudget)} \u5B57\u7B26\uFF08${percent}%\uFF09`;
+      }
+      return `\u4E0A\u4E0B\u6587 ${formatCount(tokens)} tok`;
+    },
+    get contextTitle() {
+      const usage = this.contextUsage || {};
+      const tokens = Number(usage.tokens || 0);
+      const chars = Number(usage.chars || 0);
+      const reported = Number(usage.reported || 0);
+      const tokenBudget = Number(usage.budgetTokens || 0);
+      const charBudget = Number(usage.budgetChars || 0);
+      if (!tokens && !chars && !reported) return "";
+      const parts = [
+        `\u4F30\u7B97\u4E0A\u4E0B\u6587\uFF1A${tokens.toLocaleString()} tokens / ${chars.toLocaleString()} \u5B57\u7B26`
+      ];
+      if (reported > 0) {
+        parts.push(`\u6700\u8FD1\u4E00\u6B21\u6A21\u578B\u8F93\u5165\uFF1A${reported.toLocaleString()} tokens`);
+      }
+      if (tokenBudget > 0 || charBudget > 0) {
+        const limits = [];
+        if (tokenBudget > 0) limits.push(`${tokenBudget.toLocaleString()} tokens`);
+        if (charBudget > 0) limits.push(`${charBudget.toLocaleString()} \u5B57\u7B26`);
+        parts.push(`\u88C1\u526A\u9884\u7B97\uFF1A${limits.join(" / ")}`);
+        parts.push(`\u5360\u7528 ${Math.round(this.contextRatio * 100)}%`);
+      }
+      if (Number(usage.trimmed || 0) > 0) {
+        parts.push(`\u672C\u6B21\u5DF2\u88C1\u526A ${usage.trimmed} \u6761`);
+      }
+      return parts.join("\n");
+    },
+    get contextClasses() {
+      const ratio = this.contextRatio;
+      if (ratio >= 0.95) return "context-bad";
+      if (ratio >= 0.8) return "context-warn";
+      return "";
+    },
+    get contextBarStyle() {
+      return { width: `${Math.max(2, Math.round(this.contextRatio * 100))}%` };
     },
     get fileInVscodeAvailable() {
       return this.canOpenFileInVscode();
@@ -12459,6 +13000,17 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
       stateText: "\u5C31\u7EEA",
       costText: "",
       usage: { input: 0, output: 0, cost: 0, budget: 0, ratio: 0, cache: 0 },
+      // 实时上下文占用：tokens/chars 为裁剪后估算值，reported 为 provider 实报。
+      contextUsage: {
+        tokens: 0,
+        chars: 0,
+        beforeChars: 0,
+        budgetChars: 0,
+        budgetTokens: 0,
+        reported: 0,
+        trimmed: 0,
+        escalated: false
+      },
       busy: false,
       paused: false,
       reasoningBlocks: [],
@@ -12577,6 +13129,7 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
     "stateText",
     "costText",
     "usage",
+    "contextUsage",
     "busy",
     "paused",
     "reasoningBlocks",
@@ -12930,6 +13483,7 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
       mfaRequired: false,
       mfaToken: "",
       mfaCode: "",
+      currentUser: null,
       oidcAvailable: false,
       authSessions: [],
       authSessionsLoading: false,
@@ -12963,6 +13517,8 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
       projectLoading: false,
       projects: [],
       projectId: "",
+      // 本机工作区 id → Windows 绝对路径；由桌面桥从 A2L 映射库读取。
+      hostWorkspacePaths: {},
       projectFile: null,
       projectFileName: "",
       projectBusy: false,
@@ -13164,6 +13720,9 @@ ${data.staged_diff || ""}`.trim() || (data.diff_error ? `diff \u8BFB\u53D6\u5931
       _msgSeq: 0,
       _toastSeq: 0,
       _boundProjectId: "",
+      sessionGroups: [],
+      sessionCollapsed: {},
+      sessionFormOpen: false,
       _composing: false,
       _compositionEndAt: 0,
       _consentTimer: null,

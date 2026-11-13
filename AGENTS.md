@@ -51,6 +51,8 @@ conda activate agent                 # Python 3.11；不要用 uv run / uvx 建�
 | 环境自检（不需要 API Key） | `agent doctor` |
 | 重生成 L0 契约 | `python scripts/gen_contracts.py` |
 | 文档一致性检查 | `python scripts/check_docs.py` |
+| 控制面保留期预览 / 清理（需确认） | `python scripts/retention_control_db.py --dry-run` · `--confirm` |
+| 控制面备份轮换（需确认） | `python scripts/backup_control_db.py --keep 14 --prune --confirm` |
 
 三条硬规矩：
 
@@ -144,6 +146,8 @@ A3 已不再依赖 `web/` 或 `control.agent_client`：`servers/agent_server.py`
 | 自动 `verify` 的 `allow_manifest=False` | 放开会让"写一个恶意 Makefile"变成绕过审批的任意代码执行路径 |
 | 前端 import `tools/` / `sandbox/` | 不变量 5，有 AST 测试 |
 | `.agent/` 纳入版本控制 | 含审计、快照、checkpoint、记忆。`git_add` 拒绝暂存、`git_commit` 提交前检查，不要绕过 |
+| 删除 `control_users` 账号记录 | **永久禁止**。禁用账号用 `status=disabled`，不要删行；误删会让所有人无法登录 |
+| 未经用户确认删除持久数据 | 账号、会话、用量、审计、工作区、记忆、资料库等一律先说明影响并取得确认；测试/自动化任务同样适用 |
 | 评测判定命令改成 `pytest` | 判定固定用 stdlib `unittest`。历史上沙箱无 pytest 时导致所有任务判失败，出现"看起来干净、实际没测"的假象 |
 | `tests/eval` 的隐藏测试文件写进工作区 | 判定前由纯净副本覆盖回去，这是"判定不可被篡改"的来源 |
 
@@ -154,6 +158,29 @@ A3 已不再依赖 `web/` 或 `control.agent_client`：`servers/agent_server.py`
 - **不要给 `plan`/`step_idx` 等状态加"顺手的"默认值**，它们的生命周期
   （每步 vs 每轮）在 `WORKFLOW.md §2.2` 有明确表格，谁来归零都写清楚了。
 - **不要改写 `tests/eval` 里的种子**让它"看起来能过"。种子必须失败，参考解必须通过。
+
+### 3.1 数据删除禁令（永久）
+
+完整规则见 [`docs/DATA_SAFETY.md`](docs/DATA_SAFETY.md)。要点：
+
+- `control_users` 中的账号记录**永久保留**，禁止 `DELETE` / `TRUNCATE` /
+  `DROP TABLE` 或通过重建数据库清空。
+- 会话 `control_sessions`、轨迹 `control_session_transcripts`、工作区
+  `workspaces` 与 `workspace_revisions` 同样永久保留；删除只写
+  tombstone / `status=deleted` / `status=pruned`，数据库触发器禁止 DELETE。
+- 会话/轨迹/工作区以 `owner`（登录用户名）绑定用户；完整轨迹存
+  `control_session_transcripts`，不再以审计目录 JSON 为主。
+- 其他持久数据（会话目录、用量、配额、通知、分享、工作区、审计、记忆、
+  资料库等）未经用户明确确认，禁止删除、清空或重建。
+- 过期认证会话、过期配额预留、一次性 OIDC/MFA/密码重置 token 的过期
+  回收属于安全运行态，不属于用户数据删除。
+- 所有控制面写入必须有 `WriteConfirmation` 上下文；没有上下文的 DML/DDL
+  在 enforce 模式下直接拒绝。HTTP 请求/CLI 动作即确认，后台任务继承。
+- 持久数据清理必须 dry-run + `--confirm`：
+  `scripts/retention_control_db.py`、`scripts/backup_control_db.py --prune --confirm`；
+  工作区 revision 只走显式 prune 端点。
+- MySQL 契约测试必须显式使用独立的 `AGENT_TEST_MYSQL_URL`，且不得与
+  `AGENT_CONTROL_DB_URL` 同库；见 `tests/integration/test_control_mysql.py`。
 
 ## 4. 分支与提交
 
@@ -207,6 +234,7 @@ A3 已不再依赖 `web/` 或 `control.agent_client`：`servers/agent_server.py`
 | 想知道"为什么这么做" | `docs/adr/`（决策记录，只增不改） |
 | 想新增跨模块能力或改安全边界 | `docs/rfc/`（先写 RFC，再落 ADR、契约与验收锚点） |
 | 想知道"哪里不许碰" | 本文件第 3 节 + `docs/THREAT_MODEL.md` |
+| 想删除/清理任何数据 | 先读 `docs/DATA_SAFETY.md`；未获用户明确确认不得执行 |
 | 改某个子系统 | 该目录下的 `AGENTS.md`，再看 `docs/ARCHITECTURE.md` |
 | 改前端 / 桌面 GUI | `docs/FRONTEND.md` |
 | 改 A2L / host 工作区 | `docs/HOST_BROKER.md` + `docs/THREAT_MODEL.md` |

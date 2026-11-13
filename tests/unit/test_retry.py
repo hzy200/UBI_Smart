@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ubismart.orchestrator.retry import format_retry_context
+from ubismart.orchestrator.scheduler_plan import retry_context
 
 
 def test_empty_context_returns_empty_string() -> None:
@@ -38,6 +39,55 @@ def test_full_context_is_rendered() -> None:
     assert "缺少导入" in text
     assert "src/a.py:3 未定义 x" in text
     assert "空位置也要保留" in text
+
+
+def test_retry_context_carries_read_paths_and_patch() -> None:
+    context = retry_context(
+        {
+            "attempt": 1,
+            "status": "failed",
+            "summary": "x",
+            "files": ["app/a.py"],
+            "patch_path": "/ws/.agent/patches/t.patch",
+            "tool_calls": [
+                {
+                    "name": "file_read",
+                    "ok": True,
+                    "args": {"path": "app/a.py"},
+                },
+                {
+                    "name": "shell_exec",
+                    "ok": True,
+                    "args": {"command": "ls"},
+                },
+                {
+                    "name": "search_code",
+                    "ok": False,
+                    "args": {"query": "main"},
+                },
+            ],
+        }
+    )
+
+    assert context["read_paths"] == ["app/a.py"]
+    assert context["files"] == ["app/a.py"]
+    assert context["patch_path"] == "/ws/.agent/patches/t.patch"
+
+
+def test_retry_context_renders_resume_hints() -> None:
+    text = format_retry_context(
+        {
+            "retry_context": {
+                "read_paths": ["app/a.py"],
+                "files": ["app/a.py"],
+                "patch_path": "/ws/.agent/patches/t.patch",
+            }
+        }
+    )
+
+    assert "不要重复" in text
+    assert "app/a.py" in text
+    assert "上次尝试的补丁" in text
 
 
 def test_attempt_defaults_to_first_retry() -> None:

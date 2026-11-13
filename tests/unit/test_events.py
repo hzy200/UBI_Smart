@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import ToolMessage
@@ -21,6 +22,7 @@ from ubismart.events import (
     ToolCallStarted,
 )
 from ubismart.runtime import AgentRuntime
+from ubismart.runtime.event_map import EventMapMixin
 from ubismart.session.tool_journal import unknown_result_artifact
 from ubismart.tools.artifacts import (
     CallArtifact,
@@ -455,3 +457,37 @@ def test_packed_artifact_survives_tool_message_roundtrip() -> None:
     _, artifact = unpack(pack("text", ShellArtifact(command="ls", ok=True)))
     message = ToolMessage(content="text", tool_call_id="1", name="shell_exec", artifact=artifact)
     assert isinstance(message.artifact, dict)
+
+
+def test_context_trim_event_carries_budget_and_reported_tokens() -> None:
+    """状态栏的上下文监控依赖这些字段，缺了就只能显示估算值。"""
+
+    class _Map(EventMapMixin):
+        pass
+
+    context = SimpleNamespace(progress={})
+    response = SimpleNamespace(usage_metadata={"input_tokens": 4321})
+    update = {
+        "messages": [response],
+        "context_trim": {
+            "node": "act",
+            "trimmed": 0,
+            "before_chars": 50_000,
+            "after_chars": 50_000,
+            "before_tokens": 12_500,
+            "after_tokens": 12_500,
+            "escalated": False,
+            "budget_chars": 60_000,
+            "budget_tokens": 0,
+        },
+    }
+
+    events = list(_Map()._update_events(context, "unknown", update))
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.type == "context_trimmed"
+    assert event.after_tokens == 12_500
+    assert event.budget_chars == 60_000
+    assert event.budget_tokens == 0
+    assert event.reported_tokens == 4321

@@ -1,6 +1,10 @@
 """企业账号与会话存储。
 
 密码只存 scrypt 哈希；会话只存 token 的 sha256。两者都不写日志、不回显。
+
+**删除禁令**：`control_users` 的账号记录永久保留，禁止 `DELETE` /
+`TRUNCATE` / `DROP`；禁用账号请改 `status=disabled`，不要删行。
+详见 `docs/DATA_SAFETY.md`。
 """
 
 from __future__ import annotations

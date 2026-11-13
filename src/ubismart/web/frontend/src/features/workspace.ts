@@ -159,7 +159,8 @@ export const workspaceMixin = {
   },
 
   get projectBarStyle() {
-    return `width: ${this.projectDisplayPercent()}%;`;
+    // CSP 下内联 style 属性会被丢弃，对象形式走 CSSOM。
+    return { width: `${this.projectDisplayPercent()}%` };
   },
 
   selectedProject() {
@@ -172,13 +173,32 @@ export const workspaceMixin = {
     return new Promise((resolve) => setTimeout(resolve, ms));
   },
 
+  async loadHostWorkspacePaths() {
+    const bridge = window.pywebview && window.pywebview.api;
+    if (!bridge || typeof bridge.host_workspace_paths !== 'function') return;
+    try {
+      const data = await bridge.host_workspace_paths();
+      if (data && data.ok && data.roots) {
+        this.hostWorkspacePaths = { ...data.roots };
+      }
+    } catch (err) {
+      // 桌面桥不可用只影响路径展示，不影响项目列表。
+    }
+  },
+
+  hostPathFor(workspaceId) {
+    return this.hostWorkspacePaths[workspaceId] || '';
+  },
+
   async loadProjects() {
     if (!this.capabilities.workspace_registry) return;
     try {
+      await this.loadHostWorkspacePaths();
       const response = await authFetch('/api/workspaces');
       const data = await readJson(response, '读取项目失败');
       this.projects = (data.workspaces || []).map((project) => ({
         ...project,
+        host_path: this.hostPathFor(project.workspace_id),
         _label: this.projectLabel(project),
       }));
       if (
@@ -188,6 +208,14 @@ export const workspaceMixin = {
         this.projectId = '';
       }
       this.filterSessions();
+      // 没有项目时把“新会话设置”展开，否则用户只会看到会失败的“创建会话”。
+      if (
+        this.capabilities.workspace_registry
+        && !this.projects.length
+        && !this.threadId
+      ) {
+        this.sessionFormOpen = true;
+      }
     } catch (err) {
       this.projectMessage = `项目列表失败：${err}`;
     }

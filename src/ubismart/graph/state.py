@@ -28,6 +28,9 @@ class AgentState(TypedDict, total=False):
     # running / finished。respond 收尾时置 finished；异常/崩溃会把它留在
     # running，下次同一 thread 的新 run 据此触发恢复提示。
     run_status: str
+    # 本次运行的总墙钟截止时刻（wall-clock epoch；0 = 不限）。跨进程 resume
+    # 时用它把 monotonic 截止时间换算到新进程，避免总时限静默失效。
+    run_deadline_at: float
     # 沙箱内的工作目录
     cwd: str
     # 跨会话的项目事实，每次 run 从记忆文件刷新后注入系统提示

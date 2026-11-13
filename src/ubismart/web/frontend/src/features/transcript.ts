@@ -74,8 +74,19 @@ export const transcriptMixin = {
               : resolved === 'process' ? '工作中' : '回答')
             : message.role || '';
     const text = String(message.text || '');
+    // 流式过程中不折叠：否则长回答会在 420px 处被遮罩截断，看起来像
+    // 输出突然停住。只在消息真正结束后再提供“展开/收起”。
     message._longAnswer = !message._isTool
+      && Boolean(message.done)
       && (text.length > 1200 || text.split('\n').length > 24);
+    // 过程消息结束后默认压成一行，把视觉空间让给最终回答；
+    // 用户点“展开”后保持展开。流式期间不折叠，避免看起来像输出中断。
+    const processOneLine = !message._isTool
+      && Boolean(message.done)
+      && resolved === 'process'
+      && (text.includes('\n') || text.length > 80);
+    message._processCollapsed = processOneLine && !message._expanded;
+    message._canToggle = message._longAnswer || processOneLine;
     message._hasToolText = Boolean(message.summary || message.preview);
     if (message._isTool) {
       const page = outputPage(
@@ -92,7 +103,8 @@ export const transcriptMixin = {
     }
     message._badgeClass = `badge-${resolved}`;
     message._hit = Boolean(message._hit);
-    message._renderClass = `${message._cls || ''}${message._hit ? ' msg-hit' : ''}`;
+    message._streaming = Boolean(message._streaming && !message.done);
+    message._renderClass = `${message._cls || ''}${message._hit ? ' msg-hit' : ''}${message._streaming ? ' is-streaming' : ''}`;
     message._timing = message._timing || '';
     message._longOutput = Boolean(message._longOutput);
     message._dotClass = (message._cls || '').includes('tool-ok')
@@ -104,9 +116,14 @@ export const transcriptMixin = {
     message._outputClass = (!message._expanded && message._longOutput)
       ? 'is-collapsed'
       : '';
-    message._answerClass = (!message._expanded && message._longAnswer)
-      ? 'msg-collapsed'
-      : '';
+    const answerClasses = [];
+    if (!message._expanded && message._longAnswer) {
+      answerClasses.push('msg-collapsed');
+    }
+    if (message._processCollapsed) {
+      answerClasses.push('msg-collapsed-line');
+    }
+    message._answerClass = answerClasses.join(' ');
     return message;
   },
 
@@ -288,6 +305,8 @@ export const transcriptMixin = {
     if (!this._currentMessage || this._currentNode !== node) {
       if (this._currentMessage) {
         this._currentMessage.done = true;
+        this._currentMessage._streaming = false;
+        this.decorateMessage(this._currentMessage);
       }
       this._currentNode = node;
       this._currentMessage = {
@@ -298,6 +317,7 @@ export const transcriptMixin = {
         html: '',
         done: false,
         _expanded: false,
+        _streaming: true,
         _cls: 'msg-assistant msg-process',
       };
       this.decorateMessage(this._currentMessage, 'process');
@@ -307,8 +327,14 @@ export const transcriptMixin = {
     const id = this._currentMessage.id;
     // 每个 token 只追加到模块级缓冲，避免逐 token 触发 Alpine 响应式
     // 更新和整段 Markdown 重解析。用节流而不是防抖：token 连续到达时
-    // 仍然每 60ms 刷新一次，而不是等流结束才一次性出现。
-    tokenBuffers.set(id, (tokenBuffers.get(id) || '') + text);
+    // 仍然周期性刷新，而不是等流结束才一次性出现。
+    // 长文本（单段落/未闭合代码块）每次都会全量解析，按长度降频；
+    // 终值仍由 flushAssistantToken 完整渲染。
+    const buffered = (tokenBuffers.get(id) || '') + text;
+    tokenBuffers.set(id, buffered);
+    const delay = buffered.length > 16000
+      ? 150
+      : (buffered.length > 4000 ? 80 : 40);
     // 定时器属于会话视图：applyEvent 只临时切换 activeView，异步回调不能
     // 再依赖它。阶段 3 的 SessionStore 会把这个 view 固定到视图实例上。
     const view = this.activeView;
@@ -328,7 +354,7 @@ export const transcriptMixin = {
         this.decorateMessage(target);
       }
       if (view === this.activeView) this.scrollBottom(false);
-    }, 60));
+    }, delay));
   },
 
   flushAssistantToken(id) {
@@ -343,6 +369,7 @@ export const transcriptMixin = {
       const cache = markdownCaches.get(id) || { head: '', html: '' };
       target.text = raw;
       target.html = renderMarkdownIncremental(raw, cache, renderMarkdown);
+      target._streaming = false;
       this.decorateMessage(target);
     }
     markdownCaches.delete(id);
@@ -354,6 +381,7 @@ export const transcriptMixin = {
       if (this._currentMessage) {
         this.flushAssistantToken(this._currentMessage.id);
         this._currentMessage.done = true;
+        this._currentMessage._streaming = false;
         this.decorateMessage(this._currentMessage);
       }
       this._currentMessage = null;
@@ -451,23 +479,59 @@ export const transcriptMixin = {
 
   scrollBottom(force = true) {
     if (this._isBackgroundApply) return;
+    // 同一帧内重复调用只排一次 nextTick，避免流式输出时每 40ms 重读
+    // scrollHeight 造成强制布局。
+    if ((this as any)._scrollTickScheduled) return;
+    (this as any)._scrollTickScheduled = true;
     this.$nextTick(() => {
-      const element = this.$refs.transcript;
+      (this as any)._scrollTickScheduled = false;
+      const element = this.$refs.transcript as HTMLElement | null;
       if (!element) return;
       if (!force && this.showJumpLatest) return;
-      const apply = () => {
-        element.scrollTop = element.scrollHeight;
+      const top = element.scrollHeight - element.clientHeight;
+      const raf = (this as any)._scrollRaf;
+      if (raf) cancelAnimationFrame(raf);
+      const finish = () => {
+        element.scrollTop = top;
+        (this as any)._scrollRaf = null;
         this.showJumpLatest = false;
+        this.scheduleVirtualRange();
       };
-      apply();
-      this.recomputeVirtualRange();
-      this.$nextTick(apply);
+      if (force || Math.abs(top - element.scrollTop) < 2) {
+        finish();
+        return;
+      }
+      // 流式输出时避免每次 token 都把 scrollTop 瞬移到底部；用逐帧
+      // 追赶让视口平滑跟随，同时保留用户向上滚动时“不要抢滚动条”。
+      const step = () => {
+        const remain = top - element.scrollTop;
+        if (remain <= 1) {
+          finish();
+          return;
+        }
+        element.scrollTop += remain * 0.35;
+        (this as any)._scrollRaf = requestAnimationFrame(step);
+      };
+      (this as any)._scrollRaf = requestAnimationFrame(step);
     });
+  },
+
+  onTranscriptWheel() {
+    // 用户主动滚动时立刻停止自动跟随，避免“拖不动”的错觉。
+    const raf = (this as any)._scrollRaf;
+    if (raf) {
+      cancelAnimationFrame(raf);
+      (this as any)._scrollRaf = null;
+    }
   },
 
   onTranscriptScroll(event) {
     const element = event && event.target;
     if (!element) return;
+    if ((this as any)._scrollRaf) {
+      this.scheduleVirtualRange();
+      return;
+    }
     const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
     this.showJumpLatest = remaining > 120;
     this.scheduleVirtualRange();

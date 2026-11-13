@@ -51,12 +51,17 @@ def _password(value: str) -> str:
 
 
 def build_statements(
-    database: str, user: str, password: str
+    database: str,
+    user: str,
+    password: str,
+    *,
+    migrator_user: str = "",
+    migrator_password: str = "",
 ) -> list[str]:
     db = _ident(database, "database")
     name = _ident(user, "user")
     secret = _password(password)
-    return [
+    statements = [
         (
             f"CREATE DATABASE IF NOT EXISTS `{db}` "
             "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
@@ -69,11 +74,33 @@ def build_statements(
             f"ALTER USER '{name}'@'localhost' "
             f"IDENTIFIED BY '{secret}'"
         ),
+        # 运行账号没有 DDL/TRIGGER；control_users 的 DELETE 由触发器兜底。
         (
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON `{db}`.* "
             f"TO '{name}'@'localhost'"
         ),
     ]
+    if migrator_user:
+        mname = _ident(migrator_user, "migrator_user")
+        msecret = _password(migrator_password)
+        statements.extend(
+            [
+                (
+                    f"CREATE USER IF NOT EXISTS '{mname}'@'localhost' "
+                    f"IDENTIFIED BY '{msecret}'"
+                ),
+                (
+                    f"ALTER USER '{mname}'@'localhost' "
+                    f"IDENTIFIED BY '{msecret}'"
+                ),
+                (
+                    "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, "
+                    f"INDEX, REFERENCES, DROP, TRIGGER ON `{db}`.* "
+                    f"TO '{mname}'@'localhost'"
+                ),
+            ]
+        )
+    return statements
 
 
 def target_url(
@@ -110,6 +137,16 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("AGENT_MYSQL_PASSWORD", ""),
         help="应用账号密码；空则随机生成",
     )
+    parser.add_argument(
+        "--migrator-user",
+        default="coding_agent_migrator",
+        help="迁移账号（空串表示不创建）",
+    )
+    parser.add_argument(
+        "--migrator-password",
+        default=os.environ.get("AGENT_MYSQL_MIGRATOR_PASSWORD", ""),
+        help="迁移账号密码；空则随机生成",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3306)
     parser.add_argument("--dry-run", action="store_true")
@@ -122,11 +159,30 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         password = _password(args.password)
+        migrator_user = str(args.migrator_user or "").strip()
+        migrator_password = (
+            _password(args.migrator_password) if migrator_user else ""
+        )
         statements = build_statements(
-            args.database, args.user, password
+            args.database,
+            args.user,
+            password,
+            migrator_user=migrator_user,
+            migrator_password=migrator_password,
         )
         url = target_url(
             args.host, args.port, args.database, args.user, password
+        )
+        migrator_url = (
+            target_url(
+                args.host,
+                args.port,
+                args.database,
+                migrator_user,
+                migrator_password,
+            )
+            if migrator_user
+            else None
         )
     except ValueError as exc:
         print(
@@ -147,6 +203,11 @@ def main(argv: list[str] | None = None) -> int:
                         for item in statements
                     ],
                     "url": _redacted(url),
+                    "migrator_url": (
+                        _redacted(migrator_url)
+                        if migrator_url is not None
+                        else ""
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -193,9 +254,19 @@ def main(argv: list[str] | None = None) -> int:
                     if args.show_url
                     else _redacted(url)
                 ),
+                "migrator_url": (
+                    (
+                        migrator_url.render_as_string(hide_password=False)
+                        if args.show_url
+                        else _redacted(migrator_url)
+                    )
+                    if migrator_url is not None
+                    else ""
+                ),
                 "note": (
-                    "先运行 control_server --migrate（使用管理员账号），"
-                    "再让 A2 使用该 URL"
+                    "应用账号无 DDL；先用 migrator_url 运行 "
+                    "control_server --migrate，再让 A2 使用 url。"
+                    "触发器会拒绝 control_users 的 DELETE。"
                 ),
             },
             ensure_ascii=False,

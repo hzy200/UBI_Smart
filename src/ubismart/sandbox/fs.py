@@ -364,9 +364,10 @@ trap - EXIT HUP INT TERM
         整份重写 —— 逐个写就是几十次进程启动，光物化就十几秒。
 
         与 `write_text` 的关系是**同一个不变量的两种粒度**，不是绕过它：
-        路径校验、realpath 校验、父目录创建都在脚本里做，且**先全量校验再落盘** ——
-        任何一个路径越界就一个字节都不写，不留下半成品工作区（逐个写做不到这点，
-        写到第 7 个文件才发现越界时前 6 个已经落盘了）。
+        路径校验、realpath 校验、父目录创建都在脚本里做，且**先全量校验再落盘**。
+        提交分两阶段：先把所有内容写到临时文件，再统一 `os.replace`；任一
+        replace 失败会逆序恢复已替换的目标（原存在写回原文/权限，原不存在
+        删除）。因此失败时不会留下半批已写的文件（逐个写做不到这点）。
 
         内容来自宿主自己的任务定义（不是模型产出），但校验一样不能省：路径仍可能
         因为配置或任务写错而越界。
@@ -417,25 +418,70 @@ for path, content in files.items():
         target = os.path.realpath(path)
     checked.append((target, content))
 
-written = 0
-for target, content in checked:
-    directory = os.path.dirname(target)
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".agent-tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        if os.path.exists(target):
-            # 原子 replace 不保留原权限位（可执行脚本会丢 +x）。
-            os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
+staged = []
+committed = []
+try:
+    # 阶段 1：全部写入临时文件。任一失败时目标文件还没动过。
+    for target, content in checked:
+        directory = os.path.dirname(target)
+        os.makedirs(directory, exist_ok=True)
+        original = None
+        mode = None
+        if os.path.isfile(target):
+            with open(target, "rb") as handle:
+                original = handle.read()
+            mode = stat.S_IMODE(os.stat(target).st_mode)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".agent-tmp-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            if mode is not None:
+                # 原子 replace 不保留原权限位（可执行脚本会丢 +x）。
+                os.chmod(tmp, mode)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        staged.append((target, tmp, original, mode))
+
+    # 阶段 2：统一提交。失败时逆序恢复已替换的目标，避免半批落盘。
+    for entry in staged:
+        target, tmp, _original, _mode = entry
         os.replace(tmp, target)
-    except BaseException:
+        committed.append(entry)
+except BaseException:
+    for target, _tmp, original, mode in reversed(committed):
+        try:
+            if original is None:
+                os.unlink(target)
+            else:
+                directory = os.path.dirname(target)
+                fd, restore = tempfile.mkstemp(
+                    dir=directory, prefix=".agent-restore-"
+                )
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(original)
+                    if mode is not None:
+                        os.chmod(restore, mode)
+                    os.replace(restore, target)
+                except BaseException:
+                    try:
+                        os.unlink(restore)
+                    except OSError:
+                        pass
+                    raise
+        except OSError:
+            sys.stderr.write("ROLLBACK_FAILED=" + target + "\\n")
+    for _target, tmp, _original, _mode in staged:
         try:
             os.unlink(tmp)
         except OSError:
             pass
-        raise
-    written += len(content.encode("utf-8"))
+    raise
+written = sum(len(content.encode("utf-8")) for _target, content in checked)
 print("WROTE=%d" % written)
 __AGENT_WRITE_MANY__
 """

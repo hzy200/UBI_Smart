@@ -7,20 +7,28 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from ubismart.agents.explore import (
     Citation,
     ExploreReport,
+    Finding,
+    FindingEvidence,
     TaskProposal,
     make_explore_runner,
     make_review_runner,
+    render_subagent_result,
 )
 from ubismart.config import Settings
-from ubismart.tools.artifacts import CallArtifact, pack
+from ubismart.tools.artifacts import (
+    CallArtifact,
+    SubAgentArtifact,
+    pack,
+)
 
 
 class _FakeTool:
@@ -151,7 +159,14 @@ def test_returns_a_structured_report() -> None:
         report=ExploreReport(
             summary="a.py 里是入口",
             relevant_files=["a.py"],
-            findings=["main() 在 a.py:3"],
+            findings=[
+                Finding(
+                    text="main() 在 a.py:3",
+                    evidence_refs=[
+                        FindingEvidence(path="a.py", line=3)
+                    ],
+                )
+            ],
             open_questions=[],
             recommended_next_steps=["改 a.py"],
         ),
@@ -427,6 +442,86 @@ def test_citations_are_capped_at_twenty() -> None:
     assert len(artifact.citations) == 20
 
 
+def test_task_text_includes_acceptance_criteria() -> None:
+    llm = _ScriptedLLM(
+        [AIMessage(content="收尾")],
+        report=ExploreReport(summary="完成"),
+    )
+
+    _run(
+        _runner(llm, []),
+        args={"goal": "找入口", "acceptance": ["找到 main"]},
+    )
+
+    human = next(
+        message
+        for message in llm.seen[0]
+        if isinstance(message, HumanMessage)
+    )
+    assert "验收标准" in human.content
+    assert "找到 main" in human.content
+
+
+def test_findings_without_evidence_are_downgraded() -> None:
+    llm = _ScriptedLLM(
+        [AIMessage(content="看完了")],
+        report=ExploreReport(
+            summary="完成",
+            findings=["没有证据的结论"],
+        ),
+    )
+
+    artifact = _run(_runner(llm, []), args={"goal": "找入口"})
+
+    assert artifact.findings == ["待核实：没有证据的结论"]
+
+
+def test_subagent_result_marks_summary_only_without_citations() -> None:
+    artifact = SubAgentArtifact(
+        agent_id="explore:c1",
+        parent_call_id="c1",
+        role="explore",
+        goal="找入口",
+        status="success",
+        summary="入口在 main.py",
+    )
+    text = render_subagent_result(artifact)
+    assert "[仅摘要，需核对]" in text
+
+
+def test_subagent_result_marks_verified_with_citations() -> None:
+    artifact = SubAgentArtifact(
+        agent_id="explore:c1",
+        parent_call_id="c1",
+        role="explore",
+        goal="找入口",
+        status="success",
+        summary="入口在 main.py",
+        citations=[{"path": "main.py", "line": 1, "note": "入口"}],
+    )
+    text = render_subagent_result(artifact)
+    assert "[已验证, citations=1]" in text
+
+
+def test_repeated_reads_without_new_evidence_stop_early() -> None:
+    llm = _ScriptedLLM(
+        [
+            _ScriptedLLM.tool_call("file_read", {"path": "a.py"}, "c1"),
+            _ScriptedLLM.tool_call("file_read", {"path": "a.py"}, "c2"),
+            _ScriptedLLM.tool_call("file_read", {"path": "a.py"}, "c3"),
+        ]
+    )
+    tool = _FakeTool("file_read")
+
+    artifact = _run(_runner(llm, [tool]), args={"goal": "找入口"})
+
+    # 第 1 轮新增证据，第 2/3 轮重复同一路径 → 在第 3 轮后提前收尾，
+    # 不再向模型要第 4 轮。
+    assert artifact.rounds == 3
+    assert artifact.status == "partial"
+    assert any("连续两轮没有新增证据" in item for item in artifact.findings)
+
+
 def test_json_final_message_skips_the_second_report_call() -> None:
     payload = (
         '{"summary":"入口在 main.py","relevant_files":["main.py"],'
@@ -445,3 +540,51 @@ def test_json_final_message_skips_the_second_report_call() -> None:
     assert artifact.summary == "入口在 main.py"
     assert artifact.relevant_files == ["main.py"]
     assert llm.structured.calls == 0
+
+
+class _BarrierTool:
+    """两个只读调用必须同时在跑，否则 barrier 超时。"""
+
+    def __init__(self, name: str, barrier: threading.Barrier) -> None:
+        self.name = name
+        self.barrier = barrier
+        self.calls: list[dict[str, Any]] = []
+
+    def invoke(self, args: dict[str, Any], config: Any = None) -> str:
+        self.calls.append(dict(args))
+        self.barrier.wait(timeout=2.0)
+        return pack(
+            f"[{self.name}] ok",
+            CallArtifact(tool=self.name, ok=True),
+        )
+
+
+def test_tool_calls_in_one_round_run_concurrently_and_keep_order() -> None:
+    barrier = threading.Barrier(2)
+    read = _BarrierTool("file_read", barrier)
+    search = _BarrierTool("search_code", barrier)
+    multi = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "file_read", "args": {"path": "a.py"}, "id": "c1"},
+            {
+                "name": "search_code",
+                "args": {"query": "main"},
+                "id": "c2",
+            },
+        ],
+        usage_metadata={
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+        },
+    )
+    llm = _ScriptedLLM([multi, AIMessage(content="看完了")])
+
+    artifact = _run(_runner(llm, [read, search]), args={"goal": "找入口"})
+
+    assert [call["name"] for call in artifact.tool_calls] == [
+        "file_read",
+        "search_code",
+    ]
+    assert all(call["ok"] for call in artifact.tool_calls)

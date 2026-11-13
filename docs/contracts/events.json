@@ -209,7 +209,7 @@
     {
       "event_type": "context_trimmed",
       "class": "ContextTrimmed",
-      "doc": "一次 act/respond 的上下文裁剪报告。",
+      "doc": "一次 act/respond 的上下文裁剪报告。\n\n即使没有发生裁剪也会发送：`after_chars` / `after_tokens` 是当前\n上下文的实时大小，前端用它做占用监控。",
       "fields": [
         {
           "name": "node",
@@ -252,6 +252,24 @@
           "type": "bool",
           "default": false,
           "doc": ""
+        },
+        {
+          "name": "budget_chars",
+          "type": "int",
+          "default": 0,
+          "doc": "当前生效的裁剪预算（0 = 该维度不设限）。"
+        },
+        {
+          "name": "budget_tokens",
+          "type": "int",
+          "default": 0,
+          "doc": ""
+        },
+        {
+          "name": "reported_tokens",
+          "type": "int",
+          "default": 0,
+          "doc": "provider 回报的本次输入 token（真实上下文长度）；0 = 未回报。"
         }
       ]
     },

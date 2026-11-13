@@ -82,6 +82,58 @@ def test_session_rows_roundtrip_and_tombstone(tmp_path) -> None:
     store.close()
 
 
+def test_session_owner_and_tombstone_are_sticky(tmp_path) -> None:
+    store = ControlStore(_url(tmp_path))
+    store.save_sessions(
+        "alice",
+        [{"thread_id": "t1", "title": "第一"}],
+        set(),
+        owner="alice",
+    )
+    rows, _ = store.load_sessions("alice", owner="alice")
+    assert rows[0]["owner"] == "alice"
+
+    store.save_sessions("alice", [], {"t1"}, owner="alice")
+    # 普通 upsert 不得复活 tombstone。
+    store.save_sessions(
+        "alice",
+        [{"thread_id": "t1", "title": "复活尝试"}],
+        set(),
+        owner="alice",
+    )
+    rows, deleted = store.load_sessions("alice", owner="alice")
+    assert rows == []
+    assert deleted == {"t1"}
+    store.close()
+
+
+def test_session_transcript_roundtrip_and_pagination(tmp_path) -> None:
+    store = ControlStore(_url(tmp_path))
+    messages = [
+        {"role": "user", "text": f"m{index}"} for index in range(5)
+    ]
+    store.save_session_transcript(
+        "alice", "t1", messages, tenant="alice"
+    )
+    head, more = store.load_session_transcript(
+        "alice", "t1", tenant="alice", limit=2, offset=0
+    )
+    assert [item["text"] for item in head] == ["m3", "m4"]
+    assert more is True
+
+    tail, more = store.load_session_transcript(
+        "alice", "t1", tenant="alice", limit=2, offset=4
+    )
+    assert [item["text"] for item in tail] == ["m0"]
+    assert more is False
+
+    assert (
+        store.load_session_transcript("bob", "t1", tenant="bob")
+        is None
+    )
+    store.close()
+
+
 def _settings(tmp_path: Path, *, db: bool = True) -> Settings:
     return Settings(
         _env_file=None,

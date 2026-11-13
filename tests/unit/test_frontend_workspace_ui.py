@@ -39,6 +39,10 @@ def test_app_js_contains_workspace_flow() -> None:
         "sessionWorkspaceLabel",
         "messageLabel",
         "markFinalAnswer",
+        "_canToggle",
+        "_processCollapsed",
+        "sessionCreateMissingProject",
+        "sessionCreateProjectHint",
         "saveTranscript",
         "restoreTranscript",
         "moveFinalAnswerLast",
@@ -89,7 +93,7 @@ def test_index_contains_registry_section() -> None:
     assert 'class="inline-tool"' in text
     assert 'data-op="copy"' in text
     assert "consent-card" in text
-    assert 'class="session-group"' in text
+    assert 'class="session-group-block"' in text
     assert 'class="msg-badge"' in text
     assert 'id="boot"' in text
     assert 'id="config-error"' in text
@@ -314,7 +318,8 @@ def test_m7_session_management_is_guarded() -> None:
         'data-op="archive"',
         'data-op="tags"',
         "session-pin",
-        "session-tag",
+        "session-folder",
+        "session-children",
         "session-more",
         "downloadCurrentPatch",
     ):
@@ -331,11 +336,19 @@ def test_m7_session_management_is_guarded() -> None:
         "archived=true",
         "loadMoreSessions",
         "downloadSessionPatch",
+        "toggleSessionGroup",
     ):
         assert marker in app, marker
 
     css = (STATIC / "style.css").read_text(encoding="utf-8")
-    for marker in (".session-filters", ".session-pin", ".session-tag", ".session-more"):
+    for marker in (
+        ".session-filters",
+        ".session-pin",
+        ".session-tag",
+        ".session-more",
+        ".session-folder",
+        ".session-children",
+    ):
         assert marker in css, marker
 
 
@@ -787,7 +800,8 @@ def test_m9_session_unread_preview_and_batch_are_guarded() -> None:
     for marker in (
         "session-check",
         "session-unread-dot",
-        "session-preview",
+        "session-title",
+        "session-time",
         "session-batch",
         "sessionSelectionText",
         'data-op="unread"',
@@ -800,6 +814,8 @@ def test_m9_session_unread_preview_and_batch_are_guarded() -> None:
     for marker in (
         "sessionPreviewText",
         "sessionMetaText",
+        "_tooltip",
+        "_relative",
         "toggleSessionSelected",
         "batchSessionAction",
         "markSessionRead",
@@ -815,6 +831,8 @@ def test_m9_session_unread_preview_and_batch_are_guarded() -> None:
         ".session-preview",
         ".session-batch",
         ".session-check",
+        ".session-title",
+        ".session-time",
     ):
         assert marker in css, marker
 
@@ -880,7 +898,14 @@ def test_m8_git_problems_incremental_and_focus_are_guarded() -> None:
         assert marker in app, marker
 
     css = (STATIC / "style.css").read_text(encoding="utf-8")
-    for marker in (".tree-git", ".git-m", ".problem-group", ".problem-group-head"):
+    for marker in (
+        ".tree-git",
+        ".git-m",
+        ".problem-group",
+        ".problem-group-head",
+        ".msg-collapsed-line",
+        "min(92%, 76ch)",
+    ):
         assert marker in css, marker
 
     frontend = ROOT / "src" / "ubismart" / "web" / "frontend"

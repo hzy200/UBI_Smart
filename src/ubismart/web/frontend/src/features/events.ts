@@ -16,6 +16,10 @@ import type {
 import { includesQuery } from '../ui/search';
 import { formatUsdAsMoney } from '../ui/money';
 
+// 推理 token 与正文一样按 60ms 合并刷新，避免逐 token 重排整块。
+const reasoningBuffers = new WeakMap<object, string>();
+const reasoningTimers = new WeakMap<object, ReturnType<typeof setTimeout>>();
+
 export const eventsMixin = {
   handleEvent(event: AgentEvent) {
     switch (event.type) {
@@ -79,7 +83,18 @@ export const eventsMixin = {
           block = { node, text: '', _open: true };
           this.reasoningBlocks.push(block);
         }
-        block.text += event.text || '';
+        reasoningBuffers.set(
+          block,
+          (reasoningBuffers.get(block) || '') + (event.text || ''),
+        );
+        if (!reasoningTimers.has(block)) {
+          reasoningTimers.set(block, setTimeout(() => {
+            reasoningTimers.delete(block);
+            const pending = reasoningBuffers.get(block) || '';
+            reasoningBuffers.delete(block);
+            if (pending) block.text += pending;
+          }, 60));
+        }
         break;
       }
       case 'tool_call_started':
@@ -183,6 +198,36 @@ export const eventsMixin = {
       case 'worker_finished':
         this.finishWorker(event);
         break;
+      case 'task_blocked': {
+        let task = this.tasks.find(
+          (item) => (item.id || item.task_id) === event.task_id,
+        );
+        if (!task) {
+          task = this.decorateTask({
+            id: event.task_id,
+            role: event.role,
+            goal: event.role || event.task_id,
+            status: 'blocked',
+          });
+          this.tasks.push(task);
+        }
+        task.status = 'blocked';
+        task._status = 'blocked';
+        task._cls = 'task-blocked';
+        task.blocked_reason = event.reason || '';
+        this.tasksDirty = true;
+        const label = task.goal || task._idText || event.task_id;
+        this.pushMessage(
+          'system',
+          `任务阻塞：${label}（${event.reason || '未知原因'}）`,
+        );
+        this.pushTimeline(
+          'warning',
+          '任务阻塞',
+          `${label}：${event.reason || ''}`,
+        );
+        break;
+      }
       case 'subagent_started':
         this.upsertTool({
           call_id: event.agent_id,
@@ -206,6 +251,17 @@ export const eventsMixin = {
         this.pushMessage('system', `工作流：${event.workflow}${event.reason ? '（' + event.reason + '）' : ''}`);
         break;
       case 'context_trimmed':
+        // 未裁剪时也会到达：用于状态栏的实时上下文占用监控。
+        this.contextUsage = {
+          tokens: Number(event.after_tokens || 0),
+          chars: Number(event.after_chars || 0),
+          beforeChars: Number(event.before_chars || 0),
+          budgetChars: Number(event.budget_chars || 0),
+          budgetTokens: Number(event.budget_tokens || 0),
+          reported: Number(event.reported_tokens || 0),
+          trimmed: Number(event.trimmed || 0),
+          escalated: Boolean(event.escalated),
+        };
         if (event.trimmed) {
           this.pushMessage('system', `上下文裁剪：${event.trimmed} 条，${event.before_tokens} → ${event.after_tokens} tokens`);
           this.pushTimeline(

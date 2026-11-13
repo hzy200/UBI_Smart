@@ -22,7 +22,7 @@ from ubismart.control.migrate import (  # noqa: E402
 )
 from ubismart.control.store import ControlStore  # noqa: E402
 
-REVISION = "0019_share_links"
+REVISION = "0021_session_transcripts"
 
 
 def _url(tmp_path: Path) -> str:

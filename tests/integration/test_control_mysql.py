@@ -1,11 +1,13 @@
 """真实 MySQL 的控制面契约（迁移 / store / 备份恢复）。
 
-默认跳过。运行前指向一个**独立测试库**（库名必须包含 test）：
+**必须显式**指向一个独立测试库（库名必须包含 test）：
 
     AGENT_TEST_MYSQL_URL=mysql+pymysql://root:...@127.0.0.1:3306/coding_agent_test \
         pytest -m mysql
 
-测试会清空该库中的表；库名不含 test 时直接跳过，避免误删业务库。
+不会回退到 `.env` 的 `AGENT_CONTROL_DB_URL`：本测试会 DROP 全部表，
+复用业务库会把登录账号一起清空。即使显式设置，与 `.env` 指向同一个
+数据库时也直接跳过。
 """
 
 from __future__ import annotations
@@ -31,18 +33,40 @@ from ubismart.control.store import ControlStore
 pytestmark = pytest.mark.mysql
 
 
+def _same_database(left: str, right: str) -> bool:
+    """只比较后端/主机/端口/库名；不要求账号相同。"""
+    a = make_url(left)
+    b = make_url(right)
+    return (
+        a.get_backend_name(),
+        a.host,
+        a.port,
+        a.database,
+    ) == (
+        b.get_backend_name(),
+        b.host,
+        b.port,
+        b.database,
+    )
+
+
 def _url() -> str:
     url = os.environ.get("AGENT_TEST_MYSQL_URL", "").strip()
     if not url:
-        # 测试便利：允许直接复用 .env 中配置的控制面测试库。
-        from ubismart.config import Settings
-
-        url = str(Settings().control_db_url or "").strip()
-    if not url:
-        pytest.skip("未设置 AGENT_TEST_MYSQL_URL")
+        pytest.skip(
+            "未设置 AGENT_TEST_MYSQL_URL（不会复用 .env 的控制面库）"
+        )
     database = make_url(url).database or ""
     if "test" not in database:
         pytest.skip("测试库名必须包含 test，避免误删业务库")
+    from ubismart.config import Settings
+
+    app_url = str(Settings().control_db_url or "").strip()
+    if app_url and _same_database(app_url, url):
+        pytest.skip(
+            "AGENT_TEST_MYSQL_URL 与 .env 的控制面库是同一个数据库，"
+            "本测试会 DROP 全部表，拒绝执行"
+        )
     return url
 
 

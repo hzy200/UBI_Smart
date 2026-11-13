@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -16,6 +17,7 @@ from ubismart.events import (
     RunStarted,
 )
 from ubismart.servers import agent_server
+from ubismart.servers.agent_server_support import RunState
 
 TOKEN = "tok"
 
@@ -186,6 +188,23 @@ def test_stream_uses_transport_when_it_is_ahead(
     transport.rows = [(50, terminal)]
     response = client.get("/v1/stream/t1", headers=_headers())
     assert "id: 50" in response.text
+
+
+def test_events_after_scans_only_the_tail() -> None:
+    events = deque(
+        (seq, RunStarted(thread_id="t1")) for seq in range(1, 5001)
+    )
+    state = RunState(
+        key=("u", "t1"),
+        thread_id="t1",
+        runtime=object(),  # type: ignore[arg-type]
+        events=events,
+        seq=5000,
+    )
+
+    assert [
+        seq for seq, _event in agent_server._events_after(state, 4990)
+    ] == list(range(4991, 5001))
 
 
 def test_buffer_limits_and_publish_failure_do_not_break_run(

@@ -241,6 +241,26 @@ def test_take_mergeable_selects_disjoint_components() -> None:
     assert [record["task_id"] for record in queue.pending] == ["i2"]
 
 
+def test_take_next_mergeable_group_returns_one_component_at_a_time() -> None:
+    queue = MergeQueue()
+    for task_id in ("i1", "i2", "i3"):
+        queue.add({"task_id": task_id, "status": "success"})
+    paths = {"i1": ["a.py"], "i2": ["b.py"], "i3": ["a.py"]}
+
+    first = queue.take_next_mergeable_group(
+        blocked_paths=set(), paths_by_task=paths
+    )
+    # i1/i3 共享 a.py，必须整组取出；i2 留给下一轮。
+    assert {record["task_id"] for record in first} == {"i1", "i3"}
+    assert [record["task_id"] for record in queue.pending] == ["i2"]
+
+    second = queue.take_next_mergeable_group(
+        blocked_paths=set(), paths_by_task=paths
+    )
+    assert [record["task_id"] for record in second] == ["i2"]
+    assert queue.pending == []
+
+
 def test_take_mergeable_falls_back_when_paths_are_unknown() -> None:
     queue = MergeQueue()
     queue.add({"task_id": "i1", "status": "success"})

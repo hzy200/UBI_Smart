@@ -4,7 +4,7 @@ doc_id: database
 title: 控制面数据库：MySQL 长期存储与运维
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-02
+last_reviewed: 2026-11-07
 review_cadence: 控制面 schema、迁移、备份或企业账号数据边界变动时
 ---
 
@@ -35,7 +35,8 @@ A2 的结构化业务数据统一写入 `AGENT_CONTROL_DB_URL`。企业部署使
 | 出站 Webhook | `control_webhooks` | HTTPS URL、事件订阅、HMAC 签名 secret、最近投递状态 |
 | 只读分享 | `control_share_links` | 已脱敏快照 payload、token 哈希、过期/撤销/浏览数 |
 | 会话搜索 | `control_session_search` | 标题 + transcript 正文（最多 20k 字符）；SQLite 另建 FTS5 trigram 虚表 |
-| 会话目录 | `control_sessions` | 标题、workspace 绑定、模型/provider、未读/置顶/归档 |
+| 会话目录 | `control_sessions` | 标题、owner（用户名）、workspace 绑定、模型/provider、未读/置顶/归档；删除只置 `deleted=1` |
+| 会话轨迹 | `control_session_transcripts` | 完整 UI 轨迹（含工具卡片）JSON；MySQL LONGTEXT；owner=用户名；永久保留 |
 | 运行索引 | `control_runs` | 状态、起止、错误、token/成本副本 |
 | 审计索引 | `control_audit_index` | 审计哈希引用，不重写 A3 哈希链 |
 | 用量 | `control_user_usage_daily` | 按用户/天的 token、worker token、成本、运行次数、预留 |
@@ -51,7 +52,8 @@ A2 的结构化业务数据统一写入 `AGENT_CONTROL_DB_URL`。企业部署使
 
 ### 不存入 MySQL
 
-- A3 的 checkpoint、pending approval、steering 状态；
+- A3 的模型 checkpoint、pending approval、steering 状态（UI 展示用的完整
+  轨迹已入 `control_session_transcripts`）；
 - 审计 JSONL 原始哈希链（MySQL 只存查询索引）；
 - 工作区文件字节、Git 对象、上传附件；
 - 资料库正文、chunk、向量（在 A4 `<library_root>/`，按用户隔离）；
@@ -87,14 +89,21 @@ python scripts/setup_control_mysql.py \
 
 ```bash
 export AGENT_CONTROL_DB_URL='mysql+pymysql://coding_agent:***@127.0.0.1:3306/coding_agent'
+export AGENT_CONTROL_DB_MIGRATE_URL='mysql+pymysql://coding_agent_migrator:***@127.0.0.1:3306/coding_agent'
 export AGENT_CONTROL_DB_AUTO_CREATE=false
 ubismart-control --migrate
 # 或
 python -m ubismart.control.migrate
 ```
 
+MySQL 迁移只使用 migrator URL；应用账号没有 DDL/TRIGGER，不会在启动时
+自动建表或改表。迁移 `0020` 创建 `control_users` 的 BEFORE DELETE 触发器。
+
 迁移条目在 `src/ubismart/control/migrations/versions/`，当前 head 为
-`0019_share_links`。`0019` 新增 `control_share_links`；`0018` 新增
+`0021_session_transcripts`。`0021` 增加 `control_sessions.owner` 与
+`control_session_transcripts`，并为会话/工作区/revision/轨迹加
+BEFORE DELETE 触发器；`0020` 为 `control_users` 加删除触发器。`0019`
+新增 `control_share_links`；`0018` 新增
 `control_api_tokens` 与 `control_webhooks`；`0017` 新增
 `control_push_subscriptions`；
 `0016` 新增 `control_notifications` 与 `control_session_search`，并在
@@ -117,6 +126,7 @@ MFA/审批表；`0011` 补人民币额度列、认证事件表、多实例预留
 
 ```dotenv
 AGENT_CONTROL_DB_URL=mysql+pymysql://coding_agent:***@db:3306/coding_agent
+AGENT_CONTROL_DB_MIGRATE_URL=mysql+pymysql://coding_agent_migrator:***@db:3306/coding_agent
 AGENT_CONTROL_DB_AUTO_CREATE=false
 AGENT_WEB_ACCOUNTS_ENABLED=true
 AGENT_WEB_ACCOUNT_TENANT=default
@@ -138,6 +148,19 @@ AGENT_QUOTA_RESERVATION_TTL_S=3600    # 预留过期时间
 agent admin create --username admin --role owner
 ```
 
+### 2.4 当前实例的账号与数据保留
+
+本机控制面库为 `coding_agent`（租户 `default`），当前初始账号：
+
+| 用户名 | 角色 | 用途 |
+|---|---|---|
+| `manager` | `owner` | 管理员 |
+| `admin` | `member` | 普通用户 |
+
+密码只以 scrypt 哈希保存在 `control_users`，**不在本文件记录明文**。
+初始密码由部署者设置，建议首次登录后修改。账号与数据的删除禁令见
+[`docs/DATA_SAFETY.md`](DATA_SAFETY.md) 与 §4.1。
+
 ## 3. 表设计与增长
 
 - 全部使用 InnoDB + `utf8mb4`；时间字段沿用 ISO8601 字符串，跨 SQLite/MySQL
@@ -158,28 +181,49 @@ agent admin create --username admin --role owner
 
 ## 4. 保留与清理
 
+**删除禁令（永久）**：`control_users` 账号记录永久保留，禁止删除；其他
+持久业务数据未经用户明确确认不得删除、清空或重建。完整规则见
+[`docs/DATA_SAFETY.md`](DATA_SAFETY.md)。下表只适用于安全运行态回收与
+已获用户确认的运维清理，自动化任务不得静默执行。
+
 | 数据 | 建议保留 | 方式 |
 |---|---|---|
-| 登录会话 | 过期即删 | 登录时 `SessionStore.purge_expired()`；索引 `expires_at` |
-| 认证事件 | 180 天 | 按 `ts` 清理；用于登录审计与异常排查 |
-| 配额预留 | 过期即删 | 预留 TTL 到点后由 `purge_expired_reservations()` 回收 |
-| 用量快照 `control_usage_events` | 180 天 | `ControlStore.purge_usage_events(cutoff)` 或定时 SQL |
+| 账号 `control_users` | **永久** | 禁止删除；禁用用 `status=disabled` |
+| 会话 `control_sessions` / 轨迹 `control_session_transcripts` | **永久** | 删除只写 tombstone；触发器禁止 DELETE |
+| 工作区 `workspaces` / `workspace_revisions` | **永久** | `status=deleted` / `pruned`；触发器禁止 DELETE |
+| 登录会话 | 过期即删 | 安全运行态：登录时 `SessionStore.purge_expired()` |
+| 认证事件 | 180 天 | 手动：`retention_control_db.py --auth-days 180 --confirm` |
+| 配额预留 | 过期即删 | 安全运行态：`purge_expired_reservations()` |
+| 用量快照 `control_usage_events` | 180 天 | 手动：`retention_control_db.py --usage-days 180 --confirm` |
 | 用量日汇总 | 24 个月 | 保留；必要时归档到数据仓库 |
-| 审计索引 | 12 个月 | 按 `ts` 清理；原始审计链仍保留在 A3 文件 |
+| 审计索引 | 12 个月 | 手动：`retention_control_db.py --audit-days 365 --confirm` |
+| 站内通知 | 每租户 200 条 | 不再自动裁剪；`retention_control_db.py --notifications-keep 200 --confirm` |
 | 会话 tombstone | 与审计周期一致 | 不物理删除，列表过滤 |
-| 工作区 revision | 按业务策略 | `pinned` 不参与清理 |
+| 工作区 revision | 按业务策略 | 显式 POST `/api/workspaces/{id}/revisions/prune` |
+| 旧备份 | `--keep` 份 | 默认不删；`--prune --confirm` 才轮换 |
 
-示例（每日低峰执行）：
+手动清理控制面索引（默认只预览，`--confirm` 才删除）：
 
-```sql
-DELETE FROM control_usage_events
-WHERE ts < DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 180 DAY, '%Y-%m-%dT%H:%i:%s+00:00');
+```bash
+python scripts/retention_control_db.py --dry-run
+python scripts/retention_control_db.py --confirm
 ```
+
+备份轮换：
+
+```bash
+python scripts/backup_control_db.py --keep 14 --prune --confirm
+```
+
+这两条命令都必须由人执行；没有定时任务或启动路径会自动删除上述持久数据。
 
 ## 5. 备份与恢复
 
 ```bash
+# 只备份，不删除旧备份
 python scripts/backup_control_db.py --keep 14
+# 需要轮换旧备份时，必须显式确认
+python scripts/backup_control_db.py --keep 14 --prune --confirm
 python scripts/restore_control_db.py --source backups/control-20261028-020000.sql
 ```
 
@@ -191,7 +235,7 @@ python scripts/restore_control_db.py --source backups/control-20261028-020000.sq
 ### 5.1 调度与目标（基线）
 
 - Linux：`packaging/systemd/coding-agent-backup.timer` 每天 03:30（随机延迟
-  15 分钟）执行 `UBISmartControl --backup --backup-keep 14`；未配置
+  15 分钟）执行 `UBISmartControl --backup`；只备份，不轮换旧备份。未配置
   `AGENT_CONTROL_DB_URL` 时 service 由 `ExecCondition` 跳过。
 - Windows：用任务计划程序按同样口径调用
   `python scripts/backup_control_db.py --keep 14`。
@@ -280,7 +324,9 @@ GROUP BY user_id;
 
 - `tests/unit/test_mysql_ddl.py`：离线编译全部迁移，检查新表与
   “TEXT 不得带普通默认值”等 MySQL 方言约束；
-- `tests/integration/test_control_mysql.py`（`-m mysql`）：真实 MySQL 上执行
+- `tests/integration/test_control_mysql.py`（`-m mysql`）：必须显式设置
+  `AGENT_TEST_MYSQL_URL` 指向独立测试库；未设置或与
+  `AGENT_CONTROL_DB_URL` 同库时跳过/拒绝，避免清空业务账号。测试执行
   `upgrade → 账号/会话/加密 Key/配额/用量 → 备份 → 恢复 → 校验`；
 - `tests/unit/test_control_store.py`：表清单、SQLite roundtrip；
 - `tests/unit/test_control_backup.py`：MySQL 命令行与密码传递。

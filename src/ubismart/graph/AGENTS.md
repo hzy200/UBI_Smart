@@ -22,7 +22,11 @@
 | `replan_count` | 只由 planner 清零、replan 递增（**advance 不动它**） |
 | `same_failure_count` / `last_failure_signature` | 只有 planner / advance 归零（repair/replan 不清，这是刻意的） |
 | `approvals` | 用后即清（**安全属性**，不清会导致下一轮复用上一轮批准） |
-| `run_status` / `recovery_notice` / `transient_retries` | runtime 每轮注入 |
+| `run_status` / `recovery_notice` / `transient_retries` / `run_deadline_at` | runtime 每轮注入 |
+| `contract*` / `plan` / `plan_kinds` / `step_idx` / `loop_abort` / `verification` / `review` / `last_verification` / `retry` 等 per-run 语义状态 | runtime 每轮 fresh run 显式归零（checkpoint 会保留未被覆盖的键） |
+
+`respond` 还有一条确定性护栏：`run_dirty` 为真但整轮没有
+`last_verification` 时，答复末尾必须追加“有改动但未验证”，不能只靠模型自觉。
 
 ## 禁区
 

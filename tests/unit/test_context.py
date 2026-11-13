@@ -9,12 +9,18 @@ from __future__ import annotations
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
+from ubismart.config import Settings
 from ubismart.llm.context import (
     HARD_TOOL_CHARS,
     ContextBudget,
+    calibration_ratio,
+    context_budget_for,
     estimate_tokens,
     is_context_length_error,
     message_chars,
+    message_tokens,
+    observe_usage,
+    reset_token_calibration,
     summarize_messages,
     tighter_budget,
     total_chars,
@@ -283,6 +289,62 @@ def test_estimate_tokens_is_conservative_for_cjk() -> None:
     # 中文按 1 字/token，英文按 4 字符/token
     assert estimate_tokens("你好世界") == 4
     assert estimate_tokens("abcdefgh") == 2
+
+
+def test_role_budgets_are_tighter_than_global() -> None:
+    settings = Settings(
+        _env_file=None,
+        context_max_chars=60_000,
+        context_max_tokens=80_000,
+    )
+
+    explore = context_budget_for(settings, "explore")
+    act = context_budget_for(settings, "act")
+    respond = context_budget_for(settings, "respond")
+
+    assert explore.max_tokens == 30_000
+    assert explore.max_chars == 30_000
+    assert act.max_tokens == 60_000
+    assert act.max_chars == 60_000
+    assert respond.max_tokens == 20_000
+    assert respond.max_chars == 20_000
+    assert act.overhead_tokens == 1_500
+    assert respond.overhead_tokens == 0
+
+
+def test_token_budget_counts_tool_schema_overhead() -> None:
+    messages = [ToolMessage(content="x" * 400, tool_call_id="c1")]
+    budget = ContextBudget(
+        max_chars=0,
+        max_tokens=150,
+        keep_recent=1,
+        tool_chars=10,
+        overhead_tokens=100,
+    )
+
+    trimmed, report = trim_messages(messages, budget)
+
+    assert report.changed
+    assert total_tokens(trimmed) < total_tokens(messages)
+
+
+def test_observe_usage_calibrates_estimate() -> None:
+    reset_token_calibration()
+    messages = [HumanMessage(content="abcdefgh")]  # 原始估算 2 tokens
+
+    observe_usage(messages, {"input_tokens": 8})
+
+    assert calibration_ratio() == 4.0
+    assert estimate_tokens("abcdefgh") == 8
+    reset_token_calibration()
+
+
+def test_message_tokens_include_reasoning_content() -> None:
+    message = AIMessage(
+        content="ok",
+        additional_kwargs={"reasoning_content": "你好世界"},
+    )
+    assert message_tokens(message) == estimate_tokens("ok") + 4
 
 
 def test_token_budget_trims_even_when_chars_fit() -> None:

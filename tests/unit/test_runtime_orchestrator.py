@@ -82,12 +82,18 @@ def _worker_result() -> dict[str, Any]:
     }
 
 
-def _collect(runtime: AgentRuntime) -> list[Any]:
-    return asyncio.run(_collect_async(runtime))
+def _collect(
+    runtime: AgentRuntime, prompt: str = "改功能"
+) -> list[Any]:
+    return asyncio.run(_collect_async(runtime, prompt))
 
 
-async def _collect_async(runtime: AgentRuntime) -> list[Any]:
-    return [event async for event in runtime.run("改功能", thread_id=THREAD)]
+async def _collect_async(
+    runtime: AgentRuntime, prompt: str = "改功能"
+) -> list[Any]:
+    return [
+        event async for event in runtime.run(prompt, thread_id=THREAD)
+    ]
 
 
 def test_orchestrator_events_are_translated_and_audited(tmp_path) -> None:
@@ -221,7 +227,7 @@ def test_run_inputs_carry_orchestrator_mode_and_reset_state(tmp_path) -> None:
     graph = FakeGraph([_updates(respond={"messages": [AIMessage(content="完成")]})])
     runtime._graph = graph
 
-    _collect(runtime)
+    _collect(runtime, "同时实现登录重试和审计日志")
 
     payload = graph.payloads[0]
     assert payload["execution_mode"] == "orchestrated"
@@ -275,12 +281,12 @@ def test_session_brief_carries_prior_constraints_into_the_payload(tmp_path) -> N
     graph = FakeGraph([_updates(respond={"messages": [AIMessage(content="完成")]})])
     runtime._graph = graph
 
-    _collect(runtime)
+    _collect(runtime, "同时实现登录重试和审计日志")
 
     brief = graph.payloads[0]["session_brief"]
     assert "不要改测试文件，沿用现有接口" in brief
     # 本轮 prompt 尚未写入 checkpoint，不能重复出现在摘要里。
-    assert "改功能" not in brief
+    assert "同时实现" not in brief
     assert saver.calls == 1
 
 
@@ -304,7 +310,7 @@ def test_session_brief_can_be_disabled(tmp_path) -> None:
     graph = FakeGraph([_updates(respond={"messages": [AIMessage(content="完成")]})])
     runtime._graph = graph
 
-    _collect(runtime)
+    _collect(runtime, "同时实现登录重试和审计日志")
 
     assert graph.payloads[0]["session_brief"] == ""
     # 摘要关闭后仍会读一次 checkpoint：悬空 tool_calls 的修复不能一起关掉。

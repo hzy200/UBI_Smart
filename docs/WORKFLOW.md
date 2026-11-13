@@ -48,6 +48,8 @@ direct 路径的失败分支：verify/review 没过且还有预算 → repair �
 1. **规划-步进-重规划**（`planner` ⇄ `advance` ⇄ `replan`）：把请求拆成有序子任务，
    一次只做一步（`compose_system_prompt` 注入"← 现在只做这一步"）。
    `replan` 在每次步进后重新审视**剩余步骤** —— 计划可以在执行中被修正。
+   “无需调整”的 no-op 也计入 `tweak_count` 额度（默认最多问 2 次），避免每个
+   步进固定多一次模型调用；失败入口的“换做法”额度独立、不受影响。
 2. **执行内核**（`act` ⇄ `tools`）：出意图 → 审批 → 执行 → 结果回灌，循环到本步做完或轮次用尽。
 3. **验证-修复**（`verify` ⇄ `repair`）：改过东西就自动跑测试，失败带结构化错误重来，硬性上限。
    多步任务只在 `kind=verify` 或最后一步跑全量 —— 早期实现步只完成了一部分，
@@ -60,6 +62,38 @@ direct 路径的失败分支：verify/review 没过且还有预算 → repair �
 三者通过**条件边**（`graph/routing.py`）组合；节点彼此不知道对方存在，加一个机制不用改其它两个。
 节点**只读状态、返回状态增量**，不产事件、不写审计——那是 `runtime` 的职责；
 唯一例外是 `scheduler` 用 custom stream 实时推送 worker 开始/结束。
+
+**收尾分流**：单步、本轮无工具调用、无改动、无验证/审查结论的问答运行，`respond`
+直接把 `act` 的最后一条答复作为最终答案透传，不再调用模型二次总结。这类运行若再
+总结一次，收尾提示词只能产出「已按要求……」的摘要，而前端会把最后一条
+assistant 标成「最终回答」，真正的答案反而被降级成过程消息。多步或执行型任务仍走
+正常汇总；带 nudge、编排 worker 结论、取消/契约未知项的运行也不透传。
+
+**收尾模板按场景选择**（`respond.py::_is_task_mode`）：
+
+- **任务模板**（`RESPOND_TASK_PROMPT`）：有实际改动、有 `implement` 步、验证失败/
+  环境异常、审查阻断、预算耗尽、取消/中止、契约待澄清。要求说明做了什么、关键
+  结论或改动、以及用户如何自行验证；最终答复必须能独立阅读，必要结论可以复述。
+- **问答模板**（`RESPOND_ANSWER_PROMPT`）：其余只读运行（含只读工具调用、多步
+  调研、nudge 后的问答）。要求直接输出完整答案，过程消息只当草稿可重组扩写；
+  禁止「已按要求/全程未调用工具/我调用了 X 工具」这类元叙述；用户给了段数、
+  字数或格式时严格满足。
+
+**输出格式分层**：`compose_system_prompt` 与 `RESPOND_*_PROMPT` 接受
+`rich_text`。Web/Desktop（`AgentRuntimeFactory`、`web/local_runtime`）传真，
+允许 Markdown 标题、列表、加粗与代码块；CLI/TUI 默认传假，只允许短段落、
+空行与数字分点。格式备注属于稳定前缀，放在系统提示靠前的位置。
+
+**问答深度保障**：
+
+- 解释/对比/原理类请求在 `act` 与 `RESPOND_ANSWER_PROMPT` 中注入固定结构：
+  一句话结论 → 分点说明机制 → 例子或代码 → 常见误区与边界。用户指定了
+  段落结构时以用户要求为准。
+- `respond` 从请求中解析“N 段 / 每段至少 M 字”这类硬约束；不满足时最多做
+  **一次**有界扩写（`RESPOND_EXPAND_PROMPT`），仍不满足也接受，不循环。
+  纯问答透传同样走这项校验：满足约束直接透传，不额外调用模型。
+- `AGENT_ANSWER_MODEL` 可把问答收尾路由到更强的模型；空串沿用主模型，
+  会话显式选择的模型优先。启用后纯问答也会多一次收尾生成，代价是成本与延迟。
 
 ### 2.2 状态生命周期
 
@@ -79,20 +113,35 @@ direct 路径的失败分支：verify/review 没过且还有预算 → repair �
 | `session_brief` | 从 checkpoint 抽取的有界会话约束摘要（独立子图不复制 messages） | runtime 每轮注入；`AGENT_SESSION_BRIEF_CHARS=0` 关闭 |
 | `transient_retries` | 节点内瞬时错误重试次数 | runtime 每轮归零；节点写入，runtime 累加进审计 |
 | `run_status` | `running` / `finished`，用于识别上一轮是否异常中断 | runtime 每轮置 `running`；`respond` 置 `finished` |
+| `run_deadline_at` | 本次运行总时限（wall-clock epoch，0=不限） | runtime 每轮写入；跨进程 resume 换算为 monotonic deadline |
 | `recovery_notice` | 上一轮中断时给模型的恢复提示 | runtime 每轮根据 prior checkpoint 生成 |
 | `budget_exhausted` | 本步是否撞上工具轮次上限 | planner / advance / repair 复位 |
 | `approvals` | **逐次调用**，用后即清 | approval_gate 写入、tools 清空 |
-| `contract` / `contract_unknowns` / `contract_review` / `plan_review_failed` | 本轮验收契约、未知项与评审结论 | plan_tasks 写入；patch 更新 contract；新计划重置 |
-| `estimation_card` | S5 预估卡与 gate 决策 | plan_tasks 每次生成 |
+| `contract` / `contract_unknowns` / `contract_review` / `plan_review_failed` | 本轮验收契约、未知项与评审结论 | runtime 每轮归零；plan_tasks 写入；patch 更新 contract |
+| `estimation_card` | S5 预估卡与 gate 决策 | runtime 每轮归零；plan_tasks 每次生成 |
 | `plan_version` | 契约/计划版本；patch、重规划、新计划递增 | planner / plan_tasks / replan / steering patch |
 | `steering_aborted` / `steering_rollback_steps` | 中止与回退请求 | steering 节点写入；plan_tasks 重置 |
 | `budget_snapshot` / `budget_abort` | 四维预算快照与熔断报告 | scheduler 收尾写入；新计划重置 |
 | `control_checkpoints` | 阶段控制检查点索引（不含全量消息） | scheduler 阶段门写入；fan-in 交接 |
-| `loop_abort` | 重复动作熔断信息 | scheduler 写入；新计划重置 |
+| `loop_abort` | 重复动作熔断信息 | runtime 每轮归零；scheduler 写入（按 task_id 隔离） |
 | `sub_depth` / `suppress_events` | 嵌套深度与子图事件抑制 | SubOrchestratorRunner 注入；子 scheduler 只读 |
 
 **为什么重要**：把"每步"与"每轮"两类生命周期分开，是图能收敛的前提；
 `approvals` 的"用后即清"是**安全属性**而非清理——不清空会导致下一轮复用上一轮的批准。
+
+**每轮归零的完整清单**：checkpoint 会保留上一轮没有被覆盖的键，因此 runtime
+在 fresh run 的 inputs 里显式重置 `contract*`、`loop_abort`、`verification`、
+`review`、`last_verification`、`plan`/`plan_kinds`/`step_idx`、重试计数、
+`control_checkpoints`、`budget_*`、`estimation_card` 等 per-run 语义状态。
+漏掉任何一项都会造成跨 run 串味（例如 direct 问答被追加上一轮的“契约未知”）。
+
+**未验证的确定性提示**：`run_dirty` 为真但整轮没有 `last_verification` 时，
+`respond` 会在答复末尾追加“有改动但未执行自动验证”，不依赖模型自觉。
+
+**跨进程 resume**：实例级 `_progress` 丢失时，runtime 从 checkpoint 恢复
+`plan`/`plan_kinds`/`step_idx`/`last_verification`；存在未应答 `tool_calls`
+时补 `step_open`，并用 `run_deadline_at` 把总时限换算到新进程。旧 checkpoint
+没有该字段时保持“不限时”，不会立即超时。
 
 `plan_kinds` 与 `plan` 逐项对齐，取值 `explore / implement / verify / unknown`：
 探索与验证步允许零改动直接步进；实现步没有实际改动时先 nudge 一次，仍不落笔
@@ -162,7 +211,8 @@ direct 路径的失败分支：verify/review 没过且还有预算 → repair �
   `AGENT_RETRY_ATTEMPTS` 做指数退避 + 抖动；上下文超长/配置错误等语义或
   致命错误不重试。重试次数累计进 `run_end` 审计。
 - **验证/审查环境异常不拖垮整轮**：`verify` 返回 `status=error` 并直接收尾
-  （不进入 repair——模型修不了坏掉的执行环境）；`review` 返回 `warned`
+  （不进入 repair——模型修不了坏掉的执行环境）；测试命令**超时**
+  （`timed_out`）同样归入 `error`，不当作断言失败；`review` 返回 `warned`
   且不推进水位线。
 - **崩溃后的悬空 tool_calls**：同一 thread 重跑时，runtime 会为上次中断前
   没有结果的调用补占位 `ToolMessage`，恢复合法的消息配对。
@@ -176,14 +226,19 @@ direct 路径的失败分支：verify/review 没过且还有预算 → repair �
 - **工具幂等日志**：有副作用的工具记录 `started/finished`；崩溃后只有
   `started` 的调用不自动重放，而是返回“结果未知”并强制验证。
 - **双时限**：`run_deadline_s` 管整轮墙钟，`verify_timeout` 管验证命令，
-  避免模型或测试卡死时无限占用。
+  避免模型或测试卡死时无限占用。**审批/暂停等待不计入总时限**：resume 时按
+  挂起时长顺延 `run_deadline_at`（同进程用 monotonic，跨进程用 checkpoint ts），
+  并通过 `Command.update` 写回，避免长审批后 resume 立即超时。
 - **WSL 熔断**：连续传输失败后短时间 fail fast，不再为每个工具调用启动
   注定失败的 `wsl.exe`；冷却后放一个半开探测，成功即恢复。命令自身退出码
-  非零不算传输失败。
+  非零不算传输失败；半开探测遇本地槽位超时会释放探测位。常驻会话一次异常
+  只进入冷却，到期自动重试，不再永久退化。
 - **统一并发池**：worker / 工具 / WSL / LLM 共享 `ConcurrencyGovernor`；
   worker 按任务优先级获取槽位，所有等待都有超时。
-- **调度工作守恒**：`checkpoint_every` 只决定何时返回父图，不再限制每边界
-  启动数；token 预留用同角色 EWMA，预算不足时 next-fit 选择能放下的任务。
+- **调度工作守恒**：`checkpoint_every` 只决定何时检查 steering，不再限制
+  每边界启动数；没有待消费指令时边界不停止派发，继续补位，宽 DAG 不再为
+  每个边界空等整批在飞任务。token 预留用同角色 EWMA，预算不足时 next-fit
+  选择能放下的任务。
 - **LLM AIMD**：每个 provider 与全局各有并发上限；成功 +1，429 减半，
   瞬时错误 -1，范围由 `AGENT_LLM_AIMD_MIN/MAX` 约束。
 - **aging 与保留槽**：ready 队列按等待时间提升优先级；WSL 池保留 1 个槽
@@ -265,6 +320,20 @@ act ──delegate_explore──▶ approval_gate（L0，自动放行）──�
   用 `asyncio.Semaphore + gather` 并发执行，结果按 `call_id` 回填。并发度由
   `AGENT_MAX_CONCURRENT_AGENTS`（默认 4）限制；单个子智能体失败只影响自己。
   fan-in 发生在主模型下一轮：它一次性收到所有子智能体的摘要。
+  子智能体**同一轮内的多个只读工具**也并发执行（上限
+  `AGENT_MAX_CONCURRENT_TOOLS`），并与 delegate 批次同时启动；结果仍按
+  原始 `tool_call` 顺序回填。explore/review 与 implement 共用
+  `agents/tool_loop.py` 的工具循环；循环记录已读证据，**连续两轮没有
+  新增证据**时提前收尾并在 findings 标注。
+  worker 的项目指令按任务路径分层注入：根规则 + 目标路径的各级祖先
+  `AGENTS.md`（主 agent 仍加载全量）；共享循环每轮调用模型前按
+  `ContextBudget` 裁剪，只截内容、不丢消息，保持 tool_call 配对。
+  主图 `act` 只在裁剪实际发生时注入确定性历史摘要；未裁剪时不再重复
+  注入摘要，减少 token 并保持历史前缀稳定。
+- **指令分块检索**：`AGENTS.md` 按标题切块，用任务路径、步骤类型与请求
+  检索相关块；根安全规则始终保留。worker 上限 3k 字符，主图 act 上限 6k；
+- **工作集与长期记忆分离**：长期记忆只在 planner / 首次 act 注入；每步
+  刷新工作集（已改文件、未决问题、本步完成标准）；worker 提示带验收标准；
 - **不要混写**：同一条消息里不要同时委派探索和 `file_write/file_edit`；
   探索读取的是改动前的状态。提示词里已明确要求。
 - **成本感知**：runtime 在 `run()` 时探一次仓库文件数，按规模给委派预算：
@@ -302,23 +371,77 @@ START → route_entry
   可消费 partial 产出；
 - **动态任务图**：explore/review 可提议最多 2 个只读任务，scheduler 在完成点
   做 host 校验（角色/去重/依赖/总量/无环）后立即入队；
+- **重试断点续跑**：`retry_context` 带上次已读路径、已改文件与补丁路径；
+  implement 在**新的** worktree 中先 `--check` 再应用上次补丁（路径仍需在
+  `write_scope` 内），失败则退回从头实现，不复用旧 worktree；
 - **token 硬切片**：硬上限按“任务显式预算 > 角色总预算（document/vision/
-  author）> 派发预留”选取，随 `max_tokens` 下传；explore/implement/document
-  达到切片即停止，不会只靠“下次派发前检查”；
+  author）> 全局 `orchestrator_task_tokens` > 角色硬下限”选取，随
+  `max_tokens` 下传。**派发预留（`ROLE_TOKEN_RESERVE`）只用于准入，不能
+  直接当执行上限**——项目指令本身就可能超过 2k/3k；explore/review 下限
+  32k、implement 64k。worker 达到切片即停止，不会只靠“下次派发前检查”；
 - **recursion_limit**：边界估算按总完成数（含重试）计算，document 的每个完成点
   都会形成边界，不再只按 `max_tasks / checkpoint_every` 低估；
 - 写 worker：需要 `AGENT_ORCHESTRATOR_WRITE_ENABLED=true`、`--write`、
-  git 仓库根 + 干净工作区；每个 implement 在独立 worktree 中修改，
+  git 仓库根 + 干净工作区；只构造文件/检索工具组，`repo_map` 对 implement
+  任务按 `write_scope` 裁剪后下发（explore/review 仍拿完整 map）；每个
+  implement 在独立 worktree 中修改，
   `write_scope` 在 I/O 前强制校验，完成后由宿主串行合并 patch 并留快照；
   **超时/取消后的重试按 attempt 换 worktree**，旧 `wsl.exe` 线程退出后才清理，
-  等不到则留给下次启动的 orphan prune；
+  等不到则留给下次启动的 orphan prune；本 run 已合并过补丁时，调度器生成一个
+  不可见临时 base commit，后续 implement 的 worktree 直接基于它，省掉每
+  worker 的全量 `git diff`/seed；后续合并用“上一个 base + 新合并路径”
+  **增量更新**，失败则回退全量生成；
+- **repo map 懒加载**（默认）：survey 不收集全仓源码；确认要编排后由
+  `plan_tasks` 构建一次，非 deep 模式也复用内容哈希的 AST 索引缓存；direct
+  小任务不为 repo map 付固定成本；非 deep 时 repo_map 只给 worker 定位用，
+  与规划 LLM **并发构建**，不再挡在规划关键路径上；
+- **波次 barrier 分角色**：普通编排里 stage barrier 只约束 implement，
+  explore/review/test 只受显式 `depends_on` 约束，可提前启动；
+  `document_pipeline` 保留全角色 barrier（summary/review 依赖 stage 表达
+  “先抽取、后归并”）；
 - **会话约束摘要**：子图不复制 `messages`，但 runtime 会从 checkpoint 抽最近
   若干轮的对话，压成 `session_brief` 注入 select/plan 与每个 worker；
 - fan-in：按失败/阻塞优先、任务级预算输出 `worker_brief`，同时产出结构化
   `orchestration_handoff`；完整结果落 `.agent/artifacts/`，路径写进汇总，
-  主 agent 可按需回读；
+  主 agent 可按需回读；每条结果带 `[已验证]` / `[仅摘要]` 来源标记，
+  只有宿主校验过的 citation/source/merge/verification 才标“已验证”；
+- **handoff 直接转计划**：每个任务都能按 role/status 映射、且步数不超过
+  `max_plan_steps` 时，planner 直接产出 `plan/plan_kinds`，跳过编排后的
+  二次规划 LLM；映射不完整才回退模型规划；
+- **入口宽度先验**：`should_orchestrate` 用 `estimate_parallel_width`
+  做廉价判断（多文件/列表/显式并行词/跨模块动词）；宽度小于阈值走 direct，
+  direct 仍可在 explore 步委派只读子智能体；阈值可由
+  `scripts/calibrate_width.py` 从 A/B 评测输出生成
+  `.agent/width_prior.json` 按仓库规模桶覆盖，样本不足/效果不显著时不写文件；
+- **模型分层**：explore/review 默认便宜模型；implement 首轮高风险（多目录
+  `write_scope`、顺序波次、长目标、无界分支）或历史 p90 token/墙钟、
+  失败率达到门槛时升级到主模型；重试始终升级；
+- **记忆注入上限**：所有入口统一 5 条 / 1000 字符；无相关命中不回退前
+  N 条；worker 复用 run 级检索结果，再按 task 目标做二级筛选；
+- **大工具结果**：只回灌前 80 行 / 6000 字符，完整内容落
+  `.agent/artifacts/tool-results/...`，用 `file_read` 回读；fan-in 结果
+  限 12 行并附 artifact 路径；
+- **答复 grounding**：`respond` 末尾确定性检查 `path:line`、测试名与任务 id；
+  找不到本轮工具结果/worker handoff 证据时只追加“未验证引用”，不调模型；
+- **角色上下文预算**：planner 12k、act 60k、explore/review 30k、implement 60k、
+  respond 20k（token/字符同口径）；tool schema 用 overhead 预留，provider
+  `usage_metadata` 校准 token 估算；用 `CostReport` 的 cache hit/miss 验证；
+- **finding 证据**：`ExploreReport.findings` 必须带 `evidence_refs`；宿主校验
+  后才保留，缺证据的结论标“待核实”，不进入“已确认事实”；
+- **计划路径校验**：派发前用 `top_dirs`/`top_files` 丢弃明显不存在的
+  `inputs`/`write_scope`，减少编造路径导致的无效工具调用；
+- **respond 约束前置**：段数/字数要求直接进第一次提示；扩写只做结构补全，
+  明确“不得新增事实”，能透传就不做第二次调用；
+- **证据包暂不默认开启**：worker `file:line + excerpt` 注入主 agent 会增加
+  上下文 token；先按 A/B 比较同一批任务的 `tool_calls`、主 agent input token
+  与墙钟，确认工具调用下降且 token 增量可接受后再考虑；
+- **波次 gate 后台化**：接口优先的验证 gate 在后台 task 中运行，只阻塞
+  下一波 implement；explore/review/test 继续执行；
+- **边界软 checkpoint**：每个完成边界把调度进度写入控制检查点；重启时
+  恢复已完成只读结果与已合并 implement，未合并的补丁仍重跑；
 - 实时干预（TUI）：`/pause` `/resume` `/cancel` `/add` `/replan`；
-  scheduler 在 `checkpoint_every` 边界 drain 后消费，pause 走 checkpoint；
+  scheduler 在完成边界或轮询中看到指令后停止新派发，drain 在飞任务再回到
+  `steering_dispatch` 消费，pause 走 checkpoint；
 - worker 的启动/结束通过 custom stream 实时发出；
 - 关闭时完全走现有单 agent 路径，行为与基线一致。
 
@@ -330,8 +453,9 @@ START → route_entry
 | 层 | 机制 | 失败时 |
 |---|---|---|
 | S2 契约 | `TaskContract`：goal/constraints/acceptance/known/unknown/side_effects | `unknown` 非空 → 不进入 scheduler，向用户澄清 |
-| S4 计划评审 | `review_plan`：验收映射、不可验证/无界步骤、重复步骤 | 评审失败 → 不执行，回 fan-in 收尾 |
-| S5 预估 | `Estimator`：规则先验 + `task_type × role × model` 历史分桶 | 产出 Estimation Card；`fine` 检查点/watchdog/阶段门按 gate 开启 |
+| S4 计划评审 | `review_plan`：验收映射、不可验证/无界步骤、重复步骤 | 先带评审理由修复一次；仍失败才不执行、回 fan-in 收尾 |
+| S5 预估 | `Estimator`：规则先验 + `task_type × role × model` 历史分桶；与 `review_plan` 并行 | 产出 Estimation Card；`fine` 检查点/watchdog/阶段门按 gate 开启 |
+| 计划归一化 | `_salvage_task_graph`：自依赖/无效依赖/只读写范围/implement depends_mode | 先做安全修正再校验；结构错误仍触发 repair 或降级 |
 | 预算 | `BudgetGuard`：steps/tool_calls/tokens/wall_ms | 70% `BudgetWarning`；100% 停止派发，输出 `budget_abort` |
 | 阶段门 | 每阶段写控制检查点；均分阶段预算 | 阶段失败/预算耗尽只停后续阶段，前序产物保留 |
 | 干预 | `abort` / `rollback(n)` / `patch` / `plan_version` | rollback 在流结束后 `rewind`；patch 触发增量重规划 |

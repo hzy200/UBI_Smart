@@ -16,6 +16,7 @@ from ubismart.llm.ratelimit import GLOBAL_LIMITER
 from ubismart.orchestrator import scheduler_run as scheduler_runtime
 from ubismart.orchestrator.contracts import WorkerResult
 from ubismart.orchestrator.scheduler import make_scheduler_node
+from ubismart.orchestrator.scheduler_run import SchedulerRun
 from ubismart.session.steering import SteeringCommand, SteeringController
 from ubismart.session.worker_journal import (
     WorkerJournal,
@@ -145,7 +146,8 @@ def test_dependent_starts_as_soon_as_its_predecessor_finishes() -> None:
     assert out["task_status"] == {"a": "success", "b": "success", "c": "success"}
 
 
-def test_worker_receives_a_hard_token_slice() -> None:
+def test_worker_hard_token_slice_is_not_the_admission_reserve() -> None:
+    """准入预留只有 2k，但 worker 硬上限必须容纳固定系统提示。"""
     seen: list[tuple[str, int | None]] = []
 
     async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
@@ -154,7 +156,7 @@ def test_worker_receives_a_hard_token_slice() -> None:
 
     node = make_scheduler_node(
         worker_runner=runner,
-        settings=_settings(orchestrator_total_tokens=5_000),
+        settings=_settings(orchestrator_total_tokens=500_000),
         steering=SteeringController(),
     )
     asyncio.run(
@@ -164,8 +166,84 @@ def test_worker_receives_a_hard_token_slice() -> None:
         )
     )
 
-    # explore 的预留是 2000；全局预算 5000 足以放行，切片随 worker 下传。
-    assert seen == [("a", 2_000)]
+    # explore 的准入预留是 2000；执行硬上限应取独立下限 32k。
+    assert seen == [("a", 32_000)]
+
+
+def test_disabled_total_budget_keeps_workers_uncapped() -> None:
+    """`orchestrator_total_tokens=0` 是显式的“不限制”，不要偷偷加下限。"""
+    seen: list[int | None] = []
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        seen.append(task.get("max_tokens"))
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(orchestrator_total_tokens=0),
+        steering=SteeringController(),
+    )
+    asyncio.run(
+        node(
+            _state([_task("a")]),
+            {"configurable": {"thread_id": "t"}},
+        )
+    )
+
+    assert seen == [None]
+
+
+def test_configured_task_token_budget_is_used_as_the_hard_cap() -> None:
+    seen: list[int | None] = []
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        seen.append(task.get("max_tokens"))
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(
+            orchestrator_total_tokens=500_000,
+            orchestrator_task_tokens=12_000,
+        ),
+        steering=SteeringController(),
+    )
+    asyncio.run(
+        node(
+            _state([_task("a")]),
+            {"configurable": {"thread_id": "t"}},
+        )
+    )
+
+    assert seen == [12_000]
+
+
+def test_write_roles_get_a_larger_hard_token_floor() -> None:
+    seen: dict[str, int | None] = {}
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        seen[str(task["id"])] = task.get("max_tokens")
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(orchestrator_total_tokens=500_000),
+        steering=SteeringController(),
+    )
+    asyncio.run(
+        node(
+            _state(
+                [
+                    _task("i", role="implement", write_scope=["a.py"]),
+                    _task("r", role="review"),
+                ]
+            ),
+            {"configurable": {"thread_id": "t"}},
+        )
+    )
+
+    assert seen["i"] == 64_000
+    assert seen["r"] == 32_000
 
 
 def test_document_worker_gets_role_budget_not_admission_reserve() -> None:
@@ -416,6 +494,45 @@ def test_merge_backpressure_limits_concurrent_implement(monkeypatch) -> None:
     assert out["task_status"] == {"i1": "success", "i2": "success"}
 
 
+def test_later_stage_readonly_task_is_not_blocked_by_the_write_barrier() -> None:
+    """stage barrier 只约束 implement；后置只读任务可按依赖提前启动。"""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        if str(task["id"]) == "w1":
+            await release.wait()
+        else:
+            started.set()
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(orchestrator_max_concurrent_workers=2),
+        steering=SteeringController(),
+    )
+    state = _state(
+        [
+            _task("w1", role="implement", write_scope=["app"]),
+            {**_task("e2"), "stage": 1},
+        ]
+    )
+
+    async def run() -> dict[str, Any]:
+        task = asyncio.create_task(
+            node(state, {"configurable": {"thread_id": "t"}})
+        )
+        # 若 e2 仍被 stage barrier 挡住，这里会超时。
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        release.set()
+        return await task
+
+    out = asyncio.run(run())
+
+    assert out["task_status"]["e2"] == "success"
+    assert out["task_status"]["w1"] == "success"
+
+
 def test_checkpoint_boundary_does_not_cap_launches() -> None:
     """边界只控制“何时返回”，不再限制“这一边界能启动几个”。"""
     async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
@@ -441,7 +558,9 @@ def test_checkpoint_boundary_does_not_cap_launches() -> None:
     assert out["scheduler_done"] is True
 
 
-def test_checkpoint_boundary_returns_continue_for_remaining_tasks() -> None:
+def test_checkpoint_boundary_keeps_dispatching_without_steering() -> None:
+    """边界不再 drain 在飞任务；没有用户指令就继续补位。"""
+
     async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
         return _result(task)
 
@@ -450,24 +569,254 @@ def test_checkpoint_boundary_returns_continue_for_remaining_tasks() -> None:
         settings=_settings(orchestrator_checkpoint_every=2),
         steering=SteeringController(),
     )
-    first = asyncio.run(
+    out = asyncio.run(
         node(
             _state([_task("a"), _task("b"), _task("c")]),
             {"configurable": {"thread_id": "t"}},
         )
     )
 
-    assert first["scheduler_continue"] is True
-    assert len(first["worker_results"]) == 2
+    assert out["scheduler_done"] is True
+    assert len(out["worker_results"]) == 3
 
-    second = asyncio.run(
+
+def test_pause_stops_new_dispatch_at_the_next_boundary() -> None:
+    """pause 仍保留 drain 语义：在飞任务跑完，未派发的留在 pending。"""
+    steering = SteeringController()
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        if str(task["id"]) == "a":
+            steering.submit("t", SteeringCommand(action="pause"))
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(
+            orchestrator_max_concurrent_workers=1,
+            orchestrator_checkpoint_every=1,
+        ),
+        steering=steering,
+    )
+    out = asyncio.run(
         node(
-            {**_state([_task("a"), _task("b"), _task("c")]), **first},
+            _state([_task("a"), _task("b")]),
             {"configurable": {"thread_id": "t"}},
         )
     )
-    assert second["scheduler_done"] is True
-    assert len(second["worker_results"]) == 3
+
+    assert out["scheduler_continue"] is True
+    assert [record["task_id"] for record in out["worker_results"]] == ["a"]
+    assert out["task_status"]["b"] == "pending"
+    # 指令必须留给 steering_dispatch 消费，scheduler 不能吞掉。
+    assert [command.action for command in steering.peek("t")] == ["pause"]
+
+
+async def _dummy_runner(
+    task: dict[str, Any], **_kwargs: Any
+) -> WorkerResult:
+    return _result(task)
+
+
+def _scheduler_run(state: dict[str, Any], settings: Settings) -> SchedulerRun:
+    return SchedulerRun(
+        state,
+        {"configurable": {"thread_id": "t"}},
+        worker_runner=_dummy_runner,
+        settings=settings,
+        steering=SteeringController(),
+    )
+
+
+def test_progress_checkpoint_restores_completed_tasks(tmp_path) -> None:
+    state = {
+        **_state([_task("a"), _task("b")]),
+        "plan_version": 3,
+        "recovery_notice": "上次运行中断",
+    }
+    settings = _settings(audit_dir=str(tmp_path))
+    first = _scheduler_run(state, settings)
+    first.results.append(
+        {
+            "task_id": "a",
+            "role": "explore",
+            "status": "success",
+            "summary": "done",
+            "attempt": 1,
+            "tool_calls": [{"name": "file_read"}],
+        }
+    )
+    first.status["a"] = "success"
+    first.attempts["a"] = 1
+    asyncio.run(first._save_progress())
+
+    second = _scheduler_run(state, settings)
+    asyncio.run(second._restore_progress())
+
+    assert second.status["a"] == "success"
+    assert [record["task_id"] for record in second.results] == ["a"]
+    assert second.results[0]["reused"] is True
+    # 工具轨迹是上一次运行的计量，不进入软检查点。
+    assert second.results[0]["tool_calls"] == []
+    assert [record["task_id"] for record in second.reused_records] == ["a"]
+
+
+def test_progress_checkpoint_ignores_a_different_plan_version(tmp_path) -> None:
+    state = {**_state([_task("a")]), "plan_version": 3}
+    settings = _settings(audit_dir=str(tmp_path))
+    first = _scheduler_run(state, settings)
+    first.results.append(
+        {
+            "task_id": "a",
+            "role": "explore",
+            "status": "success",
+            "summary": "done",
+            "attempt": 1,
+        }
+    )
+    first.status["a"] = "success"
+    asyncio.run(first._save_progress())
+
+    newer = {
+        **_state([_task("a")]),
+        "plan_version": 4,
+        "recovery_notice": "上次运行中断",
+    }
+    second = _scheduler_run(newer, settings)
+    asyncio.run(second._restore_progress())
+
+    assert second.results == []
+
+
+def test_progress_checkpoint_skips_unmerged_implement(tmp_path) -> None:
+    state = {
+        **_state(
+            [
+                _task("w", role="implement", write_scope=["app"]),
+                _task("x", role="implement", write_scope=["app2"]),
+            ]
+        ),
+        "plan_version": 1,
+        "recovery_notice": "上次运行中断",
+    }
+    settings = _settings(audit_dir=str(tmp_path))
+    first = _scheduler_run(state, settings)
+    first.results.extend(
+        [
+            {
+                "task_id": "w",
+                "role": "implement",
+                "status": "success",
+                "merged": True,
+                "patch_path": "p1",
+                "attempt": 1,
+            },
+            {
+                "task_id": "x",
+                "role": "implement",
+                "status": "success",
+                "merged": False,
+                "patch_path": "p2",
+                "attempt": 1,
+            },
+        ]
+    )
+    first.status.update({"w": "success", "x": "success"})
+    asyncio.run(first._save_progress())
+
+    second = _scheduler_run(state, settings)
+    asyncio.run(second._restore_progress())
+
+    assert [record["task_id"] for record in second.results] == ["w"]
+    assert second.status["w"] == "success"
+    assert second.status["x"] == "pending"
+
+
+def test_high_risk_implement_escalates_on_first_attempt(
+    tmp_path,
+) -> None:
+    seen: dict[str, bool] = {}
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        seen[str(task["id"])] = bool(task.get("escalate"))
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(audit_dir=str(tmp_path)),
+        steering=SteeringController(),
+    )
+    state = _state(
+        [
+            {
+                **_task(
+                    "w",
+                    role="implement",
+                    write_scope=["app/a.py", "pkg/b.py"],
+                ),
+                "stage": 1,
+            }
+        ]
+    )
+
+    asyncio.run(node(state, {"configurable": {"thread_id": "t"}}))
+
+    assert seen["w"] is True
+
+
+def test_simple_explore_stays_cheap_on_first_attempt(tmp_path) -> None:
+    seen: dict[str, bool] = {}
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        seen[str(task["id"])] = bool(task.get("escalate"))
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(audit_dir=str(tmp_path)),
+        steering=SteeringController(),
+    )
+
+    asyncio.run(
+        node(
+            _state([_task("e")]),
+            {"configurable": {"thread_id": "t"}},
+        )
+    )
+
+    assert seen["e"] is False
+
+
+def test_refresh_worktree_base_uses_incremental_seed(
+    monkeypatch, tmp_path
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_seed(sandbox, root, excludes, settings, **kwargs):  # noqa: ANN001
+        calls.append(dict(kwargs))
+        return "", "", "new-base", [], 0
+
+    monkeypatch.setattr(
+        "ubismart.orchestrator.implement._create_seed_commit",
+        fake_seed,
+    )
+    state = _state(
+        [_task("w", role="implement", write_scope=["app"])]
+    )
+    run = SchedulerRun(
+        state,
+        {"configurable": {"thread_id": "t"}},
+        worker_runner=_dummy_runner,
+        settings=_settings(audit_dir=str(tmp_path)),
+        sandbox=object(),  # type: ignore[arg-type]
+        root="/ws",
+    )
+    run.worktree_base = "old-base"
+
+    assert asyncio.run(run._refresh_worktree_base({"app/a.py"})) is True
+
+    assert run.worktree_base == "new-base"
+    assert calls[0]["base_ref"] == "old-base"
+    assert calls[0]["paths"] == ["app/a.py"]
 
 
 def test_total_token_budget_blocks_tasks_that_really_do_not_fit() -> None:
@@ -1137,6 +1486,78 @@ def test_failed_wave_gate_blocks_later_stages(monkeypatch) -> None:
     assert "停止后续波次" in out["tasks"][1]["blocked_reason"]
 
 
+def test_readonly_task_runs_while_a_wave_gate_is_waiting(monkeypatch) -> None:
+    gate_started = threading.Event()
+    gate_release = threading.Event()
+
+    class _GateResult:
+        status = "ok"
+
+    def blocking_verify(*_args, **_kwargs):  # noqa: ANN002, ANN003
+        gate_started.set()
+        gate_release.wait(5.0)
+        return _GateResult()
+
+    async def fake_merge(sandbox, root, records, *, allow_overlap=False):  # noqa: ANN001
+        return {record["task_id"]: (True, "", ["snap"]) for record in records}
+
+    monkeypatch.setattr(
+        "ubismart.orchestrator.merge_queue.merge_implement_patches_atomic",
+        fake_merge,
+    )
+    monkeypatch.setattr(
+        scheduler_runtime, "run_verification", blocking_verify
+    )
+    explore_started = asyncio.Event()
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        if str(task["id"]) == "e2":
+            explore_started.set()
+        return _result(task)
+
+    tasks = _wave_tasks()
+    explore = _task("e2", role="explore", deps=["a"])
+    explore["stage"] = 1
+    tasks.append(explore)
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(
+            deep_workflows_enabled=True,
+            interface_first_writes=True,
+            orchestrator_max_concurrent_workers=2,
+            orchestrator_incremental_merge=False,
+            orchestrator_task_retries=0,
+            orchestrator_gate_timeout_s=5,
+        ),
+        sandbox=object(),  # type: ignore[arg-type]
+        root="/ws",
+        steering=SteeringController(),
+    )
+
+    async def scenario() -> dict[str, Any]:
+        task = asyncio.create_task(
+            node(
+                {
+                    **_state(tasks),
+                    "change_contract": _wave_contract(),
+                },
+                {"configurable": {"thread_id": "t"}},
+            )
+        )
+        await asyncio.wait_for(
+            asyncio.to_thread(gate_started.wait, 2.0), timeout=3.0
+        )
+        # gate 还在等待；后置只读任务应已启动。
+        await asyncio.wait_for(explore_started.wait(), timeout=2.0)
+        gate_release.set()
+        return await task
+
+    out = asyncio.run(scenario())
+
+    assert out["task_status"]["e2"] == "success"
+    assert out["task_status"]["b"] == "success"
+
+
 def test_gate_timeout_blocks_later_stages(monkeypatch) -> None:
     async def fake_merge(sandbox, root, records, *, allow_overlap=False):  # noqa: ANN001
         return {record["task_id"]: (True, "", ["snap"]) for record in records}
@@ -1531,16 +1952,32 @@ def test_unknown_patch_paths_fall_back_to_batch_flush(monkeypatch) -> None:
     assert out["task_status"] == {"i1": "success", "i2": "success"}
 
 
-def test_sequential_stage_receives_baseline_paths() -> None:
+def _fake_seed_commit(monkeypatch, calls: list[int] | None = None):
+    calls = calls if calls is not None else []
+
+    def fake(sandbox, root, excludes, settings):  # noqa: ANN001
+        calls.append(1)
+        return "", "", "base-sha", ["app/a.py"], 0
+
+    monkeypatch.setattr(
+        "ubismart.orchestrator.implement._create_seed_commit", fake
+    )
+    return calls
+
+
+def test_sequential_stage_receives_baseline_paths(monkeypatch) -> None:
     seen: dict[str, Any] = {}
 
     async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
         seen.update(task)
         return _result(task)
 
+    _fake_seed_commit(monkeypatch)
     node = make_scheduler_node(
         worker_runner=runner,
         settings=_settings(orchestrator_sequential_writes=True),
+        sandbox=object(),  # type: ignore[arg-type]
+        root="/ws",
         steering=SteeringController(),
     )
     state = _state(
@@ -1561,8 +1998,8 @@ def test_sequential_stage_receives_baseline_paths() -> None:
 
     out = asyncio.run(node(state, {"configurable": {"thread_id": "t"}}))
 
-    assert seen["seed_from_workspace"] is True
-    assert seen["baseline_paths"] == ["app/a.py"]
+    assert seen["worktree_base"] == "base-sha"
+    assert "seed_from_workspace" not in seen
     assert out["merged_paths"] == ["app/a.py"]
 
 
@@ -1602,16 +2039,19 @@ def test_sequential_dependent_starts_after_a_partial_merge() -> None:
     assert out["task_status"]["i1"] == "success"
 
 
-def test_fix_mode_worker_receives_baseline_paths() -> None:
+def test_fix_mode_worker_receives_baseline_paths(monkeypatch) -> None:
     seen: dict[str, Any] = {}
 
     async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
         seen.update(task)
         return _result(task)
 
+    _fake_seed_commit(monkeypatch)
     node = make_scheduler_node(
         worker_runner=runner,
         settings=_settings(orchestrator_fix_rounds=1),
+        sandbox=object(),  # type: ignore[arg-type]
+        root="/ws",
         steering=SteeringController(),
     )
     state = _state(
@@ -1623,9 +2063,140 @@ def test_fix_mode_worker_receives_baseline_paths() -> None:
     out = asyncio.run(node(state, {"configurable": {"thread_id": "t"}}))
 
     # 修复轮的任务可能是 stage 0，但仍必须基于已合并改动。
-    assert seen["seed_from_workspace"] is True
-    assert seen["baseline_paths"] == ["app/a.py"]
+    assert seen["worktree_base"] == "base-sha"
+    assert "seed_from_workspace" not in seen
     assert out["merged_paths"] == ["app/a.py"]
+
+
+def test_stage0_implement_after_a_merge_receives_baseline_paths(
+    monkeypatch,
+) -> None:
+    """本 run 已合并过补丁后，晚启动的 stage0 implement 必须基于该基线。
+
+    否则主工作区是脏的，`_git_ready(..., allow_dirty_paths=None)` 会把
+    后续实现任务全部拒绝（默认并发 4、实现任务 5-6 个时必然发生）。
+    """
+    seen: dict[str, Any] = {}
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        seen.update(task)
+        return _result(task)
+
+    _fake_seed_commit(monkeypatch)
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(),
+        sandbox=object(),  # type: ignore[arg-type]
+        root="/ws",
+        steering=SteeringController(),
+    )
+    state = _state(
+        [_task("i0", role="implement", write_scope=["app/b.py"])]
+    )
+    state["tasks"][0]["stage"] = 0
+    state["merged_paths"] = ["app/a.py"]
+
+    out = asyncio.run(
+        node(state, {"configurable": {"thread_id": "t"}})
+    )
+
+    assert seen["worktree_base"] == "base-sha"
+    assert "seed_from_workspace" not in seen
+    assert out["merged_paths"] == ["app/a.py"]
+
+
+def test_worktree_base_is_generated_once_for_a_batch(monkeypatch) -> None:
+    seen: dict[str, str] = {}
+    calls = _fake_seed_commit(monkeypatch)
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        seen[str(task["id"])] = str(task.get("worktree_base") or "")
+        return _result(task)
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(orchestrator_max_concurrent_workers=2),
+        sandbox=object(),  # type: ignore[arg-type]
+        root="/ws",
+        steering=SteeringController(),
+    )
+    state = _state(
+        [
+            _task("i1", role="implement", write_scope=["app/a.py"]),
+            _task("i2", role="implement", write_scope=["app/b.py"]),
+        ]
+    )
+    state["merged_paths"] = ["app/old.py"]
+
+    out = asyncio.run(
+        node(state, {"configurable": {"thread_id": "t"}})
+    )
+
+    assert calls == [1]
+    assert seen == {"i1": "base-sha", "i2": "base-sha"}
+    assert out["worktree_base"] == "base-sha"
+
+
+def test_repeat_action_breaker_is_scoped_by_task() -> None:
+    """不同 worker 读同一文件/搜同一个词是正常并行，不能误判成死循环。"""
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        result = _result(task)
+        result.tool_calls = [
+            {"name": "search_code", "args": {"query": "same"}}
+        ]
+        return result
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(
+            orchestrator_repeat_action_limit=2,
+            orchestrator_max_concurrent_workers=2,
+        ),
+        steering=SteeringController(),
+    )
+
+    out = asyncio.run(
+        node(
+            _state([_task("a"), _task("b")]),
+            {"configurable": {"thread_id": "t"}},
+        )
+    )
+
+    assert not out.get("loop_abort")
+    assert out["task_status"] == {"a": "success", "b": "success"}
+
+
+def test_loop_abort_does_not_accept_new_proposals() -> None:
+    """熔断后继续采纳 worker 提议，会让“已熔断”名不副实。"""
+
+    async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        result = _result(task)
+        result.tool_calls = [
+            {"name": "search_code", "args": {"query": "same"}},
+            {"name": "search_code", "args": {"query": "same"}},
+        ]
+        result.proposed_tasks = [
+            {"role": "review", "goal": "补一轮审查", "inputs": []}
+        ]
+        return result
+
+    node = make_scheduler_node(
+        worker_runner=runner,
+        settings=_settings(orchestrator_repeat_action_limit=2),
+        steering=SteeringController(),
+    )
+
+    out = asyncio.run(
+        node(
+            _state([_task("a")]),
+            {"configurable": {"thread_id": "t"}},
+        )
+    )
+
+    assert out["loop_abort"]["task_id"] == "a"
+    assert out["task_extensions_applied"] == []
+    assert [task["id"] for task in out["tasks"]] == ["a"]
 
 
 def test_orphan_worktrees_are_pruned_once_per_run(monkeypatch) -> None:

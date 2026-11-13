@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ubismart.agents.width_prior import WidthPrior
 from ubismart.config import Settings
 from ubismart.sandbox.fs import SandboxFs
 from ubismart.sandbox.wsl_exec import WslSandbox
@@ -119,10 +120,67 @@ _MULTI_HINTS = (
     "都要",
 )
 _SIMPLE_HINTS = ("typo", "拼写", "重命名", "rename", "格式化", "缩进", "注释")
+# 跨模块改动的先验：请求本身没有「同时/分别」也可能有多个交付面。
+_CROSS_CUTTING_HINTS = (
+    "重构",
+    "重写",
+    "迁移",
+    "升级",
+    "整体",
+    "全量",
+    "全仓",
+    "架构",
+    "认证流程",
+    "权限模型",
+    "数据模型",
+)
+_LIST_ITEM_RE = re.compile(r"(?m)^\s*(?:\d+[.)、]|[-*])\s+\S")
+
+
+def estimate_parallel_width(
+    request: str, profile: RepoProfile
+) -> int:
+    """廉价的并行宽度先验（不调模型）。
+
+    宽度 = 主 agent 之外还值得并发派发的独立工作线数量。只把**高置信**的
+    信号算进去；不确定时返回 1，让调用方走 direct，避免为串行任务付编排
+    固定成本。direct 路径仍可在 explore 步委派只读子智能体。
+    """
+    text = str(request or "").strip()
+    if not text:
+        return 1
+    files = set(_REQUEST_FILE_RE.findall(text))
+    width = 1
+    if len(files) >= 2:
+        width = max(width, min(len(files), 4))
+    items = _LIST_ITEM_RE.findall(text)
+    if len(items) >= 2:
+        width = max(width, min(len(items), 4))
+    hints = {hint for hint in _MULTI_HINTS if hint in text}
+    if hints:
+        width = max(width, min(1 + len(hints), 4))
+    dirs = {
+        path.replace("\\", "/").rsplit("/", 1)[0]
+        for path in files
+        if "/" in path or "\\" in path
+    }
+    if len(dirs) >= 2:
+        width = max(width, 2)
+    if (
+        profile.known
+        and profile.file_count >= 30
+        and any(hint in text for hint in _CROSS_CUTTING_HINTS)
+    ):
+        width = max(width, 2)
+    return width
 
 
 def should_orchestrate(
-    request: str, profile: RepoProfile, settings: Settings
+    request: str,
+    profile: RepoProfile,
+    settings: Settings,
+    *,
+    prior: WidthPrior | None = None,
 ) -> bool:
     """是否值得进入 orchestrated 子图。
 
@@ -169,7 +227,13 @@ def should_orchestrate(
     ):
         return False
 
-    return True
+    # 宽度阈值可被历史校准覆盖；没有可靠样本时保持规则默认 2。
+    threshold = (
+        prior.threshold(profile.file_count)
+        if prior is not None
+        else 2
+    )
+    return estimate_parallel_width(text, profile) >= threshold
 
 
 def delegation_policy(profile: RepoProfile, settings: Settings) -> DelegationPolicy:

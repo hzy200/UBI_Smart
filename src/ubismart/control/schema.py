@@ -26,9 +26,10 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-CONTROL_SCHEMA_VERSION = "19"
+CONTROL_SCHEMA_VERSION = "21"
 
 
 class Base(DeclarativeBase):
@@ -49,6 +50,8 @@ class ControlSession(Base):
 
     tenant: Mapped[str] = mapped_column(String(128), primary_key=True)
     thread_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # 显式绑定到登录账号的用户名；历史行由迁移从 tenant 回填。
+    owner: Mapped[str] = mapped_column(String(128), default="", index=True)
     workspace: Mapped[str] = mapped_column(Text, default="")
     # RFC-0001：业务身份用 workspace_id；workspace 是运行时解析结果。
     # 旧行默认空串，由回填脚本幂等补齐。
@@ -79,6 +82,25 @@ class ControlSession(Base):
     __table_args__ = (
         Index("ix_control_sessions_tenant_deleted", "tenant", "deleted"),
     )
+
+
+class ControlSessionTranscript(Base):
+    """桌面/Web UI 的完整会话轨迹（含工具卡片）。
+
+    轨迹与 checkpoint 分开：这里只服务列表恢复与导出，不参与模型上下文。
+    永久保留，不允许 DELETE；会话删除只写 `control_sessions.deleted`。
+    """
+
+    __tablename__ = "control_session_transcripts"
+
+    tenant: Mapped[str] = mapped_column(String(128), primary_key=True)
+    thread_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(128), default="", index=True)
+    messages: Mapped[str] = mapped_column(
+        Text().with_variant(LONGTEXT, "mysql"), default=""
+    )
+    created_at: Mapped[str] = mapped_column(String(32), default="")
+    updated_at: Mapped[str] = mapped_column(String(32), default="")
 
 
 class ControlRun(Base):

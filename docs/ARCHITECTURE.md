@@ -60,10 +60,12 @@ LLM 拿不到操作系统句柄，只能产出结构化调用 `{tool, args}`；�
 └───────────────────────┬──────────────────────────────────┘
                         │
 ┌───────────────────────▼──────────────────────────────────┐
-│ agents/  explore.py（只读 Explore 子智能体）                │
-│   独立 messages；只绑定 EXPLORE_TOOL_NAMES 白名单；         │
-│   由 tools 节点在宿主侧执行，不产生第二条写路径；            │
-│   同一消息的多个 delegate 由 Semaphore+gather 并发（fan-out）│
+│ agents/  共享工具循环（tool_loop.py）+ 角色注入             │
+│   explore/review/implement 共用循环骨架；工具集、提示词、   │
+│   报告 schema 由角色提供；循环每轮按角色 ContextBudget 裁剪；│
+│   finding 必须带证据，缺证据降级“待核实”；指令按路径分层 +  │
+│   分块检索；工作集每步刷新，长期记忆仅在 planner/首次 act；  │
+│   独立 messages/白名单不变；多个 delegate 并发（fan-out）    │
 └───────────────────────┬──────────────────────────────────┘
                         │
 ┌───────────────────────▼──────────────────────────────────┐
@@ -206,6 +208,7 @@ Web 页面上一个按钮就能跳过命令分级。这条约束是安全属性�
 | `session_brief` | 从 checkpoint 抽取的有界会话约束摘要 | runtime 每次 `run()` 重新生成；不写回 `messages` |
 | `transient_retries` | 节点内瞬时错误重试次数 | runtime 每轮归零；节点写入，runtime 累加后写进 `run_end` 审计 |
 | `run_status` | `running` / `finished` | runtime 每轮置 `running`；`respond` 收尾置 `finished` |
+| `run_deadline_at` | 本次运行的墙钟截止时刻（epoch；0=不限） | runtime 每轮写入；跨进程 resume 换算为 monotonic deadline |
 | `recovery_notice` | 上一轮异常中断时给模型的恢复提示 | runtime 每次 `run()` 根据 prior checkpoint 生成 |
 | `orchestration_handoff` | fan-in 产出的任务级结构化交接（含 artifact 路径） | fan-in 每次覆盖；runtime 每轮清空 |
 | `approvals` | call_id → 审批结果 | approval_gate 写入，tools **消费后清空** |
@@ -351,6 +354,8 @@ checkpoint 保存；未消费指令与 pause 标记由 `SteeringController` 原�
 「写个恶意 Makefile → 下一次脏写自动执行」就成了一条**不过审批的执行路径**，
 把命令分级整个绕开。现在自动 verify 传 `allow_manifest=False`，manifest 派生的
 命令只留给走审批的 `run_tests`（见 `tools/testrun.py::_detect`）。
+探测本身也用 `python -I` 执行：隔离 cwd/PYTHONPATH/用户 site，避免工作区里的
+同名模块（`pytest.py`、`ast.py`）被自动导入执行。
 
 ### 为什么结构化工具而不是让模型拼 shell
 
@@ -368,7 +373,9 @@ Git、依赖、检索都有专用工具。换来三件事：参数无法逃逸�
 > 完整方案与阶段拆解见 [HARNESS.md](HARNESS.md)。
 
 编排层是父图中的一个**独立子图**，默认启用；小任务仍由 runtime 选择
-`direct` 快速路径：
+`direct` 快速路径。入口的 `estimate_parallel_width` 用多文件/列表/显式
+并行词/跨模块动词做廉价宽度先验，宽度 ≤1 直接走 direct（仍可在 explore
+步委派只读子智能体）：
 
 ```
 START ─ route_entry ─┬─ direct → planner → act ...
@@ -387,19 +394,30 @@ START ─ route_entry ─┬─ direct → planner → act ...
 - `orchestrator/scheduler.py`：只负责节点装配（`make_scheduler_node`）。
   运行态在 `scheduler_run.py`：事件驱动 DAG（ready 堆 +
   `asyncio.wait(FIRST_COMPLETED)`），完成即解锁依赖、失败立即短路；
-  `checkpoint_every` 到达边界时 drain 在飞任务再返回，交给
-  `steering_dispatch` 消费 pause/add/replan/cancel。任务图上的纯判断
+  完成边界只检查 steering，不停止派发；只有待消费指令（pause/add/replan/
+  cancel）、deadline 或预算耗尽才 drain 在飞任务并返回，交给
+  `steering_dispatch` 消费。stage barrier 只约束 implement（document_pipeline
+  保留全角色 barrier），只读任务按 `depends_on` 提前启动；波次 gate 在后台
+  运行，只阻塞下一波 implement，边界同时写软 checkpoint 供崩溃恢复。
+  任务图上的纯判断
   （依赖是否满足、重试上下文、失败兜底结果）在 `scheduler_plan.py`，
   与运行态解耦 —— 这也是 `scheduler ⇄ scheduler_run` 那条模块级环被拆掉的方式；
 - `orchestrator/merge.py`：implement 补丁串行合并（check → 解析路径 → 留快照 →
-  apply），统一由 `merge.py` 实现；
+  apply），统一由 `merge.py` 实现；增量模式按连通分量流水线推进，补丁
+  `--check` 并行、分量快照一次批量读；
 - `orchestrator/artifacts.py`：fan-in 完整结果落 `.agent/artifacts/`；
   `worker_brief` 给 planner/act，`orchestration_handoff` 保留结构化字段与
-  artifact 路径，主 agent 可按需回读；
+  artifact 路径，主 agent 可按需回读；每个结果带 `[已验证]`/`[仅摘要]`
+  来源标记，只有宿主校验过的引用/合并/验证才算已验证；大工具结果与
+  fan-in 长结果只回灌摘要 + artifact，最终答复做确定性 grounding；
+  `handoff` 能完整映射时 planner 直接
+  产出计划，跳过二次规划 LLM，映射不完整才回退；
 - `orchestrator/scheduling.py` / `merge_queue.py`：限流退避、token 预算与
   补丁合并队列从 scheduler 主循环中拆出，便于单测；
 - `platform/concurrency.py`：worker / 工具 / WSL / LLM 共享的资源池；LLM 按
   provider + 全局双层限流，并根据成功/429 做 AIMD；
+- `platform/blocking.py`：宿主/WSL 阻塞调用使用独立有界线程池，避免等待
+  WSL 槽位的线程占满事件循环默认 executor；
 - 预算：硬切片按“任务显式预算 > 角色总预算 > 派发预留”选取，并随
   `max_tokens` 下传；
   `estimate_recursion_limit` 按总完成数（含重试）与 document 边界估算，
@@ -552,6 +570,13 @@ A1 上传/列表/搜索自测
   `agent steer` 进程互相覆盖。
 - SQLite checkpoint 使用 WAL + `busy_timeout`；多个进程共享同一文件时
   写冲突会等待而不是立刻失败。
+- 跨进程 resume 时，runtime 从 checkpoint 恢复 `plan`/`plan_kinds`/`step_idx`/
+  `last_verification` 与未应答的 `tool_calls`（补 `step_open`）；总时限用
+  `run_deadline_at`（墙钟）重新换算，避免进程重启后 `run_deadline_s` 静默失效。
+- 审批/暂停挂起时长**不计入**总时限：resume 时按同进程 monotonic 或 checkpoint
+  `ts` 计算挂起时长并顺延 `run_deadline_at`，结果通过 `Command.update` 写回。
+- 运行异常/取消/客户端断开时，先 `sandbox.cancel_active()` 终止在飞工具，
+  再释放工作区单写者锁，避免旧工具线程与新 run 并发写同一工作区。
 - 已知边界：资源上限是**单进程**的；多个 `agent` 进程各自有独立池。
   跨进程只共享 LLM 冷却/AIMD 与工作区互斥，不共享 WSL 并发额度。
   **运维建议**：同时开多个终端会话时，按总预算调低
@@ -569,6 +594,9 @@ A1 上传/列表/搜索自测
   **不套用该上限**（由调用方显式传入），否则会破坏协议。
 - scheduler 的自适应并发/退避状态写入 `OrchestratorState`，跨
   checkpoint 边界保留（墙钟时间戳，进程重启后仍可用）。
+- `SandboxFs.write_many` 采用两阶段提交：先全部写临时文件，再统一 `replace`；
+  任一失败会逆序恢复已替换的目标。`file_move` 删源失败时也会回滚目标，
+  因此 `ok=False` 真正代表“没有留下半批改动”。
 
 ## 10. 多用户、公网与不可信仓库
 
@@ -604,6 +632,8 @@ A1 上传/列表/搜索自测
 - 每条记录带 `prev_hash`/`hash`，链跨轮转连续；`agent audit --verify`
   可检测本地篡改。
 - 审计/工具日志写盘前脱敏；工具日志的 content/artifact 也会 redact。
+- 收尾阶段的 `audit.flush` 失败同样转成 `RunFailed`，不把异常裸抛给前端；
+  flush 位于首个收尾事件之前，因此不会出现“半截成功 + 失败”的重复事件。
 - 哈希链不是防篡改存储：拥有主机权限的人仍可重写整条链；高保证场景需要
   外部 WORM/远程日志。
 

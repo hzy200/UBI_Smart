@@ -19,6 +19,6 @@ test('folders switch icon when expanded and guides follow depth', () => {
   assert.deepEqual(treeGuides(0), []);
   assert.deepEqual(
     treeGuides(2).map((row) => row._style),
-    ['left:14px', 'left:28px'],
+    [{ left: '14px' }, { left: '28px' }],
   );
 });

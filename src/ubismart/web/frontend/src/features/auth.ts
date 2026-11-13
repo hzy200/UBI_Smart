@@ -7,6 +7,7 @@ import {
   clearGetCache,
   clearStoredToken,
   getToken,
+  readJson,
   restoreDesktopToken,
   setToken,
 } from '../api/http';
@@ -196,13 +197,33 @@ export const authMixin = {
       }
       this.loginPassword = '';
       this.loginError = '';
+      // 未登录阶段拉取会话等请求会失败；登录成功后必须清掉旧横幅。
+      this.dismissError();
+      this.currentUser = null;
       await this.bootstrap();
     } catch (err) {
       this.loginError = `登录失败：${String(err)}`;
     }
   },
 
-  async loadSessions() {
+  async loadMe() {
+    if (
+      this.authMode !== 'local-session'
+      && this.authMode !== 'bff-cookie'
+    ) return;
+    try {
+      const data = await readJson(
+        await authFetch('/api/me'),
+        '读取账号信息失败',
+      );
+      this.currentUser = data && data.user ? data.user : null;
+    } catch (err) {
+      // 账号信息是增强项，不能阻塞主界面。
+      this.currentUser = null;
+    }
+  },
+
+  async loadAuthSessions() {
     if (this.authMode !== 'local-session') return;
     this.authSessionsLoading = true;
     this.authSessionsError = '';
@@ -230,7 +251,7 @@ export const authMixin = {
           count: Number(data.revoked || 0),
         }),
       );
-      await this.loadSessions();
+      await this.loadAuthSessions();
     } catch (err) {
       this.authSessionsError = String(err);
     }
@@ -310,6 +331,7 @@ export const authMixin = {
     clearGetCache();
     void clearHistoryCache();
     this.tokenInput = '';
+    this.currentUser = null;
     this.clearAllDrafts();
     this.resetSessionViews();
     this._boundProjectId = '';

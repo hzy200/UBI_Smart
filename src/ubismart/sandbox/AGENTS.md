@@ -16,6 +16,9 @@
 
 - `policy.py` 的分级表与 `DANGER_PATTERNS`：改它就是改安全边界。
   新增白名单词前先想清楚它能不能被用来拼出危险命令。
+- **命令名只读 ≠ 参数只读**：`sort -o`、`tree -o`、`yq -i`、`uniq IN OUT`、
+  `xxd IN OUT`、`date -s` 以及 sed 的组合短选项（`-ni`/`-ri`/`-Ei`/`-i.bak`）
+  都必须按 MUTATE 处理；新增 READ_ONLY_COMMANDS 时要同时检查它的写选项。
 - 无法解析的一律降级为 L2（`_classify` 的兜底）。**不要改成"解析失败就放行"**。
 - `cp` / `ln` / `mv` 刻意**不**自动放行：它们能绕过文件工具的精确替换、diff 与写前备份。
 - 路径校验是**双重**的：词法归一化（`pathguard`）+ 沙箱内 `realpath`（`fs`），

@@ -383,6 +383,228 @@ def _tokens(segment: str) -> list[str]:
     return words[idx:]
 
 
+# --------------------------------------------------------------------------
+# 只读命令的「参数写文件」守卫
+#
+# 命令名只读不代表参数只读：sort -o、tree -o、yq -i、uniq IN OUT、
+# xxd IN OUT、date -s 都会写文件或改系统状态。与 `>` 重定向同级按
+# MUTATE 处理（fail-closed），不能留在 L0 被自动放行 —— 否则写模式下
+# 既没有审批，也不会置 dirty/清读缓存/跑验证。
+# --------------------------------------------------------------------------
+
+def _scan_write_option(
+    words: list[str],
+    *,
+    value_letters: frozenset[str],
+    write_letters: frozenset[str],
+    write_long: frozenset[str],
+) -> str:
+    """扫描选项区，返回命中的写选项；没有则返回空串。
+
+    - `--` 之后全是位置参数；
+    - 长选项支持 `--opt` 与 `--opt=value`；
+    - 短选项簇逐字符展开。带值字母之后的剩余字符（或下一个 token）是该
+      选项的值，不能被误当成写选项：`sed -ne 's/a/b/p'` 里的 `i` 是脚本。
+    """
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            break
+        if word.startswith("--") and len(word) > 2:
+            name = word.split("=", 1)[0]
+            if name in write_long:
+                return name
+            index += 1
+            continue
+        if word.startswith("-") and len(word) > 1:
+            cluster = word[1:]
+            for position, letter in enumerate(cluster):
+                # 先判写：`-o` 既可能是普通选项也可能是带值选项，
+                # 写优先才能 fail-closed。
+                if letter in write_letters:
+                    return f"-{letter}"
+                if letter in value_letters:
+                    if position == len(cluster) - 1:
+                        index += 1
+                    break
+        index += 1
+    return ""
+
+
+def _positional_operands(
+    words: list[str],
+    *,
+    value_letters: frozenset[str] = frozenset(),
+    value_long: frozenset[str] = frozenset(),
+) -> list[str]:
+    """返回位置参数（跳过选项及其取值）。"""
+    operands: list[str] = []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            operands.extend(words[index + 1 :])
+            break
+        if word.startswith("--") and len(word) > 2:
+            name = word.split("=", 1)[0]
+            if "=" not in word and name in value_long:
+                index += 1
+        elif word.startswith("-") and len(word) > 1:
+            cluster = word[1:]
+            for position, letter in enumerate(cluster):
+                if letter in value_letters:
+                    if position == len(cluster) - 1:
+                        index += 1
+                    break
+        else:
+            operands.append(word)
+        index += 1
+    return operands
+
+
+def _write_option_guard(
+    words: list[str],
+    segment: str,
+    *,
+    value_letters: frozenset[str],
+    write_letters: frozenset[str],
+    write_long: frozenset[str],
+    description: str,
+) -> Verdict | None:
+    hit = _scan_write_option(
+        words,
+        value_letters=value_letters,
+        write_letters=write_letters,
+        write_long=write_long,
+    )
+    if not hit:
+        return None
+    return Verdict(
+        CommandLevel.MUTATE,
+        f"{description}（{hit}）会写入文件，需要人工确认",
+        segment,
+    )
+
+
+def _guard_sort(words: list[str], segment: str) -> Verdict | None:
+    return _write_option_guard(
+        words,
+        segment,
+        value_letters=frozenset("kStT"),
+        write_letters=frozenset("o"),
+        write_long=frozenset({"--output"}),
+        description="sort 的输出选项",
+    )
+
+
+def _guard_tree(words: list[str], segment: str) -> Verdict | None:
+    return _write_option_guard(
+        words,
+        segment,
+        value_letters=frozenset("LPI"),
+        write_letters=frozenset("o"),
+        write_long=frozenset({"--output"}),
+        description="tree 的输出选项",
+    )
+
+
+def _guard_yq(words: list[str], segment: str) -> Verdict | None:
+    return _write_option_guard(
+        words,
+        segment,
+        value_letters=frozenset("o"),
+        write_letters=frozenset("i"),
+        write_long=frozenset({"--inplace", "--in-place"}),
+        description="yq 的原地写入选项",
+    )
+
+
+def _guard_date(words: list[str], segment: str) -> Verdict | None:
+    return _write_option_guard(
+        words,
+        segment,
+        value_letters=frozenset("dfrI"),
+        write_letters=frozenset("s"),
+        write_long=frozenset({"--set"}),
+        description="date 的设置选项",
+    )
+
+
+def _guard_uniq(words: list[str], segment: str) -> Verdict | None:
+    operands = _positional_operands(
+        words,
+        value_letters=frozenset("fsw"),
+        value_long=frozenset(
+            {"--skip-fields", "--skip-chars", "--check-chars"}
+        ),
+    )
+    if len(operands) >= 2 and operands[1] != "-":
+        return Verdict(
+            CommandLevel.MUTATE,
+            "uniq 的第二个路径参数会写入文件，需要人工确认",
+            segment,
+        )
+    return None
+
+
+def _guard_xxd(words: list[str], segment: str) -> Verdict | None:
+    operands = _positional_operands(
+        words, value_letters=frozenset("clsgon")
+    )
+    if len(operands) >= 2 and operands[1] != "-":
+        return Verdict(
+            CommandLevel.MUTATE,
+            "xxd 的第二个路径参数会写入文件，需要人工确认",
+            segment,
+        )
+    return None
+
+
+def _guard_hostname(words: list[str], segment: str) -> Verdict | None:
+    operands = _positional_operands(
+        words,
+        value_letters=frozenset("F"),
+        value_long=frozenset({"--file"}),
+    )
+    hit = _scan_write_option(
+        words,
+        value_letters=frozenset("F"),
+        write_letters=frozenset("F"),
+        write_long=frozenset({"--file"}),
+    )
+    if hit or operands:
+        return Verdict(
+            CommandLevel.MUTATE,
+            "hostname 的非查询形式会修改主机名，需要人工确认",
+            segment,
+        )
+    return None
+
+
+def _guard_file(words: list[str], segment: str) -> Verdict | None:
+    return _write_option_guard(
+        words,
+        segment,
+        value_letters=frozenset(),
+        write_letters=frozenset("C"),
+        write_long=frozenset({"--compile"}),
+        description="file 的编译选项",
+    )
+
+
+_READ_SIDE_EFFECT_GUARDS = {
+    "sort": _guard_sort,
+    "tree": _guard_tree,
+    "yq": _guard_yq,
+    "date": _guard_date,
+    "uniq": _guard_uniq,
+    "xxd": _guard_xxd,
+    "hostname": _guard_hostname,
+    "file": _guard_file,
+}
+
+
 def _classify_segment(segment: str, _depth: int = 0) -> Verdict:
     words = _tokens(segment)
     if not words:
@@ -403,6 +625,11 @@ def _classify_segment(segment: str, _depth: int = 0) -> Verdict:
         )
 
     if name in READ_ONLY_COMMANDS:
+        guard = _READ_SIDE_EFFECT_GUARDS.get(name)
+        if guard is not None:
+            verdict = guard(words, segment)
+            if verdict is not None:
+                return verdict
         return Verdict(CommandLevel.READ, f"{name} 属于只读命令", segment)
     if name in LOW_WRITE_COMMANDS:
         return _classify_low_write(name, words, segment)
@@ -427,9 +654,21 @@ def _classify_low_write(
 ) -> Verdict:
     if name != "sed":
         return Verdict(CommandLevel.LOW_WRITE, f"{name} 属于低风险写命令", segment)
-    in_place = any(w.startswith(("-i", "--in-place")) for w in words[1:])
-    if in_place:
-        return Verdict(CommandLevel.MUTATE, "sed -i 会原地改写文件", segment)
+    # 组合短选项也必须识别：`sed -ri` / `-ni` / `-Ei` / `-i.bak` 都会原地写。
+    # `-e/-f/-l` 带值，它们后面的内容可能是脚本或文件名（如 `-e '-i'`），
+    # 不能被当成选项。
+    hit = _scan_write_option(
+        words,
+        value_letters=frozenset("efl"),
+        write_letters=frozenset("i"),
+        write_long=frozenset({"--in-place"}),
+    )
+    if hit:
+        return Verdict(
+            CommandLevel.MUTATE,
+            f"sed 的 {hit} 会原地改写文件",
+            segment,
+        )
     # 不带 -i 的 sed 只写 stdout；输出重定向已在 classify() 单独拦截。
     # 早先一律按 LOW_WRITE 处理，导致 `sed -n '1,5p' file` 这种纯读
     # 也会置 dirty，探索步被误拉去跑全量测试。
@@ -770,7 +1009,17 @@ def _mask_quoted(command: str) -> str:
 _FIND_COMMANDS = frozenset({"find", "fd"})
 # 这些动作会在工作区里外执行/删除文件，只读命令名兜不住
 _FIND_EXEC_FLAGS = frozenset(
-    {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
+    {
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+        "-fls",
+    }
 )
 # 设备/伪文件不是文件系统数据，读写无副作用
 _SAFE_EXTERNAL_PATHS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
@@ -863,6 +1112,26 @@ def _escalate_auto_command(
             return Verdict(
                 CommandLevel.DANGER,
                 f"{name} 的 -exec/-delete 会执行任意命令或删除文件，需要人工确认",
+                segment,
+            )
+        # `rg --pre` 会在检索前执行任意命令；`sort --compress-program`
+        # 同理。只读命令名兜不住这种“参数即执行”的形态。
+        if name == "rg" and any(
+            w == "--pre" or w.startswith("--pre=") for w in words[1:]
+        ):
+            return Verdict(
+                CommandLevel.DANGER,
+                "rg --pre 会执行任意命令，需要人工确认",
+                segment,
+            )
+        if name == "sort" and any(
+            w == "--compress-program"
+            or w.startswith("--compress-program=")
+            for w in words[1:]
+        ):
+            return Verdict(
+                CommandLevel.DANGER,
+                "sort --compress-program 会执行任意命令，需要人工确认",
                 segment,
             )
         # `git add -A` / `git add .` 会隐式把 .agent/ 纳入索引 ——

@@ -10,9 +10,9 @@ import { fuzzyScore, parseCommandQuery } from '../ui/search';
 const LAYOUT_KEY = 'codingagent.layout';
 const ACTIVITY_WIDTH = 52;
 const MIN_SIDEBAR = 220;
-const MAX_SIDEBAR = 460;
+const MAX_SIDEBAR = 640;
 const MIN_INSPECTOR = 260;
-const MAX_INSPECTOR = 560;
+const MAX_INSPECTOR = 820;
 const MIN_SPLIT = 320;
 const MAX_SPLIT = 760;
 
@@ -83,9 +83,16 @@ export const layoutMixin = {
   },
 
   get layoutStyle() {
+    // 必须返回对象：CSP 的 style-src 不含 unsafe-inline 时，
+    // Alpine 以 style 属性（字符串）写入的声明会被浏览器丢弃；
+    // 对象形式走 CSSOM setProperty，不触发内联样式限制。
     const sidebar = this.sidebarCollapsed ? 0 : this.sidebarWidth;
     const inspector = this.inspectorCollapsed ? 0 : this.inspectorWidth;
-    return `--sidebar-width: ${sidebar}px; --inspector-width: ${inspector}px; --split-width: ${this.splitWidth}px;`;
+    return {
+      '--sidebar-width': `${sidebar}px`,
+      '--inspector-width': `${inspector}px`,
+      '--split-width': `${this.splitWidth}px`,
+    };
   },
 
   focusPaneMain() {
@@ -107,41 +114,141 @@ export const layoutMixin = {
   },
 
   startResize(side: string, event: Event) {
+    if (this._resizing) return;
     const pointer = event as PointerEvent;
+    if (pointer.button !== undefined && pointer.button !== 0) return;
     pointer.preventDefault();
     this._resizing = side;
+    this._resizeMoved = false;
+    if (side === 'split') {
+      // 中间分栏的可视宽度被 CSS 限制在主区宽度的 70% 以内。
+      // 先把状态对齐到可视上限，否则拖动前段只是在消耗隐藏的超出量，
+      // 看上去就像“拖不动”。
+      this.splitWidth = clamp(this.splitWidth, MIN_SPLIT, this.splitMax());
+    }
     document.body.classList.add('is-resizing');
-    const move = (moveEvent: PointerEvent) => this.onResize(moveEvent);
+    const move = (moveEvent: Event) => this.onResize(moveEvent as PointerEvent);
     const stop = () => {
       this._resizing = '';
       document.body.classList.remove('is-resizing');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', stop);
       this.saveLayout();
     };
+    // Pointer Events 与鼠标事件双保险：部分 WebView/输入设备只稳定派发其中一套。
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', stop, { once: true });
+    window.addEventListener('pointercancel', stop, { once: true });
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', stop, { once: true });
+  },
+
+  paneMax(kind: 'sidebar' | 'inspector') {
+    // 大屏允许更宽的侧栏，同时给主区保留至少一半宽度。
+    const ratio = kind === 'sidebar' ? 0.42 : 0.5;
+    const base = kind === 'sidebar' ? MAX_SIDEBAR : MAX_INSPECTOR;
+    const floor = kind === 'sidebar' ? MIN_SIDEBAR : MIN_INSPECTOR;
+    return Math.min(base, Math.max(floor, window.innerWidth * ratio));
+  },
+
+  splitMax() {
+    // 与 .split-pane 的 CSS 上限保持一致：70% 是主区宽度的比例，
+    // 不是主区右边界坐标；用坐标会算得偏大，导致前段拖动“没反应”。
+    const main = document.querySelector('.main') as HTMLElement | null;
+    const width = main ? main.getBoundingClientRect().width : window.innerWidth;
+    return Math.min(MAX_SPLIT, width * 0.7);
   },
 
   onResize(event: PointerEvent) {
+    const previous = {
+      sidebar: this.sidebarWidth,
+      inspector: this.inspectorWidth,
+      split: this.splitWidth,
+    }[this._resizing as 'sidebar' | 'inspector' | 'split'];
     if (this._resizing === 'sidebar') {
       this.sidebarWidth = clamp(
         event.clientX - ACTIVITY_WIDTH,
         MIN_SIDEBAR,
-        MAX_SIDEBAR,
+        this.paneMax('sidebar'),
       );
     } else if (this._resizing === 'inspector') {
       this.inspectorWidth = clamp(
         window.innerWidth - event.clientX,
         MIN_INSPECTOR,
-        MAX_INSPECTOR,
+        this.paneMax('inspector'),
       );
     } else if (this._resizing === 'split') {
       const main = document.querySelector('.main') as HTMLElement | null;
-      const right = main ? main.getBoundingClientRect().right : window.innerWidth;
-      const max = Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, right * 0.7));
-      this.splitWidth = clamp(right - event.clientX, MIN_SPLIT, max);
+      const right = main
+        ? main.getBoundingClientRect().right
+        : window.innerWidth;
+      this.splitWidth = clamp(
+        right - event.clientX,
+        MIN_SPLIT,
+        this.splitMax(),
+      );
     }
+    if (previous !== undefined) {
+      const current = {
+        sidebar: this.sidebarWidth,
+        inspector: this.inspectorWidth,
+        split: this.splitWidth,
+      }[this._resizing as 'sidebar' | 'inspector' | 'split'];
+      if (Math.abs(current - previous) > 0.5) this._resizeMoved = true;
+    }
+  },
+
+  resetPaneWidth(side: string) {
+    if (side === 'sidebar') this.sidebarWidth = 280;
+    else if (side === 'inspector') this.inspectorWidth = 340;
+    else if (side === 'split') this.splitWidth = 480;
+    this.saveLayout();
+  },
+
+  onSplitterDblClick(event: Event) {
+    // 用户点一下聚焦、紧接着再按住拖动时，浏览器可能把第二次按下算作
+    // 双击的第二次点击。只要本次按下有实际位移，就不能当作双击重置。
+    if (this._resizeMoved) {
+      this._resizeMoved = false;
+      event.preventDefault();
+      return;
+    }
+    const side = (event.currentTarget as HTMLElement).dataset.side || '';
+    this.resetPaneWidth(side);
+    event.preventDefault();
+  },
+
+  onSplitterKeydown(event: KeyboardEvent) {
+    const side = (event.currentTarget as HTMLElement).dataset.side || '';
+    const step = event.shiftKey ? 48 : 16;
+    const delta = event.key === 'ArrowLeft'
+      ? -step
+      : event.key === 'ArrowRight' ? step : 0;
+    if (!delta) return;
+    event.preventDefault();
+    if (side === 'sidebar') {
+      this.sidebarWidth = clamp(
+        this.sidebarWidth + delta,
+        MIN_SIDEBAR,
+        this.paneMax('sidebar'),
+      );
+    } else if (side === 'inspector') {
+      this.inspectorWidth = clamp(
+        this.inspectorWidth - delta,
+        MIN_INSPECTOR,
+        this.paneMax('inspector'),
+      );
+    } else if (side === 'split') {
+      this.splitWidth = clamp(
+        this.splitWidth - delta,
+        MIN_SPLIT,
+        this.splitMax(),
+      );
+    }
+    this.saveLayout();
   },
 
   applyViewClasses() {

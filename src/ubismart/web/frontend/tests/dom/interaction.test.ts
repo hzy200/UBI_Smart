@@ -460,6 +460,27 @@ test('jsdom 交互：会话、文件树、Problems、流式、审批与布局', 
       );
     });
 
+    await t.test('TaskBlocked 更新任务面板并记录原因', async () => {
+      data.handleEvent({
+        type: 'task_graph_created',
+        tasks: [{ id: 't1', role: 'explore', goal: '定位' }],
+      });
+      data.handleEvent({
+        type: 'task_blocked',
+        task_id: 't1',
+        role: 'explore',
+        reason: '依赖失败',
+      });
+      const task = data.tasks.find((item) => item.id === 't1');
+      assert.ok(task);
+      assert.equal(task.status, 'blocked');
+      assert.equal(task._status, 'blocked');
+      assert.equal(task._cls, 'task-blocked');
+      assert.equal(task.blocked_reason, '依赖失败');
+      assert.equal(data.tasksDirty, true);
+      data.tasks = [];
+    });
+
     await t.test('主题设置应用高对比度/强调色/代码排版', async () => {
       data.contrast = 'high';
       data.accent = 'violet';

@@ -273,6 +273,36 @@ def test_verify_only_final_can_be_disabled() -> None:
     assert sandbox.runs >= 1
 
 
+def test_verification_timeout_is_an_error_not_a_failed_test() -> None:
+    """测试命令超时不是断言失败；应走 error 收尾而不是 repair。"""
+    sandbox = _ScriptedSandbox(
+        [
+            ExecResult(
+                command="python3 -m pytest -q",
+                exit_code=124,
+                stdout="",
+                stderr="",
+                duration_ms=1,
+                timed_out=True,
+            )
+        ]
+    )
+
+    out = make_verify_node(sandbox)(  # type: ignore[arg-type]
+        {
+            "dirty": True,
+            "plan": ["实现"],
+            "plan_kinds": ["implement"],
+            "step_idx": 0,
+        },
+        None,
+    )
+
+    assert out["verification"]["status"] == "error"
+    assert out["verification"]["timed_out"] is True
+    assert out["verification"]["issues"] == []
+
+
 # ---------------- 失败签名、停滞检测与测试选择 ----------------
 
 _PROBE = "HAS pytest\nDIR tests\nHAS python\n"

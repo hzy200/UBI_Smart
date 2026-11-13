@@ -1,0 +1,144 @@
+"""最终答复的确定性证据检查。
+
+不调用模型：从本轮工具调用/结果、worker handoff、用户原话与 stale_paths
+收集“见过的路径/任务”，再检查答复里的 `path:line` 与任务引用。
+找不到证据的引用只在末尾追加“未验证”提示，不删改模型原文。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from langchain_core.messages import ToolMessage
+
+from ubismart.protocol.messages import text_of
+
+_FILE_REF_RE = re.compile(
+    r"(?<![\w/.-])"
+    r"((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|java|kt|"
+    r"c|h|cpp|hpp|md|json|toml|yaml|yml|sh))"
+    r"(?::(\d+))?"
+)
+_TEST_REF_RE = re.compile(r"([\w./-]+\.py)::([\w\[\]{},.:-]+)")
+_TASK_REF_RE = re.compile(
+    r"(?:任务|task)\s*[`\"']?([A-Za-z][A-Za-z0-9_-]{0,40})"
+)
+_URL_RE = re.compile(r"https?://\S+")
+_ALREADY_NOTED = "未验证引用："
+_MAX_REPORTED = 5
+
+
+def _normalize_path(value: Any) -> str:
+    text = str(value or "").strip().strip("`\"'()[]{}，。；;,")
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.split(":", 1)[0] if ":" in text and not text.startswith("/") else text
+    return text.rstrip("/")
+
+
+def _add_path(paths: set[str], value: Any) -> None:
+    text = _normalize_path(value)
+    if text:
+        paths.add(text)
+
+
+def collect_evidence(state: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """返回 `(见过的路径, 知道的 task id)`。"""
+    paths: set[str] = set()
+    tasks: set[str] = set()
+    for message in state.get("messages") or []:
+        for call in getattr(message, "tool_calls", None) or []:
+            args = call.get("args") or {}
+            for key in ("path", "file", "target"):
+                _add_path(paths, args.get(key))
+        if isinstance(message, ToolMessage):
+            content = text_of(message)
+            for match in _FILE_REF_RE.finditer(content):
+                _add_path(paths, match.group(1))
+            for match in _TEST_REF_RE.finditer(content):
+                _add_path(paths, match.group(1))
+    # 用户原话里点名的路径不算“幻觉”。
+    for message in state.get("messages") or []:
+        if getattr(message, "type", "") == "human":
+            for match in _FILE_REF_RE.finditer(text_of(message)):
+                _add_path(paths, match.group(1))
+    handoff = state.get("orchestration_handoff") or {}
+    for task in handoff.get("tasks") or []:
+        if not isinstance(task, dict):
+            continue
+        task_id = str(task.get("task_id") or "").strip()
+        if task_id:
+            tasks.add(task_id)
+        for path in task.get("files") or []:
+            _add_path(paths, path)
+        for source in task.get("sources") or []:
+            if isinstance(source, dict):
+                _add_path(paths, source.get("path"))
+    for path in state.get("stale_paths") or []:
+        _add_path(paths, path)
+    return paths, tasks
+
+
+def _covered(path: str, evidence: set[str]) -> bool:
+    if path in evidence:
+        return True
+    return any(
+        item.endswith("/" + path) or path.endswith("/" + item)
+        for item in evidence
+    )
+
+
+def check_answer(
+    answer: str, state: dict[str, Any]
+) -> list[str]:
+    """返回答复中找不到证据的路径/任务引用（去重、限量）。"""
+    text = _URL_RE.sub("", str(answer or ""))
+    paths, tasks = collect_evidence(state)
+    unverified: list[str] = []
+    seen: set[str] = set()
+
+    def _push(value: str) -> None:
+        if value in seen:
+            return
+        seen.add(value)
+        unverified.append(value)
+
+    for match in _FILE_REF_RE.finditer(text):
+        # `tests/a.py::test_x` 交给下面的 test 正则处理，避免重复报告。
+        if text[match.end() : match.end() + 2] == "::":
+            continue
+        raw = _normalize_path(match.group(1))
+        if raw and not _covered(raw, paths):
+            _push(match.group(0).strip())
+    for match in _TEST_REF_RE.finditer(text):
+        raw = _normalize_path(match.group(1))
+        if raw and not _covered(raw, paths):
+            _push(match.group(0).strip())
+    if tasks:
+        for match in _TASK_REF_RE.finditer(text):
+            task_id = str(match.group(1)).strip()
+            # 只报告像任务 id 的引用，避免把 “task manager” 之类误判。
+            if (
+                task_id
+                and task_id not in tasks
+                and any(char.isdigit() for char in task_id)
+            ):
+                _push(f"任务 {task_id}")
+    return unverified[:_MAX_REPORTED]
+
+
+def grounding_note(answer: str, state: dict[str, Any]) -> str:
+    """生成确定性的“未验证引用”提示；没有问题时返回空串。"""
+    if not str(answer or "").strip() or _ALREADY_NOTED in str(answer):
+        return ""
+    unverified = check_answer(answer, state)
+    if not unverified:
+        return ""
+    shown = "、".join(unverified)
+    return (
+        f"\n\n未验证引用：{shown}。"
+        "这些路径/任务未在本轮工具结果或编排交接中找到证据，"
+        "请以实际代码为准。"
+    )

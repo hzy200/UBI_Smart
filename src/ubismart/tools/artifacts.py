@@ -32,6 +32,9 @@ class ToolArtifact(BaseModel):
     decision: str = "auto"
     # 工具调用耗时（宿主侧测量，所有工具统一）。
     duration_ms: int | None = None
+    # 批量/多步操作部分成功（或回滚失败）：ok=False 但仍可能改过工作区，
+    # 消费方必须把它当作 dirty，不能跳过验证。
+    partial: bool = False
 
 
 class ShellArtifact(ToolArtifact):

@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 
 from ubismart.agent_protocol import AgentContext
 from ubismart.audit.logger import audit_files_by_day, read_records_many
+from ubismart.memory.longterm import MemoryError as MemoryStoreError
 from ubismart.memory.sessions import SessionIndex
 from ubismart.servers.agent_server_models import MemoryBody
 from ubismart.servers.agent_server_support import _safe_tenant
@@ -239,7 +240,7 @@ def _register_memory_write(app: FastAPI, deps: StateDeps) -> None:
                     thread_id=internal,
                     scope=body.scope,
                 )
-        except (IndexError, ValueError) as exc:
+        except (IndexError, ValueError, MemoryStoreError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         finally:
             await deps.close_runtime(runtime)

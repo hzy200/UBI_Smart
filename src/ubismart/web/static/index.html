@@ -41,10 +41,12 @@
   </div>
 </div>
 
-<div id="login" x-show="loginVisible" x-cloak>
+<div id="login" x-show="loginVisible" x-cloak
+     @mousedown="startWindowDrag" @dblclick="onHeaderDblClick">
   <div class="login-box">
     <h2>UBISmart</h2>
     <p x-text="loginMessage"></p>
+    <p class="note" x-show="desktopLoginHint" x-text="desktopLoginHint"></p>
     <input type="text" x-model="loginUsername" autocomplete="username"
            placeholder="用户名" x-show="authLocalVisible">
     <input type="password" x-model="loginPassword" autocomplete="current-password"
@@ -83,6 +85,10 @@
 <svg class="icon-sprite" aria-hidden="true" focusable="false">
   <symbol id="i-chat" viewBox="0 0 24 24">
     <path d="M21 12a8 8 0 0 1-8 8H6l-3 3v-5.5A8 8 0 1 1 21 12Z"/>
+  </symbol>
+  <symbol id="i-user" viewBox="0 0 24 24">
+    <circle cx="12" cy="8" r="4"/>
+    <path d="M4 21a8 8 0 0 1 16 0"/>
   </symbol>
   <symbol id="i-files" viewBox="0 0 24 24">
     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/>
@@ -211,13 +217,14 @@
   </symbol>
 </svg>
 
-<header x-show="ready" x-cloak>
+<header x-show="ready" x-cloak
+        @mousedown="startWindowDrag" @dblclick="onHeaderDblClick">
   <button class="icon-btn" @click="toggleSidebar" :aria-label="i18n.header.toggleSidebar"
           :aria-expanded="sidebarExpanded" aria-controls="sidebar-panel"
           :title="i18n.header.toggleSidebarHint">
     <svg class="icon" aria-hidden="true"><use href="#i-panel-left"></use></svg>
   </button>
-  <div class="brand pywebview-drag-region" @dblclick="toggleDesktopMaximize">
+  <div class="brand pywebview-drag-region">
     <span class="brand-mark" aria-hidden="true">
       <svg viewBox="0 0 24 24"><path d="M7 6l5 6-5 6"/><path d="M14 18h4"/></svg>
     </span>
@@ -225,7 +232,12 @@
   </div>
   <span class="meta model" :title="modelLabel" x-text="modelLabel"></span>
   <span class="badge" :class="badgeClasses" x-text="accessLabel"></span>
-  <span class="meta workspace" :title="workspaceLabel">
+  <span class="meta account" x-show="accountLabel" :title="accountTitle">
+    <svg class="icon meta-icon" aria-hidden="true"><use href="#i-user"></use></svg>
+    <span x-text="accountLabel"></span>
+  </span>
+  <span class="meta workspace" :title="workspaceTitle"
+        :aria-label="workspaceTitle">
     <svg class="icon meta-icon" aria-hidden="true"><use href="#i-folder"></use></svg>
     <span class="workspace-path" x-text="workspaceLabel"></span>
   </span>
@@ -234,7 +246,7 @@
     <span x-text="i18n.header.command"></span>
     <kbd>Ctrl Shift P</kbd>
   </button>
-  <span class="spacer pywebview-drag-region" @dblclick="toggleDesktopMaximize"></span>
+  <span class="spacer pywebview-drag-region"></span>
   <div class="header-actions">
     <button class="icon-btn" @click="toggleInspector" :aria-label="i18n.header.toggleInspector"
             :aria-expanded="inspectorExpanded" aria-controls="inspector-panel"
@@ -306,11 +318,13 @@
             :title="i18n.nav.memory" :aria-label="i18n.nav.memory">
       <svg class="icon" aria-hidden="true"><use href="#i-memory"></use></svg>
     </button>
-    <button class="activity-item" :class="viewClasses.library" data-action="view" data-view="library" @click="onAction"
+    <button class="activity-item activity-item-labeled" :class="viewClasses.library" data-action="view" data-view="library" @click="onAction"
             x-show="libraryEnabled"
             :aria-pressed="viewFlags.library"
-            :title="i18n.nav.library" :aria-label="i18n.nav.library">
+            :title="libraryEntryLabel"
+            :aria-label="libraryEntryLabel">
       <svg class="icon" aria-hidden="true"><use href="#i-library"></use></svg>
+      <span class="activity-label" x-text="i18n.library.shortLabel"></span>
     </button>
     <button class="activity-item" :class="viewClasses.audit" data-action="view" data-view="audit" @click="onAction"
             :aria-pressed="viewFlags.audit"
@@ -346,7 +360,28 @@
 
   <div class="sidebar-body">
     <div class="view" x-show="viewFlags.sessions">
-      <div class="session-form">
+      <button class="session-form-toggle" @click="toggleSessionForm"
+              :aria-expanded="sessionFormOpen">
+        <span x-text="sessionFormToggleText"></span>
+        <span class="session-form-toggle-chevron" x-text="sessionFormToggleChevron" aria-hidden="true"></span>
+      </button>
+      <button class="primary session-quick-create" x-show="sessionFormClosed"
+              @click="createSession" :disabled="createSessionDisabled"
+              x-text="i18n.sidebar.createSession"></button>
+      <button class="library-entry" x-show="libraryEnabled"
+              data-action="view" data-view="library" @click="onAction"
+              :title="i18n.library.intro">
+        <span class="library-entry-icon" aria-hidden="true">
+          <svg class="icon" aria-hidden="true"><use href="#i-library"></use></svg>
+        </span>
+        <span class="library-entry-copy">
+          <span class="library-entry-title" x-text="i18n.library.title"></span>
+          <span class="library-entry-hint" x-text="i18n.library.entryHint"></span>
+        </span>
+        <span class="library-entry-count" x-show="libraryTotal"
+              x-text="libraryTotal" aria-hidden="true"></span>
+      </button>
+      <div class="session-form" x-show="sessionFormOpen">
         <div x-show="capabilities.workspace_registry">
           <label x-text="i18n.sidebar.project"></label>
           <div class="row">
@@ -361,6 +396,7 @@
                     :title="i18n.sidebar.localHint" x-text="i18n.sidebar.local"></button>
           </div>
           <div class="note" x-show="noProjects" x-text="i18n.sidebar.noProjects"></div>
+          <div class="note" x-show="projectMessage" x-text="projectMessage"></div>
           <div class="note" x-text="i18n.sidebar.switchProjectNote"></div>
           <div class="note note-ok" x-show="threadId">
             <span x-text="i18n.sidebar.boundLabel"></span><span x-text="workspaceDisplay"></span><span x-text="i18n.sidebar.immutable"></span>
@@ -415,42 +451,48 @@
         <button data-action="session-batch" data-op="clear" @click="onAction">取消</button>
       </div>
       <div class="session-list">
-        <template x-for="s in sessionRows" :key="s.thread_id">
-          <div class="session-entry">
-            <div class="session-group" x-show="s._showGroup"
-                 x-text="s._groupLabel"></div>
-            <div class="session-item" :class="s._cls" data-action="session" data-op="open" :data-id="s.thread_id" @click="onAction">
-              <div class="t">
-                <input type="checkbox" class="session-check" :checked="s._selected"
-                       :aria-label="s._selectTitle"
-                       data-action="session-select" :data-id="s.thread_id" @click.stop="onAction">
-                <span class="session-unread-dot" x-show="s.unread" title="未读"></span>
-                <span class="session-pin" x-show="s.pinned" title="已置顶">★</span>
-                <span x-text="s._title"></span>
-              </div>
-              <div class="session-preview" x-show="s._preview" x-text="s._preview"></div>
-              <div class="session-tags" x-show="s._hasTags">
-                <template x-for="tag in s.tags" :key="tag">
-                  <span class="session-tag" x-text="tag"></span>
-                </template>
-              </div>
-              <div class="m" x-text="s._meta"></div>
-              <div class="session-actions">
-                <button data-action="session" data-op="pin" :data-id="s.thread_id" @click.stop="onAction"
-                        x-text="s._pinLabel"></button>
-                <button data-action="session" data-op="archive" :data-id="s.thread_id" @click.stop="onAction"
-                        x-text="s._archiveLabel"></button>
-                <button data-action="session" data-op="unread" :data-id="s.thread_id" @click.stop="onAction"
-                        x-text="s._unreadLabel"></button>
-                <button data-action="session" data-op="split" :data-id="s.thread_id" @click.stop="onAction">分屏</button>
-                <button data-action="session" data-op="compare" :data-id="s.thread_id" @click.stop="onAction">对比</button>
-                <button data-action="session" data-op="share" :data-id="s.thread_id" @click.stop="onAction">分享</button>
-                <button data-action="session" data-op="tags" :data-id="s.thread_id" @click.stop="onAction">标签</button>
-                <button data-action="session" data-op="rename" :data-id="s.thread_id" @click.stop="onAction">改名</button>
-                <button data-action="session" data-op="export" :data-id="s.thread_id" @click.stop="onAction">导出</button>
-                <button data-action="session" data-op="export-json" :data-id="s.thread_id" @click.stop="onAction" x-text="i18n.sidebar.exportJson"></button>
-                <button class="danger" data-action="session" data-op="delete" :data-id="s.thread_id" @click.stop="onAction">删除</button>
-              </div>
+        <template x-for="g in sessionGroups" :key="g.key">
+          <div class="session-group-block">
+            <div class="session-section-title" x-show="g._heading" x-text="g._heading"></div>
+            <button class="session-folder" data-action="session-group" :data-group="g.key"
+                    @click="onAction" :aria-expanded="g._open">
+              <svg class="icon session-folder-icon" aria-hidden="true"><use :href="g._icon"></use></svg>
+              <span class="session-folder-name" x-text="g._label" :title="g._tooltip"></span>
+              <span class="session-folder-count" x-text="g._count"></span>
+              <span class="session-folder-time" x-text="g._latest"></span>
+              <span class="session-folder-chevron" x-text="g._chevron" aria-hidden="true"></span>
+            </button>
+            <div class="session-children" x-show="g._open">
+              <template x-for="s in g.sessions" :key="s.thread_id">
+                <div class="session-item" :class="s._cls" :title="s._tooltip"
+                     data-action="session" data-op="open" :data-id="s.thread_id" @click="onAction">
+                  <div class="t">
+                    <input type="checkbox" class="session-check" :checked="s._selected"
+                           :aria-label="s._selectTitle"
+                           data-action="session-select" :data-id="s.thread_id" @click.stop="onAction">
+                    <span class="session-unread-dot" x-show="s.unread" title="未读"></span>
+                    <span class="session-pin" x-show="s.pinned" title="已置顶">★</span>
+                    <span class="session-title" x-text="s._title"></span>
+                    <span class="session-time" x-text="s._relative"></span>
+                  </div>
+                  <div class="session-actions">
+                    <button data-action="session" data-op="pin" :data-id="s.thread_id" @click.stop="onAction"
+                            x-text="s._pinLabel"></button>
+                    <button data-action="session" data-op="archive" :data-id="s.thread_id" @click.stop="onAction"
+                            x-text="s._archiveLabel"></button>
+                    <button data-action="session" data-op="unread" :data-id="s.thread_id" @click.stop="onAction"
+                            x-text="s._unreadLabel"></button>
+                    <button data-action="session" data-op="split" :data-id="s.thread_id" @click.stop="onAction">分屏</button>
+                    <button data-action="session" data-op="compare" :data-id="s.thread_id" @click.stop="onAction">对比</button>
+                    <button data-action="session" data-op="share" :data-id="s.thread_id" @click.stop="onAction">分享</button>
+                    <button data-action="session" data-op="tags" :data-id="s.thread_id" @click.stop="onAction">标签</button>
+                    <button data-action="session" data-op="rename" :data-id="s.thread_id" @click.stop="onAction">改名</button>
+                    <button data-action="session" data-op="export" :data-id="s.thread_id" @click.stop="onAction">导出</button>
+                    <button data-action="session" data-op="export-json" :data-id="s.thread_id" @click.stop="onAction" x-text="i18n.sidebar.exportJson"></button>
+                    <button class="danger" data-action="session" data-op="delete" :data-id="s.thread_id" @click.stop="onAction">删除</button>
+                  </div>
+                </div>
+              </template>
             </div>
           </div>
         </template>
@@ -564,6 +606,7 @@
             <span x-show="task._tokens" x-text="task._tokens"></span>
             <span x-show="task._toolCallsText" x-text="task._toolCallsText"></span>
             <span class="note-bad" x-show="task.merge_error" x-text="task.merge_error"></span>
+            <span class="note-bad" x-show="task.blocked_reason" x-text="task.blocked_reason"></span>
           </div>
         </div>
       </template>
@@ -585,6 +628,10 @@
     </div>
 
     <div class="view" x-show="viewFlags.library">
+      <div class="library-intro">
+        <strong x-text="i18n.library.title"></strong>
+        <span x-text="i18n.library.intro"></span>
+      </div>
       <div class="panel-actions">
         <label class="upload-label">
           <span x-text="i18n.library.upload"></span>
@@ -702,7 +749,7 @@
             <button x-show="item._canReindex" data-action="library-reindex" :data-id="item.item_id"
                     @click="onAction" x-text="i18n.library.reindex"></button>
             <button class="danger" x-show="item._canDelete" data-action="library-delete" :data-id="item.item_id"
-                    @click="onAction" x-text="i18n.library.delete"></button>
+                    @click="onAction" x-text="i18n.library.remove"></button>
           </div>
         </div>
       </template>
@@ -766,8 +813,13 @@
 </aside>
 
 <div class="splitter splitter-left" x-show="sidebarVisible"
-     data-side="sidebar" @pointerdown="onStartResize"
-     role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度"></div>
+     data-side="sidebar" @pointerdown="onStartResize" @mousedown="onStartResize"
+     @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
+     tabindex="0"
+     title="拖动调整侧栏宽度；双击重置；←/→ 微调（Shift 加速）"
+     role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度">
+  <span class="splitter-hit" aria-hidden="true"></span>
+</div>
 
   <main class="main" id="main" tabindex="-1">
     <div class="error-banner" role="alert" x-show="uiError">
@@ -1006,7 +1058,8 @@
               x-text="historyMoreLabel"></button>
     </div>
     <div class="transcript" :class="transcriptClassValue" x-ref="transcript" role="log"
-         aria-live="off" :aria-busy="busy" aria-label="对话记录" @scroll="onTranscriptScroll">
+         aria-live="off" :aria-busy="busy" aria-label="对话记录"
+         @scroll="onTranscriptScroll" @wheel.passive="onTranscriptWheel">
       <div class="virtual-spacer" :style="virtualTopStyle"></div>
       <template x-for="m in virtualMessageResults" :key="m.id">
         <div class="msg" :class="m._renderClass" :data-message-id="m.id">
@@ -1014,6 +1067,9 @@
             <span class="msg-badge"
                   :class="m._badgeClass"
                   x-text="m._label"></span>
+            <span class="streaming-dots" x-show="m._streaming" aria-hidden="true">
+              <i></i><i></i><i></i>
+            </span>
             <button class="msg-copy" data-action="message" data-op="copy" :data-id="m.id" @click="onAction"
                     title="复制这条消息">复制</button>
             <button class="msg-copy" x-show="m._isUser"
@@ -1055,7 +1111,7 @@
               <div class="msg-body"
                    :class="m._answerClass"
                    x-html="m.html"></div>
-              <button class="msg-toggle" x-show="m._longAnswer"
+              <button class="msg-toggle" x-show="m._canToggle"
                       data-action="message" data-op="expand" :data-id="m.id" @click="onAction">
                 展开/收起
               </button>
@@ -1135,8 +1191,13 @@
     </div>
 
     <div class="splitter splitter-split" x-show="splitOpen" x-cloak
-         data-side="split" @pointerdown="onStartResize"
-         role="separator" aria-orientation="vertical" aria-label="调整分屏宽度"></div>
+         data-side="split" @pointerdown="onStartResize" @mousedown="onStartResize"
+         @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
+         tabindex="0"
+         title="拖动调整分屏宽度；双击重置；←/→ 微调（Shift 加速）"
+         role="separator" aria-orientation="vertical" aria-label="调整分屏宽度">
+      <span class="splitter-hit" aria-hidden="true"></span>
+    </div>
     <section class="split-pane" :class="splitPaneClass" x-show="splitOpen"
              @pointerdown="focusPaneSplit" @focusin="focusPaneSplit"
              aria-label="会话分屏">
@@ -1197,8 +1258,13 @@
   </main>
 
   <div class="splitter splitter-right" x-show="inspectorVisible"
-       data-side="inspector" @pointerdown="onStartResize"
-       role="separator" aria-orientation="vertical" aria-label="调整检查器宽度"></div>
+       data-side="inspector" @pointerdown="onStartResize" @mousedown="onStartResize"
+       @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
+       tabindex="0"
+       title="拖动调整检查器宽度；双击重置；←/→ 微调（Shift 加速）"
+       role="separator" aria-orientation="vertical" aria-label="调整检查器宽度">
+    <span class="splitter-hit" aria-hidden="true"></span>
+  </div>
 <section class="inspector" id="inspector-panel" x-show="inspectorVisible">
   <div class="inspector-head">
     <div class="tabs" role="tablist" aria-label="检查器标签">
@@ -1341,7 +1407,7 @@
       <button @click="rejectAll" x-text="i18n.approval.rejectAll"></button>
     </div>
     <div class="approval-actions" x-show="fourEyesApproval">
-      <button class="primary" @click="resumeApprovals()">刷新并继续</button>
+      <button class="primary" @click="resumeApprovals">刷新并继续</button>
     </div>
     <div class="note" x-text="approvalPosition"></div>
   </div>
@@ -1451,7 +1517,7 @@
             <button @click="resetLayout" x-text="i18n.settings.resetLayout"></button>
           </div>
           <label>
-            <input type="checkbox" :checked="showReasoning" @change="toggleReasoning" style="width:auto">
+            <input type="checkbox" :checked="showReasoning" @change="toggleReasoning">
             <span x-text="i18n.settings.showReasoning"></span>
           </label>
         </section>
@@ -1478,7 +1544,7 @@
                   <span x-text="p.model"></span>
                   <span class="note" x-text="p.base_url"></span>
                   <button data-action="profile" data-op="edit" :data-name="p.name" @click="onAction" x-text="i18n.settings.edit"></button>
-                  <button class="danger" data-action="profile" data-op="delete" :data-name="p.name" @click="onAction" x-text="i18n.settings.delete"></button>
+                  <button class="danger" data-action="profile" data-op="delete" :data-name="p.name" @click="onAction" x-text="i18n.settings.remove"></button>
                 </div>
               </div>
             </template>
@@ -1576,11 +1642,11 @@
           <h4 x-text="i18n.settings.budgetNotify"></h4>
           <div class="note" x-text="limitsText"></div>
           <label>
-            <input type="checkbox" :checked="notifyEnabled" @change="toggleNotify" style="width:auto">
+            <input type="checkbox" :checked="notifyEnabled" @change="toggleNotify">
             <span x-text="i18n.settings.notifyHint"></span>
           </label>
           <label>
-            <input type="checkbox" :checked="errorReportingEnabled" @change="toggleErrorReporting" style="width:auto">
+            <input type="checkbox" :checked="errorReportingEnabled" @change="toggleErrorReporting">
             <span x-text="i18n.settings.errorReporting"></span>
           </label>
           <div class="panel-actions">
@@ -1608,7 +1674,7 @@
           <div x-show="authLocalVisible">
             <h4 x-text="i18n.settings.sessions"></h4>
             <div class="panel-actions">
-              <button @click="loadSessions" :disabled="authSessionsLoading"
+              <button @click="loadAuthSessions" :disabled="authSessionsLoading"
                       x-text="i18n.settings.loadSessions"></button>
               <button class="danger" @click="revokeOtherSessions"
                       x-text="i18n.settings.revokeOthers"></button>
@@ -1688,7 +1754,7 @@
                 <span x-text="w._lastSent"></span>
                 <button class="danger" data-action="webhook" data-op="delete"
                         :data-id="w.id" @click="onAction"
-                        x-text="i18n.settings.delete"></button>
+                        x-text="i18n.settings.remove"></button>
               </div>
             </template>
             <div class="empty" x-show="noWebhooks" x-text="i18n.settings.noWebhooks"></div>
@@ -1885,6 +1951,13 @@
   <span class="status-item status-workspace" x-text="workspaceLabel"></span>
   <span class="status-item" x-show="gitInfo._branch" x-text="gitInfo._branch"></span>
   <span class="spacer"></span>
+  <span class="status-item status-context" x-show="contextLabel" x-cloak
+        :class="contextClasses" :title="contextTitle">
+    <span class="context-meter" x-show="contextHasBudget" aria-hidden="true">
+      <span class="context-meter-fill" :style="contextBarStyle"></span>
+    </span>
+    <span x-text="contextLabel"></span>
+  </span>
   <span class="status-item" x-show="usageLabel" :title="usageTitle" x-text="usageLabel"></span>
   <span class="status-item" x-text="costText"></span>
   <span class="status-item status-health" x-text="healthText"></span>
@@ -1919,11 +1992,6 @@
   integrity="sha384-QmlWT7zAOvaId/AAkBCNvUxhDKbTOA4Gcgev+jtuRgVPFYZfWUh9bUfPVfmkGQZD"
   crossorigin="anonymous"
 ></script>
-<script
-  src="/static/vendor/alpine-csp.min.js"
-  integrity="sha384-e8CG07Vu3gHPYbMUM0Xk939uX+8s2GCFFDO23/R7yLYmr2jNz2YtLSvMLKervpEu"
-  crossorigin="anonymous"
-></script>
 <nav class="mobile-nav" x-show="ready" x-cloak :aria-label="i18n.mobile.nav">
   <button :class="mobilePaneClasses.sessions" data-action="mobile-pane"
           data-pane="sessions" @click="onAction">
@@ -1946,5 +2014,11 @@
   </button>
 </nav>
 <script src="/static/app.js"></script>
+<!-- Alpine 必须最后加载：app.js 先注册 alpine:init，再让 Alpine 扫描 DOM。 -->
+<script
+  src="/static/vendor/alpine-csp.min.js"
+  integrity="sha384-/RME6pSq0zKJyBifgNWPb3I8kZckbbyQzvFaUqSyfcw3anF1SmYxV5XUPlkZxTBZ"
+  crossorigin="anonymous"
+></script>
 </body>
 </html>

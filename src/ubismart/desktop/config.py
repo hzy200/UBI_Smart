@@ -28,6 +28,11 @@ def state_dir() -> Path:
     return app_home() / "state"
 
 
+def webview_storage_dir() -> Path:
+    """WebView2 用户数据目录；Cookie/localStorage 在这里持久化。"""
+    return app_home() / "webview"
+
+
 def wsl_install_dir() -> Path:
     return app_home() / "wsl" / "CodingAgent"
 

@@ -152,8 +152,10 @@ def env(monkeypatch):
         return queue[0]
 
     monkeypatch.setattr(implement_module, "run_verification", fake_verify)
+    from ubismart.agents import tool_loop as tool_loop_module
+
     monkeypatch.setattr(
-        implement_module, "retry_async", lambda fn, **kwargs: fn()
+        tool_loop_module, "retry_async", lambda fn, **kwargs: fn()
     )
     return sandbox, state
 
@@ -181,6 +183,28 @@ def _task(**overrides: Any) -> dict[str, Any]:
     return task
 
 
+def test_worker_messages_include_acceptance() -> None:
+    messages = implement_module._build_worker_messages(
+        task={
+            "id": "t1",
+            "goal": "改功能",
+            "acceptance": ["测试通过"],
+        },
+        worktree="/ws/wt",
+        scopes=["app"],
+        max_rounds=3,
+        memories=None,
+        instructions="",
+        parent_request="x",
+        session_brief="",
+        repo_map="",
+        retry_note="",
+    )
+
+    assert "验收标准" in messages[1].content
+    assert "测试通过" in messages[1].content
+
+
 def test_missing_write_scope_fails(env) -> None:
     runner = _runner(env, [])
     result = asyncio.run(runner(_task(write_scope=[]), parent_request="x"))
@@ -195,6 +219,40 @@ def test_retry_attempt_uses_its_own_worktree(env) -> None:
     expected = implement_module._worktree_id("implement-1", 2)
     assert any(expected in command for command in sandbox.commands), sandbox.commands
     assert expected != implement_module._worktree_id("implement-1", 1)
+
+
+def test_retry_patch_is_applied_in_the_new_worktree(env, monkeypatch) -> None:
+    sandbox, _state = env
+    from ubismart.orchestrator import merge as merge_module
+
+    monkeypatch.setattr(
+        merge_module,
+        "_patch_paths",
+        lambda sandbox, patch_path, root: (["app/x.py"], ""),
+    )
+    runner = _runner(env, [AIMessage(content="完成")])
+
+    result = asyncio.run(
+        runner(
+            _task(
+                attempt=2,
+                retry_context={
+                    "patch_path": "/ws/.agent/patches/prev.patch"
+                },
+            ),
+            parent_request="x",
+        )
+    )
+
+    assert result.status == "success"
+    assert any(
+        "git apply --check /ws/.agent/patches/prev.patch" in command
+        for command in sandbox.commands
+    )
+    assert any(
+        command.startswith("git apply /ws/.agent/patches/prev.patch")
+        for command in sandbox.commands
+    )
 
 
 def test_git_not_ready_fails(env, monkeypatch) -> None:
@@ -451,6 +509,46 @@ def test_sequential_task_seeds_worktree_and_uses_baseline(env, monkeypatch) -> N
     assert result.seed_bytes == 123
 
 
+def test_worktree_base_skips_seed_and_uses_the_sha(env, monkeypatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_ready(sandbox, root, **kwargs):  # noqa: ANN001
+        seen["ready"] = kwargs
+        return True, ""
+
+    def fake_seed(*_args, **_kwargs):  # noqa: ANN001
+        raise AssertionError("base commit 模式不应再 seed")
+
+    def fake_changed(sandbox, worktree, base_ref="HEAD"):  # noqa: ANN001
+        seen["changed_base"] = base_ref
+        return ["app/x.py"]
+
+    def fake_patch(
+        sandbox, worktree, root, task_id, base_ref="HEAD"
+    ):  # noqa: ANN001
+        seen["patch_base"] = base_ref
+        return "/ws/.agent/patches/t.patch"
+
+    monkeypatch.setattr(implement_module, "_git_ready", fake_ready)
+    monkeypatch.setattr(implement_module, "_seed_worktree", fake_seed)
+    monkeypatch.setattr(implement_module, "_changed_files", fake_changed)
+    monkeypatch.setattr(implement_module, "_make_patch", fake_patch)
+    runner = _runner(env, [_tool_call(), AIMessage(content="完成")])
+
+    result = asyncio.run(
+        runner(
+            _task(worktree_base="base-sha"),
+            parent_request="x",
+        )
+    )
+
+    assert result.status == "success"
+    assert seen["ready"]["allow_dirty"] is True
+    assert seen["changed_base"] == "base-sha"
+    assert seen["patch_base"] == "base-sha"
+    assert any("base-sha" in command for command in env[0].commands)
+
+
 def test_seed_failure_fails_closed(env, monkeypatch) -> None:
     def fake_seed(sandbox, root, worktree, task_id, settings):  # noqa: ANN001
         return False, "seed 失败", "", [], 0
@@ -467,6 +565,119 @@ def test_seed_failure_fails_closed(env, monkeypatch) -> None:
 
     assert result.status == "failed"
     assert "seed 失败" in result.summary
+
+
+def test_create_seed_commit_parses_commit_and_counts_files(
+    monkeypatch,
+) -> None:
+    def fake_host_run(sandbox, command, **kwargs):  # noqa: ANN001
+        if "commit-tree" in command:
+            stdout = "COMMIT=base-sha\nTREE=tree-sha\n"
+        elif command.startswith("git diff --name-only"):
+            stdout = "a.py\0"
+        elif command.startswith("git ls-files"):
+            stdout = "new.txt\0"
+        else:  # pragma: no cover - 不应走到这里
+            stdout = ""
+        return ExecResult(
+            command=command,
+            exit_code=0,
+            stdout=stdout,
+            stderr="",
+            duration_ms=0,
+        )
+
+    monkeypatch.setattr(implement_module, "host_run", fake_host_run)
+
+    error, _unused, commit, files, size = (
+        implement_module._create_seed_commit(
+            object(),  # type: ignore[arg-type]
+            "/ws",
+            "",
+            _settings(),
+        )
+    )
+
+    assert error == ""
+    assert commit == "base-sha"
+    assert files == ["a.py", "new.txt"]
+    assert size == 0
+
+
+def test_create_seed_commit_can_update_incrementally(monkeypatch) -> None:
+    commands: list[str] = []
+
+    def fake_host_run(sandbox, command, **kwargs):  # noqa: ANN001
+        commands.append(command)
+        if "commit-tree" in command:
+            return ExecResult(
+                command=command,
+                exit_code=0,
+                stdout="COMMIT=new-base\n",
+                stderr="",
+                duration_ms=0,
+            )
+        return ExecResult(
+            command=command,
+            exit_code=0,
+            stdout="",
+            stderr="",
+            duration_ms=0,
+        )
+
+    monkeypatch.setattr(implement_module, "host_run", fake_host_run)
+
+    error, _unused, commit, _files, _size = (
+        implement_module._create_seed_commit(
+            object(),  # type: ignore[arg-type]
+            "/ws",
+            "",
+            _settings(),
+            base_ref="old-base",
+            paths=["app/a.py"],
+        )
+    )
+
+    assert error == ""
+    assert commit == "new-base"
+    script = commands[0]
+    assert "git read-tree old-base" in script
+    assert "git add -A -- app/a.py" in script
+    assert "git diff --binary old-base -- app/a.py" in script
+    assert "git diff --name-only -z old-base -- app/a.py" in commands[1]
+
+
+def test_create_seed_commit_enforces_the_file_limit(monkeypatch) -> None:
+    def fake_host_run(sandbox, command, **kwargs):  # noqa: ANN001
+        if "commit-tree" in command:
+            stdout = "COMMIT=base-sha\n"
+        elif command.startswith("git diff --name-only"):
+            stdout = "a.py\0b.py\0"
+        elif command.startswith("git ls-files"):
+            stdout = ""
+        else:
+            stdout = ""
+        return ExecResult(
+            command=command,
+            exit_code=0,
+            stdout=stdout,
+            stderr="",
+            duration_ms=0,
+        )
+
+    monkeypatch.setattr(implement_module, "host_run", fake_host_run)
+
+    error, _unused, commit, _files, _size = (
+        implement_module._create_seed_commit(
+            object(),  # type: ignore[arg-type]
+            "/ws",
+            "",
+            _settings(orchestrator_seed_max_files=1),
+        )
+    )
+
+    assert "超过上限" in error
+    assert commit == ""
 
 
 def test_seed_worktree_builds_patch_and_records_baseline(monkeypatch) -> None:

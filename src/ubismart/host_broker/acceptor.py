@@ -245,6 +245,7 @@ class HostBrokerAcceptor:
                 if value is client:
                     self._clients.pop(key, None)
                     self._client_ids.pop(key, None)
+                    _LOG.warning("A2L 连接结束：%s", key)
             for key, caller in list(self._callers.items()):
                 if caller.client is client:
                     self._callers.pop(key, None)

@@ -68,6 +68,36 @@ def task_depth(tasks: list[dict[str, Any]], task_id: str) -> int:
     return walk(task_id)
 
 
+_RETRY_READ_TOOLS = frozenset(
+    {"file_read", "search_code", "find_files", "symbol_search"}
+)
+
+
+def _retry_read_paths(result: dict[str, Any]) -> list[str]:
+    """上次尝试成功读过/检索过的目标，供重试时避免重复探索。"""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for call in result.get("tool_calls") or []:
+        if not isinstance(call, dict) or not call.get("ok"):
+            continue
+        if str(call.get("name", "")) not in _RETRY_READ_TOOLS:
+            continue
+        args = call.get("args") or {}
+        value = (
+            args.get("path")
+            or args.get("file")
+            or args.get("target")
+            or args.get("query")
+        )
+        text = str(value or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            paths.append(text)
+        if len(paths) >= 30:
+            break
+    return paths
+
+
 def retry_context(result: dict[str, Any]) -> dict[str, Any]:
     return {
         "attempt": int(result.get("attempt", 1)),
@@ -76,6 +106,12 @@ def retry_context(result: dict[str, Any]) -> dict[str, Any]:
         "error": str(result.get("error", ""))[:1_000],
         "findings": [str(item) for item in (result.get("findings") or [])[:8]],
         "verification": result.get("verification") or {},
+        # 断点续跑：把已读路径、已改文件与上次补丁带给下一次尝试。
+        "read_paths": _retry_read_paths(result),
+        "files": [
+            str(item) for item in (result.get("files") or [])[:30]
+        ],
+        "patch_path": str(result.get("patch_path") or ""),
     }
 
 

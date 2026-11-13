@@ -58,6 +58,7 @@ export function treeGuides(depth: number) {
   const total = Math.max(0, Number(depth) || 0);
   return Array.from({ length: total }, (_, index) => ({
     _key: `guide-${index}`,
-    _style: `left:${14 * (index + 1)}px`,
+    // 对象形式：CSP 会丢弃内联 style 属性。
+    _style: { left: `${14 * (index + 1)}px` },
   }));
 }

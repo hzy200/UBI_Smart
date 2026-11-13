@@ -70,7 +70,7 @@ class RunDeps:
     buffered_sse: Callable[..., Any]
     sse_response: Callable[..., Any]
     get_entry: Callable[[str, str], Any]
-    runtime_for_resume: Callable[..., Awaitable[tuple[Any, Any]]]
+    runtime_for_resume: Callable[..., Awaitable[tuple[Any, Any, bool]]]
     new_runtime: Callable[..., Any]
     event_key: Callable[[str, str], str]
     transport_sse: Callable[..., Any]
@@ -95,6 +95,28 @@ class RunDeps:
     push: Any | None = None
     # 出站 Webhook；None = 未启用。
     webhooks: Any | None = None
+    # guard 与 start 之间的并发占位；旧调用方缺省时退回 guard。
+    stream_reserve: Callable[..., Any] | None = None
+    stream_release: Callable[..., Any] | None = None
+
+
+def _reserve_stream(
+    deps: RunDeps,
+    key: tuple[str, str],
+    *,
+    require_suspended: bool = False,
+) -> None:
+    reserve = deps.stream_reserve
+    if reserve is not None:
+        reserve(key, require_suspended=require_suspended)
+    else:
+        deps.stream_guard(key, require_suspended=require_suspended)
+
+
+def _release_stream(deps: RunDeps, key: tuple[str, str]) -> None:
+    release = deps.stream_release
+    if release is not None:
+        release(key)
 
 
 def _lease_key(user: AuthUser, public_thread: str) -> str:
@@ -577,37 +599,53 @@ def register_run_routes(app: FastAPI, deps: RunDeps) -> None:
                     status_code=409,
                     detail="该会话已挂起或正在运行；请先 resume",
                 )
-        deps.stream_guard(key)
-        tenant = deps.tenant(user)
-        config = await asyncio.to_thread(
-            deps.config_for, user, tenant, public_thread
-        )
-        config.last_message = " ".join(request.prompt.split())[:160]
-        config.unread = False
-        await asyncio.to_thread(deps.set_config, user, tenant, config)
-        runtime = deps.new_runtime(tenant, config)
-        with deps.registry_lock:
-            deps.runtimes.put(key, runtime)
-        events = runtime.run(
-            request.prompt,
-            thread_id=tenant.thread_id(public_thread),
-        )
-        reservation = await _reserve_quota(user)
+        _reserve_stream(deps, key)
+        started = False
+        runtime = None
         try:
-            if deps.stream_buffer:
-                response = deps.buffered_sse(
-                    deps.start_stream(key, public_thread, runtime, events)
-                )
-            else:
-                response = deps.sse_response(
-                    key,
-                    public_thread,
-                    runtime,
-                    events,
-                )
-        except Exception:
-            await _release_quota(user, reservation)
-            raise
+            tenant = deps.tenant(user)
+            config = await asyncio.to_thread(
+                deps.config_for, user, tenant, public_thread
+            )
+            config.last_message = " ".join(request.prompt.split())[:160]
+            config.unread = False
+            await asyncio.to_thread(deps.set_config, user, tenant, config)
+            runtime = deps.new_runtime(tenant, config)
+            with deps.registry_lock:
+                deps.runtimes.put(key, runtime)
+            events = runtime.run(
+                request.prompt,
+                thread_id=tenant.thread_id(public_thread),
+            )
+            reservation = await _reserve_quota(user)
+            try:
+                if deps.stream_buffer:
+                    entry = deps.start_stream(
+                        key, public_thread, runtime, events
+                    )
+                    started = True
+                    response = deps.buffered_sse(entry)
+                else:
+                    response = deps.sse_response(
+                        key,
+                        public_thread,
+                        runtime,
+                        events,
+                    )
+                    # 非缓冲路径不经过 start()，预留在这里结束。
+                    _release_stream(deps, key)
+                    started = True
+            except Exception:
+                await _release_quota(user, reservation)
+                raise
+        finally:
+            if not started:
+                if runtime is not None:
+                    try:
+                        await deps.runtimes.drop(key, runtime)
+                    except Exception:  # noqa: BLE001 - 清理失败不能泄漏流预留
+                        pass
+                _release_stream(deps, key)
         return _finalize_stream(
                 response, user, tenant, config, reservation
             )
@@ -717,31 +755,50 @@ def register_run_routes(app: FastAPI, deps: RunDeps) -> None:
                 status_code=409,
                 detail="该会话正在运行；不能同时 resume",
             )
-        deps.stream_guard(key, require_suspended=True)
-        key, runtime = await deps.runtime_for_resume(user, public_thread)
-        deps.stream_guard(key, require_suspended=True)
-        tenant = deps.tenant(user)
-        config = await asyncio.to_thread(
-            deps.config_for, user, tenant, public_thread, create=False
-        )
-        internal = tenant.thread_id(public_thread)
-        if runtime.is_paused(internal):
-            raise HTTPException(
-                status_code=409,
-                detail="该会话是 steering 暂停；请用 /api/resume_steering",
-            )
-        events = runtime.resume(internal, request.decisions)
-        reservation = await _reserve_quota(user)
+        reserve_key = key
+        _reserve_stream(deps, reserve_key, require_suspended=True)
+        started = False
+        created = False
         try:
-            if deps.stream_buffer:
-                response = deps.buffered_sse(
-                    deps.start_stream(key, public_thread, runtime, events)
+            key, runtime, created = await deps.runtime_for_resume(
+                user, public_thread
+            )
+            tenant = deps.tenant(user)
+            config = await asyncio.to_thread(
+                deps.config_for, user, tenant, public_thread, create=False
+            )
+            internal = tenant.thread_id(public_thread)
+            if runtime.is_paused(internal):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话是 steering 暂停；请用 /api/resume_steering",
                 )
-            else:
-                response = deps.sse_response(key, public_thread, runtime, events)
-        except Exception:
-            await _release_quota(user, reservation)
-            raise
+            events = runtime.resume(internal, request.decisions)
+            reservation = await _reserve_quota(user)
+            try:
+                if deps.stream_buffer:
+                    entry = deps.start_stream(
+                        key, public_thread, runtime, events
+                    )
+                    started = True
+                    response = deps.buffered_sse(entry)
+                else:
+                    response = deps.sse_response(
+                        key, public_thread, runtime, events
+                    )
+                    _release_stream(deps, reserve_key)
+                    started = True
+            except Exception:
+                await _release_quota(user, reservation)
+                raise
+        finally:
+            if not started:
+                if created:
+                    try:
+                        await deps.runtimes.drop(key, runtime)
+                    except Exception:  # noqa: BLE001
+                        pass
+                _release_stream(deps, reserve_key)
         return _finalize_stream(
                 response, user, tenant, config, reservation
             )
@@ -781,34 +838,61 @@ def register_run_routes(app: FastAPI, deps: RunDeps) -> None:
                 ),
             )
         key = (user.name, public_thread)
-        deps.stream_guard(key)
-        key, runtime = await deps.runtime_for_resume(user, public_thread)
-        deps.stream_guard(key)
-        tenant = deps.tenant(user)
-        config = await asyncio.to_thread(
-            deps.config_for, user, tenant, public_thread, create=False
-        )
-        internal = tenant.thread_id(public_thread)
-        if not runtime.is_paused(internal):
+        existing = deps.get_entry(user.name, public_thread)
+        if existing is not None and getattr(
+            existing.runtime, "_stream_active", False
+        ):
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    "该会话未处于 steering 暂停状态；"
-                    "审批恢复请用 /api/resume"
-                ),
+                detail="该会话正在运行；不能同时恢复",
             )
-        events = runtime.resume_steering(internal)
-        reservation = await _reserve_quota(user)
+        reserve_key = key
+        _reserve_stream(deps, reserve_key)
+        started = False
+        created = False
         try:
-            if deps.stream_buffer:
-                response = deps.buffered_sse(
-                    deps.start_stream(key, public_thread, runtime, events)
+            key, runtime, created = await deps.runtime_for_resume(
+                user, public_thread
+            )
+            tenant = deps.tenant(user)
+            config = await asyncio.to_thread(
+                deps.config_for, user, tenant, public_thread, create=False
+            )
+            internal = tenant.thread_id(public_thread)
+            if not runtime.is_paused(internal):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "该会话未处于 steering 暂停状态；"
+                        "审批恢复请用 /api/resume"
+                    ),
                 )
-            else:
-                response = deps.sse_response(key, public_thread, runtime, events)
-        except Exception:
-            await _release_quota(user, reservation)
-            raise
+            events = runtime.resume_steering(internal)
+            reservation = await _reserve_quota(user)
+            try:
+                if deps.stream_buffer:
+                    entry = deps.start_stream(
+                        key, public_thread, runtime, events
+                    )
+                    started = True
+                    response = deps.buffered_sse(entry)
+                else:
+                    response = deps.sse_response(
+                        key, public_thread, runtime, events
+                    )
+                    _release_stream(deps, reserve_key)
+                    started = True
+            except Exception:
+                await _release_quota(user, reservation)
+                raise
+        finally:
+            if not started:
+                if created:
+                    try:
+                        await deps.runtimes.drop(key, runtime)
+                    except Exception:  # noqa: BLE001
+                        pass
+                _release_stream(deps, reserve_key)
         return _finalize_stream(
                 response, user, tenant, config, reservation
             )
@@ -929,11 +1013,14 @@ def register_run_routes(app: FastAPI, deps: RunDeps) -> None:
         config = await asyncio.to_thread(
             deps.config_for, user, tenant, public_thread, create=False
         )
-        transcript, transcript_has_more = load_transcript(
+        transcript, transcript_has_more = await asyncio.to_thread(
+            load_transcript,
             tenant,
             public_thread,
             limit=limit,
             offset=offset,
+            control_store=deps.control_store,
+            owner=user.name,
         )
         if deps.agent_client is not None:
             try:
@@ -991,7 +1078,14 @@ def register_run_routes(app: FastAPI, deps: RunDeps) -> None:
             raise HTTPException(status_code=400, detail="请求体必须是对象")
         messages = clean_transcript(payload.get("messages"))
         try:
-            save_transcript(tenant, public_thread, messages)
+            await asyncio.to_thread(
+                save_transcript,
+                tenant,
+                public_thread,
+                messages,
+                control_store=deps.control_store,
+                owner=user.name,
+            )
         except OSError as exc:
             raise HTTPException(
                 status_code=503, detail=f"保存对话轨迹失败：{exc}"

@@ -70,13 +70,28 @@ header .meta.model {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+header .meta.account {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 20vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 header .meta.workspace {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 26vw;
+  max-width: 32vw;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--panel-2) 62%, transparent);
+  color: var(--text-2);
 }
+header .meta.workspace .meta-icon { color: var(--accent); }
 header .workspace-path {
   min-width: 0;
   overflow: hidden;
@@ -304,6 +319,16 @@ header .badge::before {
 }
 .activity-item:hover { background: var(--panel-2); color: var(--text); border-color: transparent; }
 .activity-item.active { color: var(--text); background: var(--panel-2); border-color: var(--border); }
+/* 资料库带文字标签，避免在纯图标栏里难以发现。 */
+.activity-item-labeled {
+  height: 48px; flex-direction: column; gap: 2px;
+}
+.activity-label {
+  font-size: 9px; line-height: 1; color: var(--muted);
+  letter-spacing: .02em; white-space: nowrap;
+}
+.activity-item-labeled:hover .activity-label,
+.activity-item-labeled.active .activity-label { color: var(--text); }
 .activity-item.active::before {
   content: "";
   position: absolute;
@@ -379,21 +404,38 @@ header .badge::before {
   background: transparent;
   touch-action: none;
 }
+.splitter-hit {
+  position: absolute;
+  inset: 0 -8px;
+  cursor: col-resize;
+}
 .splitter::before {
   content: "";
   position: absolute;
-  inset: 0 -3px;
+  inset: 0 -2px;
   cursor: col-resize;
+  pointer-events: none;
 }
 .splitter::after {
   content: "";
   position: absolute;
-  inset: 0 1px;
-  background: transparent;
-  transition: background var(--motion-fast);
+  inset: 0 3px;
+  background: color-mix(in srgb, var(--border) 75%, transparent);
+  opacity: .55;
+  transition:
+    background var(--motion-fast),
+    opacity var(--motion-fast);
 }
 .splitter:hover::after,
-body.is-resizing .splitter::after { background: var(--accent); }
+.splitter:focus-visible::after,
+body.is-resizing .splitter::after {
+  background: var(--accent);
+  opacity: 1;
+}
+.splitter:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
 body.is-resizing { cursor: col-resize; user-select: none; }
 
 .main {
@@ -428,7 +470,7 @@ body.is-resizing { cursor: col-resize; user-select: none; }
   top: 38px; bottom: 0;
   right: min(var(--split-width, 480px), 70%);
   z-index: 9;
-  margin-right: -2px;
+  margin-right: -4px;
 }
 .split-pane-head {
   flex: 0 0 auto;
@@ -1047,6 +1089,29 @@ body.is-resizing { cursor: col-resize; user-select: none; }
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 16%, transparent);
 }
 .status-workspace { max-width: 32vw; }
+.status-context { gap: 6px; }
+.context-meter {
+  width: 46px;
+  height: 5px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+}
+.context-meter-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ok);
+  transition:
+    width var(--motion-fast),
+    background var(--motion-fast);
+}
+.status-context.context-warn { color: var(--warn); }
+.status-context.context-bad { color: var(--bad); }
+.status-context.context-warn .context-meter-fill { background: var(--warn); }
+.status-context.context-bad .context-meter-fill { background: var(--bad); }
 .status-health { max-width: 22vw; }
 .status-command {
   background: transparent; border: 1px solid transparent; padding: 0 6px;

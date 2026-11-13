@@ -136,6 +136,35 @@ def test_rotation_splits_when_file_exceeds_limit(tmp_path) -> None:
     ]
 
 
+def test_read_records_reads_from_the_tail_without_full_parse(tmp_path) -> None:
+    path = tmp_path / "big.jsonl"
+    lines = [
+        _record(tool=f"t{i}").model_dump_json() for i in range(5000)
+    ]
+    lines.insert(2500, "{broken json")
+    # 故意不写尾换行，覆盖最后一行没有 \n 的情况。
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+    records = read_records(path, limit=3)
+
+    assert [r.tool for r in records] == ["t4997", "t4998", "t4999"]
+
+
+def test_tail_read_keeps_scanning_for_thread_matches(tmp_path) -> None:
+    path = tmp_path / "mixed.jsonl"
+    lines = []
+    for i in range(2000):
+        thread = "a" if i % 2 == 0 else "b"
+        lines.append(
+            _record(thread_id=thread, tool=f"t{i}").model_dump_json()
+        )
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+    records = read_records(path, thread_id="a", limit=3)
+
+    assert [r.tool for r in records] == ["t1994", "t1996", "t1998"]
+
+
 def test_read_records_many_merges_pieces_in_order(tmp_path) -> None:
     logger = AuditLogger(tmp_path, max_bytes=1)
     for i in range(3):

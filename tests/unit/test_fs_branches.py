@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -159,6 +161,58 @@ def test_write_bytes_classifies_failures() -> None:
         _fs(lambda _s: _fail("Text file busy")).write_bytes("/ws/x", b"x")
     with pytest.raises(SandboxFsError, match="写入失败"):
         _fs(lambda _s: _fail("Permission denied")).write_bytes("/ws/x", b"x")
+
+
+def _local_write_many(root: str):
+    """把 write_many 的内嵌 Python 脚本放到本机解释器里执行（不依赖 WSL）。"""
+
+    def handler(script: str) -> ExecResult:
+        body = script.split("<<'__AGENT_WRITE_MANY__'\n", 1)[1]
+        body = body.rsplit("\n__AGENT_WRITE_MANY__", 1)[0]
+        proc = subprocess.run(
+            [sys.executable, "-", root],
+            input=body,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return ExecResult(
+            command=script,
+            exit_code=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            duration_ms=0,
+        )
+
+    return handler
+
+
+def test_write_many_rolls_back_replaced_files_when_later_replace_fails(
+    tmp_path,
+) -> None:
+    """第二个目标提交失败时，第一个目标必须恢复原文，不能留下半批。"""
+    first = tmp_path / "a.txt"
+    first.write_text("old", encoding="utf-8")
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+
+    fs = SandboxFs(  # type: ignore[arg-type]
+        _FakeSandbox(_local_write_many(str(tmp_path))), str(tmp_path)
+    )
+    fs._real_root = str(tmp_path)
+
+    with pytest.raises(SandboxFsError):
+        fs.write_many(
+            {
+                str(first): "new",
+                str(blocked): "cannot replace a directory",
+            }
+        )
+
+    assert first.read_text(encoding="utf-8") == "old"
+    assert blocked.is_dir()
+    assert not list(tmp_path.glob(".agent-tmp-*"))
+    assert not list(tmp_path.glob(".agent-restore-*"))
 
 
 def test_write_many_short_circuits_and_classifies_failures() -> None:

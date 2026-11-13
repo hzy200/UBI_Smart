@@ -5,12 +5,17 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ubismart.control.schema import ControlSession, Workspace
+from ubismart.control.schema import (
+    ControlSession,
+    ControlSessionTranscript,
+    Workspace,
+)
 
 from .base import _now, _tags_from_text, _tags_to_text
 
@@ -19,7 +24,7 @@ class SessionsMixin:
     """`ControlStore` 的会话目录与工作区绑定。"""
 
     def load_sessions(
-        self, tenant: str
+        self, tenant: str, owner: str = ""
     ) -> tuple[list[dict[str, Any]], set[str]]:
         """返回（未删除会话，已删除 thread 集合）。"""
         with Session(self.engine) as session:
@@ -37,6 +42,7 @@ class SessionsMixin:
             active.append(
                 {
                     "thread_id": row.thread_id,
+                    "owner": row.owner,
                     "workspace": row.workspace,
                     "workspace_id": row.workspace_id,
                     "workspace_kind": row.workspace_kind,
@@ -77,7 +83,11 @@ class SessionsMixin:
 
     @staticmethod
     def _upsert_session_row(
-        session: Session, tenant: str, data: dict[str, Any], now: str
+        session: Session,
+        tenant: str,
+        data: dict[str, Any],
+        now: str,
+        owner: str = "",
     ) -> None:
         thread_id = str(data.get("thread_id") or "")
         if not thread_id:
@@ -87,9 +97,12 @@ class SessionsMixin:
             row = ControlSession(
                 tenant=str(tenant),
                 thread_id=thread_id,
+                owner=str(owner or tenant),
                 created_at=now,
             )
             session.add(row)
+        elif owner:
+            row.owner = str(owner)
         row.workspace = str(data.get("workspace") or "")
         row.workspace_id = str(data.get("workspace_id") or "")[:36]
         row.workspace_kind = str(data.get("workspace_kind") or "")[:16]
@@ -110,12 +123,16 @@ class SessionsMixin:
             row.unread = bool(data.get("unread"))
         if "last_message" in data:
             row.last_message = str(data.get("last_message") or "")[:160]
-        row.deleted = False
+        # 普通 upsert 绝不复活 tombstone；需要恢复必须走显式 restore API。
         row.updated_at = now
 
     @staticmethod
     def _apply_tombstone(
-        session: Session, tenant: str, thread_id: Any, now: str
+        session: Session,
+        tenant: str,
+        thread_id: Any,
+        now: str,
+        owner: str = "",
     ) -> None:
         thread = str(thread_id or "")
         if not thread:
@@ -125,10 +142,13 @@ class SessionsMixin:
             row = ControlSession(
                 tenant=str(tenant),
                 thread_id=thread,
+                owner=str(owner or tenant),
                 workspace="",
                 created_at=now,
             )
             session.add(row)
+        elif owner:
+            row.owner = str(owner)
         row.deleted = True
         row.updated_at = now
 
@@ -137,11 +157,81 @@ class SessionsMixin:
         tenant: str,
         sessions: list[dict[str, Any]],
         deleted: set[str],
+        owner: str = "",
     ) -> None:
         """在一个事务里 upsert 会话并写入 tombstone。"""
         now = _now()
         with Session(self.engine) as session, session.begin():
             for data in sessions:
-                self._upsert_session_row(session, tenant, data, now)
+                self._upsert_session_row(
+                    session, tenant, data, now, owner=owner
+                )
             for thread_id in deleted:
-                self._apply_tombstone(session, tenant, thread_id, now)
+                self._apply_tombstone(
+                    session, tenant, thread_id, now, owner=owner
+                )
+
+    def save_session_transcript(
+        self,
+        owner: str,
+        thread_id: str,
+        messages: list[dict[str, Any]],
+        *,
+        tenant: str = "",
+    ) -> None:
+        """把完整 UI 轨迹写入控制面；同一 thread 覆盖旧轨迹。"""
+        scope = str(tenant or owner)
+        thread = str(thread_id or "")
+        if not scope or not thread:
+            return
+        now = _now()
+        payload = json.dumps(messages, ensure_ascii=False)
+        with Session(self.engine) as session, session.begin():
+            row = session.get(
+                ControlSessionTranscript, (scope, thread)
+            )
+            if row is None:
+                row = ControlSessionTranscript(
+                    tenant=scope,
+                    thread_id=thread,
+                    owner=str(owner or scope),
+                    created_at=now,
+                )
+                session.add(row)
+            row.owner = str(owner or scope)
+            row.messages = payload
+            row.updated_at = now
+
+    def load_session_transcript(
+        self,
+        owner: str,
+        thread_id: str,
+        *,
+        tenant: str = "",
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], bool] | None:
+        """读取轨迹；没有记录返回 None，便于调用方回退旧文件。"""
+        scope = str(tenant or owner)
+        thread = str(thread_id or "")
+        if not scope or not thread:
+            return None
+        with Session(self.engine) as session:
+            row = session.get(
+                ControlSessionTranscript, (scope, thread)
+            )
+        if row is None:
+            return None
+        try:
+            items = json.loads(row.messages or "[]")
+        except ValueError:
+            return [], False
+        if not isinstance(items, list):
+            return [], False
+        cleaned = [item for item in items if isinstance(item, dict)]
+        if limit is None or int(limit) <= 0:
+            return cleaned, False
+        total = len(cleaned)
+        end = max(0, total - max(0, int(offset)))
+        start = max(0, end - int(limit))
+        return cleaned[start:end], start > 0

@@ -144,26 +144,31 @@ def measure_control_store(
         {"thread_id": f"bench-{index}", "title": "bench"}
         for index in range(10)
     ]
-    writes: list[float] = []
-    for index in range(rounds):
-        sessions[0]["title"] = f"bench-{index}"
-        start = time.perf_counter()
-        store.save_sessions("bench", sessions, set())
-        writes.append(time.perf_counter() - start)
+    from ubismart.control.write_guard import confirmed_writes
 
-    records = [
-        {
-            "hash": f"bench-hash-{index}",
-            "tool": "shell_exec",
-            "level": "L0",
-            "decision": "auto",
-            "ok": True,
-        }
-        for index in range(500)
-    ]
-    start = time.perf_counter()
-    indexed = store.index_audit("bench", records)
-    audit_s = time.perf_counter() - start
+    writes: list[float] = []
+    with confirmed_writes(
+        actor="phase-f-bench", action="bench writes", source="cli"
+    ):
+        for index in range(rounds):
+            sessions[0]["title"] = f"bench-{index}"
+            start = time.perf_counter()
+            store.save_sessions("bench", sessions, set())
+            writes.append(time.perf_counter() - start)
+
+        records = [
+            {
+                "hash": f"bench-hash-{index}",
+                "tool": "shell_exec",
+                "level": "L0",
+                "decision": "auto",
+                "ok": True,
+            }
+            for index in range(500)
+        ]
+        start = time.perf_counter()
+        indexed = store.index_audit("bench", records)
+        audit_s = time.perf_counter() - start
     size = _db_bytes_mysql(url) if mysql else _db_bytes_sqlite(
         Path(make_url(url).database or "")
     )

@@ -29,16 +29,24 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
+from ubismart.graph.intent import (
+    is_explanation_request,
+    is_qa_step,
+    request_text,
+)
 from ubismart.graph.plan import EXPLORE, IMPLEMENT, current_step_kind
 from ubismart.graph.state import AgentState
+from ubismart.identity.instructions import select_instruction_text
 from ubismart.llm.context import (
     ContextBudget,
     is_context_length_error,
+    observe_usage,
     summarize_messages,
     tighter_budget,
     trim_messages,
 )
 from ubismart.llm.prompts import (
+    ANSWER_STRUCTURE_NOTE,
     DELEGATION_NOTE,
     DELEGATION_NOTE_DISABLED,
     DELEGATION_NOTE_NOT_EXPLORE,
@@ -60,6 +68,7 @@ class _ActDeps:
     trim_budget: ContextBudget
     delegate_enabled: bool
     forced_llm: BaseChatModel | None
+    rich_text: bool
     retry_attempts: int
     retry_base_delay: float
     retry_max_delay: float
@@ -100,21 +109,74 @@ def _delegation_note(state: AgentState, delegate_enabled: bool) -> str:
     return DELEGATION_NOTE.format(max_calls=budget)
 
 
+def _working_set(state: AgentState) -> str:
+    """每步刷新的工作集：已改文件、未决问题、本步完成标准。"""
+    lines: list[str] = []
+    changed = [str(path) for path in (state.get("stale_paths") or []) if str(path)]
+    if changed:
+        lines.append(
+            "- 已改文件（历史读取可能过期，改前重新读）："
+            + "、".join(changed[-10:])
+        )
+    issues: list[str] = []
+    verification = state.get("verification") or state.get("last_verification") or {}
+    for issue in verification.get("issues") or []:
+        if not isinstance(issue, dict):
+            continue
+        text = (
+            f"{issue.get('location', '')} {issue.get('message', '')}".strip()
+        )
+        if text:
+            issues.append(text)
+    review = state.get("review") or {}
+    for item in review.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("severity") or "") == "blocking":
+            text = str(item.get("message") or item).strip()
+            if text:
+                issues.append(text)
+    if issues:
+        lines.append("- 未决问题：" + "；".join(issues[:5]))
+    plan = state.get("plan") or []
+    step_idx = int(state.get("step_idx", 0) or 0)
+    if 0 <= step_idx < len(plan):
+        lines.append(f"- 本步完成标准：{plan[step_idx]}")
+    return "\n".join(lines)
+
+
 def _system_prompt(
     state: AgentState,
     deps: _ActDeps,
     feedback: str,
     delegation_note: str,
+    *,
+    context_summary: str = "",
+    include_memories: bool = True,
 ) -> str:
-    return compose_system_prompt(
+    plan = state.get("plan") or []
+    step_idx = int(state.get("step_idx", 0) or 0)
+    current_step = (
+        str(plan[step_idx]) if 0 <= step_idx < len(plan) else ""
+    )
+    full_instructions = str(state.get("project_instructions") or "")
+    project_instructions = select_instruction_text(
+        full_instructions,
+        paths=state.get("stale_paths") or [],
+        step_kind=current_step_kind(state),
+        query=f"{request_text(state)} {current_step}",
+        max_chars=6_000,
+    )
+    system = compose_system_prompt(
         plan=state.get("plan"),
         plan_kinds=state.get("plan_kinds"),
         step_idx=state.get("step_idx", 0),
         step_kind=current_step_kind(state),
         allow_write=deps.allow_write,
-        memories=state.get("memories"),
-        project_instructions=str(state.get("project_instructions") or ""),
-        stale_paths=state.get("stale_paths"),
+        memories=state.get("memories") if include_memories else None,
+        project_instructions=project_instructions,
+        stale_paths=None,
+        working_set=_working_set(state),
         feedback=feedback,
         # 上一步没产生任何改动、被 nudge 打回来重做 —— 把它明说给模型听，
         # 否则它只会把同样的事再做一遍
@@ -124,8 +186,16 @@ def _system_prompt(
         delegation_note=delegation_note,
         worker_context=str(state.get("worker_context") or ""),
         recovery_notice=str(state.get("recovery_notice") or ""),
-        context_summary=summarize_messages(state["messages"]),
+        # 只有历史真的被裁剪时才需要摘要；否则它与完整历史重复，
+        # 既多花 token，也让本可稳定的前缀每轮变化。
+        context_summary=context_summary,
+        rich_text=deps.rich_text,
     )
+    # 纯问答的最终答案就是 act 的输出（见 respond 的透传），所以结构要求
+    # 必须在这里也给到；否则只有走 respond 的只读任务才能享受到。
+    if is_qa_step(state) and is_explanation_request(request_text(state)):
+        system += "\n\n" + ANSWER_STRUCTURE_NOTE
+    return system
 
 
 def _should_force_tool(state: AgentState, deps: _ActDeps) -> bool:
@@ -148,7 +218,7 @@ async def _invoke_model(
     deps: _ActDeps,
     retry_events: list[dict[str, Any]],
 ) -> Any:
-    return await retry_async(
+    response = await retry_async(
         lambda: model.ainvoke(messages, config),
         attempts=deps.retry_attempts,
         base_delay=deps.retry_base_delay,
@@ -157,6 +227,8 @@ async def _invoke_model(
         on_retry=retry_events.append,
         label="act",
     )
+    observe_usage(messages, getattr(response, "usage_metadata", None))
+    return response
 
 
 async def _retry_tighter(
@@ -171,9 +243,25 @@ async def _retry_tighter(
     tighter_history, tighter_report = trim_messages(
         state["messages"], tighter
     )
+    context_summary = (
+        summarize_messages(tighter_history)
+        if tighter_report.changed
+        else ""
+    )
+    include_memories = (
+        int(state.get("step_idx", 0) or 0) == 0
+        and int(state.get("tool_rounds", 0) or 0) == 0
+    )
     tighter_messages = [
         SystemMessage(
-            content=_system_prompt(state, deps, feedback, delegation_note)
+            content=_system_prompt(
+                state,
+                deps,
+                feedback,
+                delegation_note,
+                context_summary=context_summary,
+                include_memories=include_memories,
+            )
         ),
         *tighter_history,
     ]
@@ -235,8 +323,22 @@ async def _act_impl(
     retry_events: list[dict[str, Any]] = []
     feedback = _feedback(state, deps.max_repair_rounds)
     delegation_note = _delegation_note(state, deps.delegate_enabled)
-    system = _system_prompt(state, deps, feedback, delegation_note)
     history, trim_report = trim_messages(state["messages"], deps.trim_budget)
+    context_summary = (
+        summarize_messages(history) if trim_report.changed else ""
+    )
+    include_memories = (
+        int(state.get("step_idx", 0) or 0) == 0
+        and int(state.get("tool_rounds", 0) or 0) == 0
+    )
+    system = _system_prompt(
+        state,
+        deps,
+        feedback,
+        delegation_note,
+        context_summary=context_summary,
+        include_memories=include_memories,
+    )
     messages = [SystemMessage(content=system), *history]
 
     force_tool = _should_force_tool(state, deps)
@@ -265,6 +367,8 @@ async def _act_impl(
         "context_trim": {
             **asdict(trim_report),
             "node": "act",
+            "budget_chars": deps.trim_budget.max_chars,
+            "budget_tokens": deps.trim_budget.max_tokens,
         },
     }
 
@@ -278,6 +382,7 @@ def make_act_node(
     budget: ContextBudget | None = None,
     delegate_enabled: bool = False,
     forced_llm: BaseChatModel | None = None,
+    rich_text: bool = False,
     retry_attempts: int = 3,
     retry_base_delay: float = 1.0,
     retry_max_delay: float = 30.0,
@@ -292,6 +397,7 @@ def make_act_node(
         trim_budget=budget or ContextBudget(),
         delegate_enabled=delegate_enabled,
         forced_llm=forced_llm,
+        rich_text=rich_text,
         retry_attempts=retry_attempts,
         retry_base_delay=retry_base_delay,
         retry_max_delay=retry_max_delay,

@@ -33,6 +33,45 @@ export const desktopMixin = {
     } catch (err) { /* ignore */ }
   },
 
+  startWindowDrag(event) {
+    if (!event || event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target && target.closest(
+      'button, a, input, select, textarea, ' +
+      '.command-trigger, .header-actions, .window-controls',
+    )) return;
+    const bridge = desktopBridge();
+    if (!bridge || !this.desktopAvailable) return;
+    // edgechromium 上用原生标题栏拖动：最大化状态也能拖动并支持贴边分屏。
+    // 其他平台保留 pywebview 自带的 pywebview-drag-region 行为。
+    if (window.pywebview && window.pywebview.platform === 'edgechromium') {
+      event.preventDefault();
+      event.stopPropagation();
+      // 原生拖动会吞掉 mouseup，浏览器不一定再派发 dblclick；
+      // 这里按 400ms 内的第二次 mousedown 自行判定双击最大化。
+      const now = Date.now();
+      const isDouble = now - (this._lastHeaderClick || 0) < 400;
+      this._lastHeaderClick = isDouble ? 0 : now;
+      if (isDouble) {
+        void this.toggleDesktopMaximize();
+        return;
+      }
+      void bridge.window_start_drag();
+    }
+  },
+
+  onHeaderDblClick(event) {
+    if (window.pywebview && window.pywebview.platform === 'edgechromium') {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target && target.closest(
+      'button, a, input, select, textarea, ' +
+      '.command-trigger, .header-actions, .window-controls',
+    )) return;
+    void this.toggleDesktopMaximize();
+  },
+
   async toggleDesktopMaximize() {
     const bridge = desktopBridge();
     if (!bridge) return;

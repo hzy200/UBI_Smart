@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 SYSTEM_PROMPT = """\
-你是一个运行在终端里的编程智能体。你的工作目录位于 WSL2 沙箱内。
+你是一个运行在本地沙箱中的编程智能体。你的工作目录位于 WSL2 沙箱内。
 
 工作方式：
 1. 你无法直接操作操作系统。你只能通过工具表达"意图"，由宿主程序校验并执行。
@@ -38,11 +38,22 @@ SYSTEM_PROMPT = """\
 
 输出要求：
 - 所有输出一律使用中文，包括调用工具前的简短说明。
-- 你的文字直接打印在终端里，**不要用 Markdown 标题（#）或加粗（**）** ——
-  它们不会被渲染，只会显示成多余符号。
 - 探索过程中的说明保持一句话；**每一步收尾时只交代这一步做了什么、结果如何**，
   不要写成给用户的完整报告 —— 最终答复由收尾阶段统一给出，重复一遍只会让输出翻倍。
 """
+
+PLAIN_TEXT_FORMAT_NOTE = """\
+输出格式：纯文本。用短段落和空行分段，必要时用 1. 2. 3. 分点；
+不要用 Markdown 标题、加粗、表格或代码围栏 —— 终端里不会渲染。"""
+
+RICH_TEXT_FORMAT_NOTE = """\
+输出格式：可以用 Markdown 组织信息（## 小标题、- 列表、**加粗**、代码块），
+但只在确实需要分层时使用；短答案不要套标题。"""
+
+ANSWER_STRUCTURE_NOTE = """\
+当前请求是解释/对比/原理类问答。最终答案按以下结构组织：
+一句话结论 → 分点说明机制 → 例子或代码 → 常见误区与边界。
+用户规定了段落数、字数或结构时，以用户要求为准。"""
 
 PLANNER_PROMPT = """\
 把用户的请求拆解为有序的子任务。
@@ -187,7 +198,9 @@ EXPLORE_PROMPT = """\
 7. 调查足够时直接收尾：**只输出一个 JSON 对象**，不要再调用工具。字段：
    summary、relevant_files、findings、citations、open_questions、
    recommended_next_steps、proposed_tasks。宿主会把它当作最终报告；
-   还需要工具就继续调用。
+   还需要工具就继续调用。findings 每项是对象：
+   `{{"text": "结论", "evidence_refs": [{{"path": "相对路径", "line": 行号}}]}}`；
+   没有证据的结论不要放进 findings，改写进 open_questions。
 8. citations 是结论的证据，每项 `{{"path": "相对路径", "line": 行号, "note": "支持了什么"}}`。
    path 必须真实存在、line 用你实际读到的行号；无法定位的证据放进 open_questions，
    **绝不编造文件或行号**。宿主会逐条校验，伪造的引用会被剔除。
@@ -202,7 +215,10 @@ EXPLORE_REPORT_PROMPT = """\
 根据上面的探索过程，输出一个 JSON 对象，不要有任何其它文字。字段：
 - summary：一段话回答探索目标
 - relevant_files：相关文件路径数组
-- findings：关键发现数组，每条一句话，尽量带文件或位置
+- findings：关键发现数组，每项是对象：
+  {"text": "一句话结论", "evidence_refs": [{"path": "相对路径", "line": 行号}]}。
+  每条 finding 至少给一个 evidence_ref；没有证据的结论不要放进 findings，
+  改写进 open_questions。
 - citations：证明结论的 file:line 证据数组，每项
   {"path": "相对路径", "line": 行号, "note": "支持了什么"}。path 必须真实存在，
   line 用实际行号；不确定就留空并写进 open_questions，禁止编造。
@@ -264,6 +280,9 @@ REVIEW_PROMPT = """\
 6. 审查足够时直接收尾：**只输出一个 JSON 对象**，不要再调用工具。字段：
    summary、relevant_files、findings、citations、open_questions、
    recommended_next_steps、proposed_tasks。宿主会把它当作最终报告。
+   findings 每项是对象：
+   `{{"text": "[blocking] 问题", "evidence_refs": [{{"path": "相对路径", "line": 行号}}]}}`；
+   没有证据的问题不要放进 findings，改写进 open_questions。
 7. citations 是问题的证据，每项 `{{"path": "相对路径", "line": 行号, "note": "问题是什么"}}`。
    path 必须真实存在、line 用实际行号；无法定位就写进 open_questions，禁止编造。"""
 
@@ -272,7 +291,10 @@ REVIEW_REPORT_PROMPT = """\
 根据上面的审查过程，输出一个 JSON 对象，不要有任何其它文字。字段：
 - summary：一段话总结审查结论
 - relevant_files：审查涉及的文件路径数组
-- findings：问题数组，每条以 [blocking] 或 [warning] 开头，并尽量带文件/位置
+- findings：问题数组，每项是对象：
+  {"text": "[blocking] 或 [warning] 开头的一句话",
+   "evidence_refs": [{"path": "相对路径", "line": 行号}]}。
+  每条 finding 至少给一个 evidence_ref；没有证据的问题写进 open_questions。
 - citations：问题对应的 file:line 证据数组，每项
   {"path": "相对路径", "line": 行号, "note": "问题是什么"}。path 必须真实存在，
   line 用实际行号；不确定就写进 open_questions，禁止编造。
@@ -285,20 +307,54 @@ REVIEW_REPORT_PROMPT = """\
 输出格式：只输出一个 json 对象，不要任何解释。"""
 
 
-RESPOND_PROMPT = """\
-根据以上的执行过程，给用户一个最终答复。
+RESPOND_ANSWER_PROMPT = """\
+根据以上的对话与执行过程，给用户一个完整的最终答复。
 
 要求：
-- 用中文，简洁直接。
-- 说明：完成了什么、关键结论或改动、以及用户如何自行验证。
-- **不要重复前面步骤已经说过的内容**，直接给结论。用户已经看过过程说明。
-- 不要用 Markdown 标题或加粗，终端里不会渲染。
-- 如果计划中的某一步没有完成或失败，如实说明，不要粉饰。
-- 不要罗列工具原始输出，也不要说"我调用了 X 工具"这类过程细节。
-- 结论短的（一两个事实、一处改动）就用一两句话说完，不要为短内容套长模板。
+- 直接输出答案本身。不要用「已按要求……」「全程未调用工具……」
+  「我调用了 X 工具……」这类执行摘要或元叙述开头、结尾。
+- 过程消息只是草稿：可以重组、扩写、修正其中的结论，但不要丢掉关键事实和证据。
+- 开头用一句话给出结论，再分点展开；解释机制时按因果或步骤顺序写，
+  必要时给例子或代码片段。如果用户规定了段落结构，按用户的结构组织。
+- 如果请求是解释、对比或原理类问题，按「一句话结论 → 分点说明机制 →
+  例子或代码 → 常见误区与边界」组织；用户规定的段落结构优先。
+- 如果用户规定了段落数、字数、格式，严格满足；不要为了简短牺牲用户要求。
+- 结论短的（一两个事实）就用一两句话说完，不要为短内容套长模板。
+- 不要罗列工具原始输出。
+- 信息不足、某一步失败或未能验证时如实说明，不要编造。
+
+{format_note}
 """
 
-RESPOND_INSTRUCTION = "请给出最终答复。"
+RESPOND_TASK_PROMPT = """\
+根据以上的执行过程，给用户一个能独立阅读的最终答复。
+
+要求：
+- 用中文，先给一句话结论。
+- 说明：完成了什么、关键结论或改动、以及用户如何自行验证。
+- 最终答复要能独立阅读：必要的结论可以复述，不要为了「不重复」而只写摘要；
+  但也不要逐条罗列工具原始输出或复述每一步的过程流水账。
+- 如果计划中的某一步没有完成、失败或未能验证，如实说明，不要粉饰。
+- 不要用「已按要求……」「我调用了 X 工具……」这类元叙述。
+- 结论短的（一两个事实、一处改动）就用一两句话说完，不要为短内容套长模板。
+
+{format_note}
+"""
+
+RESPOND_ANSWER_INSTRUCTION = "请直接给出完整的最终答案。"
+RESPOND_TASK_INSTRUCTION = "请给出最终答复。"
+
+RESPOND_EXPAND_PROMPT = """\
+你是答案修订器。上面最后一条 assistant 回答是草稿，没有满足用户的硬性格式要求。
+请在保留事实、证据与结论的前提下，把草稿修订成满足要求的完整答案；
+不得新增事实，只做结构补全与已有内容的扩写；不要编造，不要写执行摘要或过程说明。
+
+硬性要求：{requirements}
+
+只输出修订后的完整答案，不要解释你做了什么。
+"""
+
+RESPOND_EXPAND_INSTRUCTION = "请输出修订后的完整答案。"
 
 
 def format_verification_feedback(
@@ -392,18 +448,47 @@ IMPLEMENT_NUDGE = """\
 不要声称已经完成。"""
 
 
+DEFAULT_MEMORY_MAX_ITEMS = 5
+DEFAULT_MEMORY_MAX_CHARS = 1_000
+
+
+def bounded_memories(
+    memories: list[str] | None,
+    *,
+    max_items: int = DEFAULT_MEMORY_MAX_ITEMS,
+    max_chars: int = DEFAULT_MEMORY_MAX_CHARS,
+) -> list[str]:
+    """统一记忆注入上限：最多 N 条、总字符不超过上限。"""
+    facts: list[str] = []
+    seen: set[str] = set()
+    total = 0
+    for fact in memories or []:
+        text = str(fact).strip()
+        if not text or text in seen:
+            continue
+        remaining = max_chars - total
+        if remaining <= 0:
+            break
+        if len(text) > remaining:
+            text = text[:remaining]
+        facts.append(text)
+        seen.add(text)
+        total += len(text)
+        if len(facts) >= max_items:
+            break
+    return facts
+
+
 def format_memory_note(
     memories: list[str] | None,
     *,
-    max_items: int = 5,
-    max_chars: int = 1_000,
+    max_items: int = DEFAULT_MEMORY_MAX_ITEMS,
+    max_chars: int = DEFAULT_MEMORY_MAX_CHARS,
 ) -> str:
     """给 planner/respond 用的有界记忆摘要。"""
-    facts = [
-        str(fact).strip()
-        for fact in (memories or [])
-        if str(fact).strip()
-    ][:max_items]
+    facts = bounded_memories(
+        memories, max_items=max_items, max_chars=max_chars
+    )
     if not facts:
         return ""
     text = "\n".join(f"- {fact}" for fact in facts)
@@ -432,12 +517,19 @@ def compose_system_prompt(
     worker_context: str = "",
     recovery_notice: str = "",
     context_summary: str = "",
+    working_set: str = "",
+    rich_text: bool = False,
 ) -> str:
     """把长期记忆、当前计划与所处步骤拼进系统提示。
 
     这些上下文只在系统提示里合成，不写回消息历史 —— 否则每推进一步都会污染对话记录。
+
+    `rich_text` 由前端能力决定：Web/Desktop 渲染 Markdown，终端只认纯文本。
     """
     sections = [base]
+    sections.append(
+        "\n" + (RICH_TEXT_FORMAT_NOTE if rich_text else PLAIN_TEXT_FORMAT_NOTE)
+    )
 
     # 项目指令只随 run 变化，放在动态段之前 —— 稳定前缀越长，provider 的
     # prefix cache 越容易命中（见 P1-11）。
@@ -450,11 +542,13 @@ def compose_system_prompt(
         sections.append(f"\n{delegation_note}")
 
     if memories:
-        lines = "\n".join(f"- {fact}" for fact in memories)
-        sections.append(
-            "\n关于这个项目的长期记忆（由用户或你先前的会话记录，可信）：\n"
-            f"{lines}"
-        )
+        facts = bounded_memories(memories)
+        if facts:
+            lines = "\n".join(f"- {fact}" for fact in facts)
+            sections.append(
+                "\n关于这个项目的长期记忆（由用户或你先前的会话记录，可信）：\n"
+                f"{lines}"
+            )
 
     if worker_context:
         sections.append(
@@ -530,6 +624,12 @@ def compose_system_prompt(
             "\n注意：以下文件已在本次运行中被修改。历史消息里对它们的"
             "读取结果可能已经过期，继续修改前必须重新读取：\n"
             f"{listed}"
+        )
+
+    if working_set:
+        sections.append(
+            "\n当前工作集（每步刷新；优先依据这里的未决问题）：\n"
+            f"{working_set}"
         )
 
     if context_summary:

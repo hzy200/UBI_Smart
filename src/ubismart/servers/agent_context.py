@@ -220,4 +220,7 @@ class AgentRuntimeFactory:
             workspace_kind=kind,
             host_fs=host_fs,
             host_snapshots=host_snapshots,
+            # A3 只服务 Web/Desktop（CLI/TUI 走进程内 runtime），
+            # 两者都用 marked 渲染 Markdown。
+            rich_text=True,
         )

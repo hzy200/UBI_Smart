@@ -410,3 +410,31 @@ def test_run_setup_returns_api_result(monkeypatch) -> None:
     module.create_window = create_window
     monkeypatch.setitem(sys.modules, "webview", module)
     assert setup.run_setup() is config
+
+
+def test_control_accounts_default_on_when_db_configured(monkeypatch) -> None:
+    monkeypatch.delenv("AGENT_WEB_ACCOUNTS_ENABLED", raising=False)
+    enabled, url = launcher._control_accounts(
+        LauncherConfig(
+            distro="Ubuntu",
+            workspace="/ws",
+            python="/py",
+            control_db_url="mysql+pymysql://u:p@127.0.0.1/db",
+        )
+    )
+    assert enabled is True
+    assert url.startswith("mysql+pymysql")
+
+
+def test_control_accounts_can_be_disabled_explicitly(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_WEB_ACCOUNTS_ENABLED", "0")
+    enabled, url = launcher._control_accounts(
+        LauncherConfig(
+            distro="Ubuntu",
+            workspace="/ws",
+            python="/py",
+            control_db_url="mysql+pymysql://u:p@127.0.0.1/db",
+        )
+    )
+    assert enabled is False
+    assert url == ""

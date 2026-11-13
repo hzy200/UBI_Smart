@@ -25,6 +25,7 @@ from ubismart.events import (
     RunFinished,
     StepFinished,
     StepStarted,
+    TaskBlocked,
     ToolCallFinished,
     ToolCallStarted,
     Verification,
@@ -52,6 +53,15 @@ def _render(events) -> str:
 def _text() -> str:
     # clear=False：默认会清空记录缓冲，同一次输出读两遍就变成空串
     return cli_app.console.export_text(clear=False)
+
+
+def test_task_blocked_is_rendered() -> None:
+    text = _render(
+        [TaskBlocked(task_id="t1", role="explore", reason="依赖失败")]
+    )
+    assert "t1" in text
+    assert "阻塞" in text
+    assert "依赖失败" in text
 
 
 # ---------------- 计划与步进 ----------------

@@ -449,7 +449,14 @@ def _register_import_session(app: FastAPI, deps: SessionDeps) -> None:
         public_thread = created["thread_id"]
         tenant = deps.tenant(user)
         try:
-            save_transcript(tenant, public_thread, messages)
+            await asyncio.to_thread(
+                save_transcript,
+                tenant,
+                public_thread,
+                messages,
+                control_store=deps.control_store,
+                owner=user.name,
+            )
         except OSError as exc:
             with deps.registry_lock:
                 deps.session_configs.pop((user.name, public_thread), None)
@@ -669,7 +676,13 @@ def _register_export_session(app: FastAPI, deps: SessionDeps) -> None:
             )
         ).strip()
         if format == "json":
-            transcript, _ = load_transcript(tenant, public_thread)
+            transcript, _ = await asyncio.to_thread(
+                load_transcript,
+                tenant,
+                public_thread,
+                control_store=deps.control_store,
+                owner=user.name,
+            )
             return {
                 "format": "json",
                 "version": 1,

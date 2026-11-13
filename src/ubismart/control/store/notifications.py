@@ -78,21 +78,7 @@ class NotificationsMixin:
             )
             session.add(row)
             session.flush()
-            stale = session.scalars(
-                select(ControlNotification.id)
-                .where(ControlNotification.tenant == scope)
-                .order_by(
-                    ControlNotification.created_at.desc(),
-                    ControlNotification.id.desc(),
-                )
-                .offset(200)
-            ).all()
-            if stale:
-                session.execute(
-                    delete(ControlNotification).where(
-                        ControlNotification.id.in_(list(stale))
-                    )
-                )
+            # 不在此处自动裁剪旧通知：保留期清理必须人工确认。
             return self._notification_row(row)
 
     def list_notifications(

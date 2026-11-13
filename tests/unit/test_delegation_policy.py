@@ -9,6 +9,7 @@ from __future__ import annotations
 from ubismart.agents.policy import (
     RepoProfile,
     delegation_policy,
+    estimate_parallel_width,
     profile_workspace,
     should_orchestrate,
 )
@@ -145,8 +146,40 @@ def test_should_orchestrate_handles_readonly_and_small_edits() -> None:
 
     assert should_orchestrate("解释 app/main.py 的启动流程", profile, _settings()) is False
     assert should_orchestrate("修一下 README 的 typo", profile, _settings()) is False
-    # 带写动作的"怎么..."不是只读问答。
-    assert should_orchestrate("怎么实现登录重试", profile, _settings()) is True
+    # 带写动作的"怎么..."不是只读问答；但单工作线仍走 direct，
+    # 只有多交付物信号才进编排。
+    assert should_orchestrate("怎么实现登录重试", profile, _settings()) is False
+    assert (
+        should_orchestrate(
+            "同时实现登录重试和审计日志", profile, _settings()
+        )
+        is True
+    )
+
+
+def test_parallel_width_prior_distinguishes_serial_and_multi() -> None:
+    profile = RepoProfile(file_count=50)
+
+    assert estimate_parallel_width("修复登录失败", profile) == 1
+    assert estimate_parallel_width("重构认证流程", profile) >= 2
+    assert (
+        estimate_parallel_width(
+            "同时实现登录重试和审计日志", profile
+        )
+        >= 2
+    )
+    assert (
+        estimate_parallel_width(
+            "修改 app/a.py、app/b.py 和 pkg/c.py", profile
+        )
+        >= 2
+    )
+    assert (
+        estimate_parallel_width(
+            "1. 加折扣\n2. 补测试\n3. 更新文档", profile
+        )
+        >= 2
+    )
 
 
 def test_should_orchestrate_can_be_disabled() -> None:

@@ -1,7 +1,90 @@
 .sidebar-head { display: flex; align-items: center; justify-content: space-between; }
 .session-form { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 12px; }
+.session-form-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 7px 9px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel-2) 60%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+}
+.session-form-toggle:hover { color: var(--text); border-color: var(--border); }
+.session-form-toggle-chevron { font-size: 10px; }
+.session-quick-create { width: 100%; margin-bottom: 10px; }
 .session-form label { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .session-list { display: flex; flex-direction: column; gap: 4px; }
+.session-section-title {
+  margin: 12px 2px 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .03em;
+}
+.session-group-block { display: flex; flex-direction: column; gap: 2px; }
+.session-folder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+}
+.session-folder:hover {
+  background: var(--panel-2);
+  border-color: var(--border-subtle);
+  color: var(--text);
+}
+.session-folder-icon { width: 15px; height: 15px; color: var(--muted); flex: 0 0 auto; }
+.session-folder-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-folder-count { color: var(--muted); font-size: 10px; font-weight: 500; }
+.session-folder-time { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.session-folder-chevron { width: 10px; color: var(--muted); font-size: 10px; text-align: center; }
+.session-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 10px;
+  padding-left: 14px;
+  border-left: 1px solid var(--border-subtle);
+}
+.session-item { padding: 6px 8px; }
+.session-item .t { gap: 6px; font-size: 12.5px; }
+.session-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-time {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.session-check { opacity: 0; transition: opacity var(--motion-fast); }
+.session-item:hover .session-check,
+.session-item.active .session-check,
+.session-check:checked { opacity: 1; }
 .session-group {
   margin: 10px 0 2px; padding-top: 8px;
   border-top: 1px solid var(--border);
@@ -38,7 +121,14 @@
 }
 .session-item .t > span:last-child { overflow: hidden; text-overflow: ellipsis; }
 .session-pin { color: var(--warn); font-size: 11px; flex: 0 0 auto; }
-.session-check { flex: 0 0 auto; margin: 0; }
+.session-check {
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
 .session-unread-dot {
   width: 6px; height: 6px; border-radius: 50%;
   background: var(--accent); flex: 0 0 auto;
@@ -128,3 +218,40 @@
     0 0 0 1px var(--accent-soft);
 }
 .session-tag { background: color-mix(in srgb, var(--panel-2) 70%, transparent); }
+
+/* 资料库入口：放在会话列表上方，带一句用途说明，避免被误认为会话附件。 */
+.library-entry {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  margin: 8px 0 4px; padding: 7px 9px;
+  text-align: left; border: 1px solid var(--border-subtle);
+  border-radius: 10px; background: color-mix(in srgb, var(--panel-2) 55%, transparent);
+}
+.library-entry:hover {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--panel-2) 80%, transparent);
+}
+.library-entry-icon {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 8px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.library-entry-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.library-entry-title { color: var(--text); font-size: 12px; font-weight: 600; }
+.library-entry-hint {
+  color: var(--muted); font-size: 10px; line-height: 1.35;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.library-entry-count {
+  flex: 0 0 auto; min-width: 18px; padding: 1px 6px;
+  border-radius: 999px; font-size: 10px; text-align: center;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.library-intro {
+  display: flex; flex-direction: column; gap: 3px;
+  margin-bottom: 8px; padding: 8px 10px;
+  border: 1px solid var(--border-subtle); border-radius: 10px;
+  background: color-mix(in srgb, var(--panel-2) 45%, transparent);
+  color: var(--muted); font-size: 11px; line-height: 1.5;
+}
+.library-intro strong { color: var(--text); font-size: 12px; }

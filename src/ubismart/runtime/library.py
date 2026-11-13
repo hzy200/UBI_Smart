@@ -22,12 +22,16 @@ class LibraryMixin:
     """资料库方法集；只被 `AgentRuntime` 继承。"""
 
     def _library_store(self) -> LibraryStore:
+        # 资料库根是 WSL 路径。host 工作区的 runtime 会把 _sandbox 换成
+        # 走 A2L 的执行代理，用它访问 WSL 目录会被宿主策略拒绝；这里改用
+        # 未包装的本地沙箱（A3 本身运行在 WSL）。
+        sandbox = getattr(self, "_base_sandbox", self._sandbox)
         root = ensure_library_root(
-            self.settings, self._sandbox, self.workspace
+            self.settings, sandbox, self.workspace
         )
         embedder, _embedding_error = make_library_embedder(self.settings)
         return LibraryStore(
-            SandboxFs(self._sandbox, root),
+            SandboxFs(sandbox, root),
             root,
             max_items=self.settings.library_max_items,
             max_item_bytes=self.settings.library_max_item_bytes,

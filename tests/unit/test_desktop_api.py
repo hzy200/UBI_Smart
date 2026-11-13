@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
+import sys
+import types
+
+import pytest
 
 from ubismart.desktop import api as desktop_api
 from ubismart.desktop.config import LauncherConfig
@@ -185,3 +190,85 @@ def test_origin_helpers_normalize_and_validate() -> None:
     assert desktop_api.is_loopback_origin("http://127.0.0.1:8780")
     assert desktop_api.is_loopback_origin("http://localhost:8780")
     assert not desktop_api.is_loopback_origin("https://example.com")
+
+
+def test_pick_folder_marshals_dialog_to_ui_thread(monkeypatch) -> None:
+    called: list[str] = []
+
+    class _Native:
+        InvokeRequired = True
+
+        def Invoke(self, action) -> None:
+            called.append("invoke")
+            action()
+
+    class _Window:
+        native = _Native()
+
+        def create_file_dialog(self, dialog_type):
+            assert dialog_type == 10
+            return ("C:\\work",)
+
+    fake_webview = types.SimpleNamespace(
+        windows=[_Window()],
+        FileDialog=types.SimpleNamespace(FOLDER=10),
+    )
+    monkeypatch.setitem(sys.modules, "webview", fake_webview)
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    fake_system = types.ModuleType("System")
+    fake_system.Action = lambda function: function
+    monkeypatch.setitem(sys.modules, "System", fake_system)
+
+    assert _bridge().pick_folder() == "/mnt/c/work"
+    assert called == ["invoke"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="原生拖动仅 Windows")
+def test_window_start_drag_uses_native_caption(monkeypatch) -> None:
+    import ctypes
+
+    events: list[object] = []
+
+    class _User32:
+        def ReleaseCapture(self) -> None:
+            events.append("release")
+
+        def SendMessageW(self, hwnd, message, wparam, lparam) -> None:
+            events.append((hwnd, message, wparam, lparam))
+
+    class _Handle:
+        def ToInt64(self) -> int:
+            return 42
+
+    invoked: list[str] = []
+
+    class _Native:
+        Handle = _Handle()
+        InvokeRequired = True
+
+        def Invoke(self, action) -> None:
+            invoked.append("ui")
+            action()
+
+    window = types.SimpleNamespace(native=_Native())
+    monkeypatch.setattr(desktop_api, "_active_window", lambda: window)
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(user32=_User32())
+    )
+    monkeypatch.setitem(sys.modules, "clr", types.ModuleType("clr"))
+    fake_system = types.ModuleType("System")
+    fake_system.Action = lambda function: function
+    monkeypatch.setitem(sys.modules, "System", fake_system)
+
+    assert _bridge().window_start_drag() == {"ok": True}
+    assert invoked == ["ui"]
+    assert events[0] == "release"
+    assert events[1] == (42, 0x00A1, 0x0002, 0)
+
+
+def test_window_start_drag_without_window(monkeypatch) -> None:
+    monkeypatch.setattr(desktop_api, "_active_window", lambda: None)
+    if os.name != "nt":
+        pytest.skip("该分支只在 Windows 生效")
+    result = _bridge().window_start_drag()
+    assert result["ok"] is False

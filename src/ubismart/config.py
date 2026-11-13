@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY")
     deepseek_base_url: str = Field(default="https://api.deepseek.com", alias="DEEPSEEK_BASE_URL")
     deepseek_model: str = Field(default="deepseek-chat", alias="DEEPSEEK_MODEL")
+    # 问答收尾专用模型；空串 = 沿用主模型。解释/对比/原理类问答可用更强的
+    # 模型换取深度，代价是额外一次调用与更高延迟。
+    answer_model: str = Field(default="", alias="AGENT_ANSWER_MODEL")
     # 可选多 provider JSON；空 = 只用 DEEPSEEK_* 单 provider。
     # [{"name":"deepseek","base_url":"...","api_key":"...","model":"...",
     #   "priority":0}, {"name":"backup","api_key_env":"BACKUP_API_KEY",...}]
@@ -545,7 +548,11 @@ class Settings(BaseSettings):
     # ---------- 上下文裁剪 ----------
     # 0 表示不裁剪；这些值作用于发给模型的历史，不改写会话状态
     context_max_chars: int = Field(default=60_000, alias="AGENT_CONTEXT_MAX_CHARS")
-    context_max_tokens: int = Field(default=0, alias="AGENT_CONTEXT_MAX_TOKENS")
+    # token 上限默认开启作安全网：字符预算仍是主口径，这一层兜住
+    # token 密度高（中文/代码）导致字符预算低估的情况。
+    context_max_tokens: int = Field(
+        default=80_000, alias="AGENT_CONTEXT_MAX_TOKENS"
+    )
     context_keep_recent: int = Field(default=12, alias="AGENT_CONTEXT_KEEP_RECENT")
     context_tool_chars: int = Field(default=1_500, alias="AGENT_CONTEXT_TOOL_CHARS")
     # run 级文件内容缓存的字节上限（LRU）。0 = 关闭缓存。
@@ -832,7 +839,7 @@ class Settings(BaseSettings):
     )
     # survey 先只收集廉价画像；repo_map 等到确认要编排后再构建。
     orchestrator_repo_map_lazy: bool = Field(
-        default=False, alias="AGENT_ORCHESTRATOR_REPO_MAP_LAZY"
+        default=True, alias="AGENT_ORCHESTRATOR_REPO_MAP_LAZY"
     )
     # 任务图校验失败时，先带错误反馈让模型修一次，再决定是否整图降级。
     # 默认开启；若要回到「校验失败立即降级」的旧行为，设为 false。
@@ -1501,6 +1508,10 @@ class Settings(BaseSettings):
     # 空 = 继续用 gui-sessions.json / 本地文件（Standalone 与旧部署）。
     # 例：mysql+pymysql://user:pass@127.0.0.1/coding_agent
     control_db_url: str = Field(default="", alias="AGENT_CONTROL_DB_URL")
+    # 迁移账号（DDL/TRIGGER）；空 = SQLite 回退 control_db_url。
+    control_db_migrate_url: str = Field(
+        default="", alias="AGENT_CONTROL_DB_MIGRATE_URL"
+    )
     # SQLite/开发环境自动建表；MySQL 生产迁移用 alembic upgrade 或
     # control_server --migrate（迁移前自动备份）。
     control_db_auto_create: bool = Field(

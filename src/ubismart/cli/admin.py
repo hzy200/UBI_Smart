@@ -36,15 +36,21 @@ def register_admin_commands(app: typer.Typer, console) -> None:
         from ubismart.config import get_settings
         from ubismart.control.accounts import AccountError
         from ubismart.control.bootstrap import create_first_admin
+        from ubismart.control.write_guard import confirmed_writes
 
         try:
-            row = create_first_admin(
-                get_settings(),
-                username,
-                password,
-                email=email,
-                role=role,
-            )
+            with confirmed_writes(
+                actor=username,
+                action="cli admin create",
+                source="cli",
+            ):
+                row = create_first_admin(
+                    get_settings(),
+                    username,
+                    password,
+                    email=email,
+                    role=role,
+                )
         except AccountError as exc:
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(code=1) from exc

@@ -54,6 +54,9 @@ export interface ContextTrimmedEvent {
   before_tokens: number;
   after_tokens: number;
   escalated: boolean;
+  budget_chars: number;
+  budget_tokens: number;
+  reported_tokens: number;
 }
 
 export interface CostReportEvent {

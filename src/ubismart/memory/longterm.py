@@ -614,12 +614,13 @@ class LongTermMemory:
         query: str = "",
         limit: int = 8,
         *,
-        fallback: bool = True,
+        fallback: bool = False,
     ) -> list[str]:
-        """BM25 检索；`fallback=True` 时无命中回退到最早的前 `limit` 条。
+        """BM25 检索；无命中时默认返回空，不强行回退前 `limit` 条。
 
         权重来自 meta：pinned、priority 与 updated_at 时间衰减。
-        `limit<=0` 表示不限制；事实数不超过 limit 时保持文件顺序。
+        `limit<=0` 表示不限制；`fallback=True` 只保留给显式需要
+        “没有相关记忆时给几条通用事实”的调用方。
         """
         facts = self.load()
         unsafe = set(self.last_unsafe)
@@ -830,7 +831,8 @@ class LayeredMemory:
                 merged.append(fact)
             if len(merged) >= limit:
                 break
-        return merged or self.load()[:limit]
+        # 没有相关命中就返回空；不要再塞前 N 条无关事实。
+        return merged
 
     def add(
         self,

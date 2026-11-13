@@ -1,10 +1,11 @@
-<header x-show="ready" x-cloak>
+<header x-show="ready" x-cloak
+        @mousedown="startWindowDrag" @dblclick="onHeaderDblClick">
   <button class="icon-btn" @click="toggleSidebar" :aria-label="i18n.header.toggleSidebar"
           :aria-expanded="sidebarExpanded" aria-controls="sidebar-panel"
           :title="i18n.header.toggleSidebarHint">
     <svg class="icon" aria-hidden="true"><use href="#i-panel-left"></use></svg>
   </button>
-  <div class="brand pywebview-drag-region" @dblclick="toggleDesktopMaximize">
+  <div class="brand pywebview-drag-region">
     <span class="brand-mark" aria-hidden="true">
       <svg viewBox="0 0 24 24"><path d="M7 6l5 6-5 6"/><path d="M14 18h4"/></svg>
     </span>
@@ -12,7 +13,12 @@
   </div>
   <span class="meta model" :title="modelLabel" x-text="modelLabel"></span>
   <span class="badge" :class="badgeClasses" x-text="accessLabel"></span>
-  <span class="meta workspace" :title="workspaceLabel">
+  <span class="meta account" x-show="accountLabel" :title="accountTitle">
+    <svg class="icon meta-icon" aria-hidden="true"><use href="#i-user"></use></svg>
+    <span x-text="accountLabel"></span>
+  </span>
+  <span class="meta workspace" :title="workspaceTitle"
+        :aria-label="workspaceTitle">
     <svg class="icon meta-icon" aria-hidden="true"><use href="#i-folder"></use></svg>
     <span class="workspace-path" x-text="workspaceLabel"></span>
   </span>
@@ -21,7 +27,7 @@
     <span x-text="i18n.header.command"></span>
     <kbd>Ctrl Shift P</kbd>
   </button>
-  <span class="spacer pywebview-drag-region" @dblclick="toggleDesktopMaximize"></span>
+  <span class="spacer pywebview-drag-region"></span>
   <div class="header-actions">
     <button class="icon-btn" @click="toggleInspector" :aria-label="i18n.header.toggleInspector"
             :aria-expanded="inspectorExpanded" aria-controls="inspector-panel"

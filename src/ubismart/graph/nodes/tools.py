@@ -27,6 +27,7 @@ from ubismart.execution.context import tool_execution_context
 from ubismart.graph.nodes.approve import tool_level
 from ubismart.graph.plan import EXPLORE, current_step_kind
 from ubismart.graph.state import AgentState
+from ubismart.platform.blocking import run_blocking
 from ubismart.platform.concurrency import ConcurrencyGovernor
 from ubismart.protocol.messages import last_human_text
 from ubismart.sandbox.policy import APPROVED, AUTO, DENIED, DENY, CommandLevel
@@ -311,6 +312,96 @@ class _ToolDeps:
     max_concurrent_tools: int
     journal: ToolJournal | None
     governor: ConcurrencyGovernor | None
+    # (thread_id, call_id, full_text) -> artifact 相对路径
+    artifact_writer: Callable[[str, str, str], str] | None = None
+
+
+TOOL_TEXT_MAX_CHARS = 6_000
+TOOL_TEXT_MAX_LINES = 80
+# 给模型看的 artifact 只保留关键字段；完整 artifact 仍在 ToolMessage.artifact。
+_MODEL_ARTIFACT_KEYS = (
+    "kind",
+    "ok",
+    "partial",
+    "path",
+    "action",
+    "bytes_written",
+    "lines_read",
+    "lines_total",
+    "added",
+    "removed",
+    "snapshot_id",
+    "command",
+    "exit_code",
+    "timed_out",
+    "rejected",
+    "level",
+    "level_label",
+    "files",
+    "duration_ms",
+    "decision",
+    "error",
+    "note",
+    "diff",
+)
+
+
+def _model_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for key in _MODEL_ARTIFACT_KEYS:
+        if key not in artifact:
+            continue
+        value = artifact[key]
+        if key == "diff":
+            # 小 diff 直接给模型；大 diff 只在 artifact/工具文本里，避免
+            # 把整份补丁塞进上下文。
+            if isinstance(value, str) and len(value) > 800:
+                continue
+        if isinstance(value, str) and len(value) > 300:
+            value = value[:300] + "…"
+        elif isinstance(value, list):
+            value = value[:20]
+        compact[key] = value
+    return compact
+
+
+async def _clip_tool_text(
+    ctx: _ToolDeps,
+    thread_id: str,
+    call_id: str,
+    name: str,
+    text: str,
+) -> str:
+    """大结果只回灌前 N 行/字符，并把完整内容落 artifact。
+
+    模型需要细节时用 `file_read` 回读 artifact；没有 writer 时退化为
+    明确的截断提示，避免把整份 diff/文件塞进历史。
+    """
+    lines = text.splitlines()
+    if (
+        len(text) <= TOOL_TEXT_MAX_CHARS
+        and len(lines) <= TOOL_TEXT_MAX_LINES
+    ):
+        return text
+    clipped = "\n".join(lines[:TOOL_TEXT_MAX_LINES])
+    if len(clipped) > TOOL_TEXT_MAX_CHARS:
+        clipped = clipped[:TOOL_TEXT_MAX_CHARS]
+    pointer = ""
+    if ctx.artifact_writer is not None:
+        try:
+            rel = await run_blocking(
+                ctx.artifact_writer, thread_id, call_id, text
+            )
+        except Exception:  # noqa: BLE001 - 落盘失败只影响可追溯性
+            rel = ""
+        if rel:
+            pointer = f"\n完整结果：{rel}（可用 file_read 回读）"
+    if not pointer:
+        pointer = (
+            f"\n…（已截断，完整内容共 {len(lines)} 行；"
+            "可用 file_read offset/limit 回读文件或缩小命令输出）"
+        )
+    return clipped + pointer
 
 
 async def _run_delegate(
@@ -475,7 +566,7 @@ async def _run_read_only(
             async with tool_pool.lease(priority=10, timeout=tool_timeout):
                 with tool_execution_context(thread_id, call_id):
                     content, artifact = unpack(
-                        await asyncio.to_thread(
+                        await run_blocking(
                             tool.invoke, args, config
                         )
                     )
@@ -483,19 +574,22 @@ async def _run_read_only(
             async with tool_semaphore:  # type: ignore[union-attr]
                 with tool_execution_context(thread_id, call_id):
                     content, artifact = unpack(
-                        await asyncio.to_thread(
+                        await run_blocking(
                             tool.invoke, args, config
                         )
                     )
     except Exception as exc:  # noqa: BLE001
         content = f"工具执行异常：{type(exc).__name__}: {exc}"
         artifact = None
+    content = await _clip_tool_text(
+        ctx, thread_id, call_id, name, content
+    )
     if isinstance(artifact, dict):
         artifact["duration_ms"] = int(
             (time.perf_counter() - started_at) * 1000
         )
         artifact["decision"] = decision
-        content = pack(content, artifact)
+        content = pack(content, _model_artifact(artifact))
     return ToolMessage(
         content=content,
         tool_call_id=call_id,
@@ -593,7 +687,13 @@ async def _invoke(
     # journal 是宿主侧文件 IO；控制面只 await 线程池结果，不在事件循环
     # 里做 stat/lock/append。
     record = (
-        await asyncio.to_thread(journal.lookup, thread_id, call_id)
+        await run_blocking(
+            journal.lookup,
+            thread_id,
+            call_id,
+            tool=name,
+            args=args,
+        )
         if use_journal
         else None
     )
@@ -616,11 +716,13 @@ async def _invoke(
         if record.get("content_truncated"):
             content += "\n（日志中的结果已截断）"
         return _InvokeOutcome(
-            content, replayed_artifact(record, name), ok=True
+            content,
+            replayed_artifact(record, name),
+            ok=bool(record.get("ok", True)),
         )
 
     if use_journal and journal is not None:
-        await asyncio.to_thread(
+        await run_blocking(
             journal.begin, thread_id, call_id, name, args
         )
     started_at = time.perf_counter()
@@ -629,7 +731,7 @@ async def _invoke(
         # 现有工具/沙箱是同步的：放进线程池，避免阻塞事件循环。
         with tool_execution_context(thread_id, call_id):
             content, artifact = unpack(
-                await asyncio.to_thread(tool.invoke, args, config)
+                await run_blocking(tool.invoke, args, config)
             )
         ok = artifact.get("ok", True) if isinstance(artifact, dict) else True
     except Exception as exc:  # noqa: BLE001 - 工具失败要回灌给模型而非中断
@@ -639,7 +741,7 @@ async def _invoke(
     if isinstance(artifact, dict):
         artifact["duration_ms"] = duration_ms
     if use_journal and journal is not None:
-        await asyncio.to_thread(
+        await run_blocking(
             journal.finish,
             thread_id,
             call_id,
@@ -647,6 +749,7 @@ async def _invoke(
             ok=bool(ok),
             content=content,
             artifact=artifact,
+            args=args,
         )
     return _InvokeOutcome(content, artifact, ok)
 
@@ -665,7 +768,11 @@ def _track_mutation(
     # 非零退出不代表没动过文件 —— 那种情况下跳过验证最危险。
     # 文件工具则相反：ok=False 就是没写成（路径越界、替换没命中…），
     # 它的 ok 正好是"改动是否发生"，所以只有它才看 ok。
-    if name == SHELL_TOOL_NAME or artifact.get("ok"):
+    if (
+        name == SHELL_TOOL_NAME
+        or artifact.get("ok")
+        or artifact.get("partial")
+    ):
         dirty = True
         run_dirty = True
         if name in _STALE_TOOLS:
@@ -790,12 +897,18 @@ async def _process_call(
         dirty = True
         run_dirty = True
     if outcome.finalized:
+        content = await _clip_tool_text(
+            ctx, thread_id, call_id, name, outcome.content
+        )
+        artifact = outcome.artifact
+        if isinstance(artifact, dict):
+            content = pack(content, _model_artifact(artifact))
         return (
             ToolMessage(
-                content=pack(outcome.content, outcome.artifact),
+                content=content,
                 tool_call_id=call_id,
                 name=name,
-                artifact=outcome.artifact,
+                artifact=artifact,
             ),
             dirty,
             run_dirty,
@@ -803,6 +916,9 @@ async def _process_call(
         )
 
     content, artifact = outcome.content, outcome.artifact
+    content = await _clip_tool_text(
+        ctx, thread_id, call_id, name, content
+    )
     # 执行过的调用补上审批结果，供审计区分 auto 与 approved
     if isinstance(artifact, dict):
         artifact["decision"] = decision
@@ -810,7 +926,7 @@ async def _process_call(
             dirty, run_dirty, stale_paths, content = _track_mutation(
                 name, args, artifact, content, dirty, run_dirty, stale_paths
             )
-        content = pack(content, artifact)
+        content = pack(content, _model_artifact(artifact))
 
     return (
         ToolMessage(
@@ -854,22 +970,30 @@ async def _run_tools(
     parent_request = last_human_text(state["messages"])
     cwd = str(state.get("cwd", ""))
     remaining = max(effective_max - delegate_calls, 0)
-    delegate_messages, scheduled = await _schedule_delegates(
-        ctx,
-        calls,
-        approvals,
-        state,
-        config,
-        parent_request=parent_request,
-        cwd=cwd,
-        delegation_allowed=delegation_allowed,
-        on_explore_step=on_explore_step,
-        remaining=remaining,
+    # 委派与普通只读调用互不依赖，同时启动。两批内部各自受并发池约束，
+    # 合并 await 只是去掉「先等完全部子智能体、再读文件」的空档。
+    (
+        delegate_result,
+        parallel_messages,
+    ) = await asyncio.gather(
+        _schedule_delegates(
+            ctx,
+            calls,
+            approvals,
+            state,
+            config,
+            parent_request=parent_request,
+            cwd=cwd,
+            delegation_allowed=delegation_allowed,
+            on_explore_step=on_explore_step,
+            remaining=remaining,
+        ),
+        _schedule_read_only(
+            ctx, calls, approvals, state, config, thread_id
+        ),
     )
+    delegate_messages, scheduled = delegate_result
     delegate_calls += scheduled
-    parallel_messages = await _schedule_read_only(
-        ctx, calls, approvals, state, config, thread_id
-    )
 
     results: list[ToolMessage] = []
     for call in calls:
@@ -912,6 +1036,7 @@ def make_tools_node(
     max_concurrent_tools: int = 4,
     journal: ToolJournal | None = None,
     governor: ConcurrencyGovernor | None = None,
+    artifact_writer: Callable[[str, str, str], str] | None = None,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
     ctx = _ToolDeps(
         tool_map={tool.name: tool for tool in tools},
@@ -921,6 +1046,7 @@ def make_tools_node(
         max_concurrent_tools=max_concurrent_tools,
         journal=journal,
         governor=governor,
+        artifact_writer=artifact_writer,
     )
 
     async def run_tools(

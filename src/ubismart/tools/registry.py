@@ -43,6 +43,7 @@ def build_tools(
     allow_write: bool = False,
     allow_execution: bool = True,
     sandbox: Any | None = None,
+    library_sandbox: Any | None = None,
     write_scope: list[str] | None = None,
     read_cache: MutableMapping[str, bytes] | None = None,
     file_access: Any | None = None,
@@ -51,11 +52,15 @@ def build_tools(
     host_snapshots: Any | None = None,
     host_root: str = "",
     host_exec: Any | None = None,
+    groups: frozenset[str] | None = None,
 ) -> list[BaseTool]:
     """构造本次会话的全部工具。
 
     注意：放行与否**不在这里决定**，而是由 approval_gate + tools 节点依据
     SessionPolicy 逐次判定。这里只决定「暴露哪些工具」。
+
+    `groups` 为 None 时构建全部工具（默认）；传入集合时只构建命中的组，
+    供只需要文件/检索能力的 worker 跳过 shell/git/LSP/文档等构造与探测。
 
     `allow_execution=False`（只读会话）时，符号检索退回 AST，code_intel 不启动
     LSP 进程；这是“只读 = 不可运行”的防线。
@@ -66,6 +71,12 @@ def build_tools(
     settings = settings or get_settings()
     sandbox = sandbox or build_sandbox(settings)
 
+    def on(group: str) -> bool:
+        return groups is None or group in groups
+    # 资料库存在 A3 的 WSL 目录里，与 host/sandbox 工作区无关；
+    # host 会话要检索时必须用未包装的本地沙箱，而不是宿主执行代理。
+    library_sandbox = library_sandbox or sandbox
+
     if host_mode:
         # host 只暴露文件/检索；shell、git、依赖、测试、记忆都不碰。
         # 写工具只有在注入 HostFs + HostSnapshotStore 时才开放，避免退回
@@ -74,55 +85,62 @@ def build_tools(
             allow_write and host_fs is not None and host_snapshots is not None
         )
         host_tools: list[BaseTool] = []
-        host_tools += build_file_tools(
-            settings,
-            sandbox,
-            allow_write=host_write,
-            read_cache=read_cache,
-            file_access=file_access,
-            fs=host_fs,
-            snapshots=host_snapshots,
-            root=host_root,
-        )
-        host_tools += build_document_tools(
-            settings,
-            sandbox,
-            allow_write=host_write,
-            file_access=file_access,
-            fs=host_fs,
-            root=host_root,
-            snapshots=host_snapshots,
-        )
-        host_tools += build_vision_tools(
-            settings,
-            sandbox,
-            file_access=file_access,
-            fs=host_fs,
-            root=host_root,
-        )
-        host_tools += build_report_tools(
-            settings,
-            sandbox,
-            allow_write=host_write,
-            file_access=file_access,
-            fs=host_fs,
-            root=host_root,
-            snapshots=host_snapshots,
-        )
-        host_tools += [
-            tool
-            for tool in build_search_tools(
-                settings, sandbox, file_access=file_access
+        if on("files"):
+            host_tools += build_file_tools(
+                settings,
+                sandbox,
+                allow_write=host_write,
+                read_cache=read_cache,
+                file_access=file_access,
+                fs=host_fs,
+                snapshots=host_snapshots,
+                root=host_root,
             )
-            if tool.name == "find_files"
-        ]
+        if on("documents"):
+            host_tools += build_document_tools(
+                settings,
+                sandbox,
+                allow_write=host_write,
+                file_access=file_access,
+                fs=host_fs,
+                root=host_root,
+                snapshots=host_snapshots,
+            )
+        if on("vision"):
+            host_tools += build_vision_tools(
+                settings,
+                sandbox,
+                file_access=file_access,
+                fs=host_fs,
+                root=host_root,
+            )
+        if on("report"):
+            host_tools += build_report_tools(
+                settings,
+                sandbox,
+                allow_write=host_write,
+                file_access=file_access,
+                fs=host_fs,
+                root=host_root,
+                snapshots=host_snapshots,
+            )
+        if on("search"):
+            host_tools += [
+                tool
+                for tool in build_search_tools(
+                    settings, sandbox, file_access=file_access
+                )
+                if tool.name == "find_files"
+            ]
         # 资料库存在服务器侧，与 host/sandbox 工作区无关；host 会话也可检索。
-        host_tools += build_library_tools(
-            settings, sandbox, read_cache=read_cache
-        )
+        if on("library"):
+            host_tools += build_library_tools(
+                settings, library_sandbox, read_cache=read_cache
+            )
         profile = str(settings.security_profile or "").lower()
         if (
-            host_exec is not None
+            on("host_exec")
+            and host_exec is not None
             and settings.host_broker_exec_enabled
             and profile not in {"untrusted", "production", "ops"}
         ):
@@ -131,62 +149,77 @@ def build_tools(
             host_tools.append(build_host_exec_tool(host_exec))
         return [_instrument(tool) for tool in host_tools]
 
-    tools: list[BaseTool] = [
-        build_shell_tool(settings, sandbox, read_cache=read_cache)
-    ]
+    tools: list[BaseTool] = []
+    if on("shell"):
+        tools.append(
+            build_shell_tool(settings, sandbox, read_cache=read_cache)
+        )
     # 其余工具与 shell 共用同一个 sandbox 实例，工作区边界一致
-    tools += build_file_tools(
-        settings,
-        sandbox,
-        allow_write=allow_write,
-        write_scope=write_scope,
-        read_cache=read_cache,
-        file_access=file_access,
-    )
-    tools += build_document_tools(
-        settings,
-        sandbox,
-        allow_write=allow_write,
-        write_scope=write_scope,
-        file_access=file_access,
-    )
-    tools += build_vision_tools(
-        settings, sandbox, file_access=file_access
-    )
-    tools += build_report_tools(
-        settings,
-        sandbox,
-        allow_write=allow_write,
-        write_scope=write_scope,
-        file_access=file_access,
-    )
-    tools += build_memory_tools(
-        settings,
-        sandbox,
-        allow_write=allow_write,
-        read_cache=read_cache,
-    )
-    tools += build_library_tools(
-        settings, sandbox, read_cache=read_cache
-    )
-    tools += build_git_tools(settings, sandbox)
-    tools += build_deps_tools(settings, sandbox)
-    tools += build_search_tools(
-        settings, sandbox, file_access=file_access
-    )
-    tools.append(
-        build_symbol_tool(
-            settings, sandbox, allow_lsp=allow_execution
+    if on("files"):
+        tools += build_file_tools(
+            settings,
+            sandbox,
+            allow_write=allow_write,
+            write_scope=write_scope,
+            read_cache=read_cache,
+            file_access=file_access,
         )
-    )
-    tools.append(
-        build_code_intel_tool(
-            settings, sandbox, allow_lsp=allow_execution
+    if on("documents"):
+        tools += build_document_tools(
+            settings,
+            sandbox,
+            allow_write=allow_write,
+            write_scope=write_scope,
+            file_access=file_access,
         )
-    )
-    tools.append(build_test_tool(settings, sandbox))
+    if on("vision"):
+        tools += build_vision_tools(
+            settings, sandbox, file_access=file_access
+        )
+    if on("report"):
+        tools += build_report_tools(
+            settings,
+            sandbox,
+            allow_write=allow_write,
+            write_scope=write_scope,
+            file_access=file_access,
+        )
+    if on("memory"):
+        tools += build_memory_tools(
+            settings,
+            sandbox,
+            allow_write=allow_write,
+            read_cache=read_cache,
+        )
+    if on("library"):
+        tools += build_library_tools(
+            settings, library_sandbox, read_cache=read_cache
+        )
+    if on("git"):
+        tools += build_git_tools(settings, sandbox)
+    if on("deps"):
+        tools += build_deps_tools(settings, sandbox)
+    if on("search"):
+        tools += build_search_tools(
+            settings, sandbox, file_access=file_access
+        )
+    if on("symbols"):
+        tools.append(
+            build_symbol_tool(
+                settings, sandbox, allow_lsp=allow_execution
+            )
+        )
+    if on("code_intel"):
+        tools.append(
+            build_code_intel_tool(
+                settings, sandbox, allow_lsp=allow_execution
+            )
+        )
+    if on("test"):
+        tools.append(build_test_tool(settings, sandbox))
     if (
-        settings.deep_workflows_enabled
+        on("knowledge")
+        and settings.deep_workflows_enabled
         and settings.knowledge_artifacts_enabled
     ):
         tools += build_knowledge_tools(settings, sandbox)

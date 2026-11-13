@@ -21,7 +21,8 @@ note: |
 > 影响分析、轻量 repo map（survey → planner → explore/implement）、
 > AST 符号检索 `symbol_search`、可选 LSP 客户端（initialize /
 > workspace-symbol / definition / references / pull+publish diagnostics）、
-> 批量快照读写、常驻 WSL shell 会话池（默认开启，异常自动回退）、
+> 批量快照读写（失败逆序回滚；回滚失败标记 `partial`）、常驻 WSL shell 会话池
+> （默认开启，异常进入冷却后自动重试；半开探测失败会释放探测位）、
 > 共享文件多 worker 的 3-way 合并（临时 index 预演，冲突只回滚所在连通分量）、
 > steering 队列跨进程持久化并绑定 `run_id`、Web/CLI 实时控制入口（SSE 审批 /
 > pause/cancel/add/replan / resume + `agent steer` / `agent resume`）、
@@ -253,14 +254,18 @@ class TaskSpec(TypedDict):
 - 依赖 failed/blocked → 该任务标 `blocked`；同类失败立即短路；
 - 失败任务在额度内带上次失败上下文重试（`retry_context`），额度用尽才阻塞下游；
 - 动态只读提议在 worker 完成点校验并立即入队；
-- `orchestrator_checkpoint_every` **只按完成数**形成 checkpoint/steering 边界
-  （drain 在飞任务后返回父图），不再限制每个边界能启动几个；pause 只在边界
-  `interrupt()`；
+- `orchestrator_checkpoint_every` **只按完成数**形成 steering 检查边界，
+  不再限制每个边界能启动几个；没有待消费指令时边界不停止派发，只有
+  pause/add/replan/cancel、deadline 或预算耗尽才 drain 后在边界 `interrupt()`；
 - token 预留优先用同角色历史实际用量的 EWMA；预算不足时 next-fit 选择可容纳
-  的任务，而不是把所有 pending 一起标 blocked；
+  的任务，而不是把所有 pending 一起标 blocked。预留只用于准入；worker 硬
+  上限取显式任务预算 / 角色总预算 / `orchestrator_task_tokens`，否则用角色
+  下限（explore/review 32k、implement 64k），不能直接把 2k/3k 预留当硬上限；
 - 全局 `orchestrator_run_deadline_s` 与每个 worker 的独立 timeout 共同兜底；
 - 429/限流时临时降低并发并按 `orchestrator_rate_limit_backoff_s` 指数退避，
   成功后逐步恢复；
+- 重复动作熔断按 `task_id` 隔离：不同 worker 读同一文件/搜同一个词是正常并行，
+  不是死循环；`loop_abort` 之后不再采纳 worker 提议；
 - `orchestrator_write_plan_approval=true` 时，scheduler 启动前由 `write_gate`
   一次性确认整批 `write_scope`；并发区自身不弹审批。
 
@@ -341,6 +346,11 @@ class WorkerResult(TypedDict):
 5. **回滚**：worker 的每次落盘仍有快照；**合并前主工作区的目标文件也留底**，
    `agent undo` 可以回滚已合并的编排写；合并失败可整体回退。
 6. **审批**：写 worker 的权限由 orchestrator 预授权；L2/L3 仍需审批，不能并发弹多个交互。
+7. **增量合并与晚启动 implement**：本 run 已有 `merged_paths` 时，调度器用临时
+   `GIT_INDEX_FILE` 生成一个不可见 base commit（无分支/引用），之后所有
+   顺序/晚启动 implement 的 worktree 直接基于该 SHA；主工作区此时是脏的，
+   worker 用 `allow_dirty` 跳过 CLEAN 检查。n 个 worker 只生成一次基线，
+   不再重复 `git diff` + 逐文件补丁 + apply；每次新合并后 base 失效并重生成。
 
 写 worker 默认关闭；只读编排的价值已经单独验证，写路径必须额外显式开启。
 
@@ -356,6 +366,9 @@ class WorkerResult(TypedDict):
    验证摘要、合并结果、token、artifact 路径）；`worker_context` 是它的有界文本
    投影，并在头部列出 artifact 路径，主 agent 可用 `file_read` 回读完整结果。
 5. **引用**：汇总尽量带文件/符号位置，便于主 agent 直接实现。
+
+6. **报告自检**：author 的 `report_check` 必须透传任务的 `required_sections`；
+   缺章节时按 `partial` 上报——不阻断已完成阶段，但必须在 findings/summary 中可见。
 
 `synthesize` 不生成最终答复；它把 `worker_context` 交给现有 `planner`，
 最终答复仍由 `respond` 产出，复用现有防幻觉护栏。
@@ -447,6 +460,13 @@ CLI `agent run` 本身仍是单向事件流，不提供进程内交互入口。
 - `WorkflowRevised(reason, tasks)`
 - `RunFinished` / `RunFailed` 额外带 `worker_input_tokens` /
   `worker_output_tokens`（主 agent token 仍单独记在 `input_tokens`）。
+
+`TaskBlocked` 是任务树的一等状态：Web/TUI/CLI 都必须显示 `blocked` 与原因，
+不能只在后端日志里。
+
+性能约定：事件重放从缓冲尾部反向扫描（A3）；审计读取按文件尾部块读、凑够
+limit 即停；Redis `publish` 在 `_consume` 里 `to_thread` 执行，保持 seq 顺序
+但不阻塞事件循环。repo map 默认懒加载，确认要编排后由 `plan_tasks` 构建。
 
 runtime 同时消费 `messages` / `updates` / `custom` 三种流，并用
 `worker_id:attempt` 去重：custom 已发过的事件，updates 分支不再补发；直接调用

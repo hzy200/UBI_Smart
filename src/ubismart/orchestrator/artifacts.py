@@ -66,8 +66,10 @@ class ArtifactStore:
         self._root = root
         self._run = _safe_name(run_id)
 
-    def save_result(self, result: dict[str, Any]) -> str:
-        """写一条 WorkerResult；返回相对工作区根的 artifact 路径。"""
+    def _build(
+        self, result: dict[str, Any]
+    ) -> tuple[str, str, str]:
+        """返回 `(相对路径, payload, 绝对路径)`；不落盘。"""
         task = _safe_name(str(result.get("task_id", "task")))
         attempt = max(1, int(result.get("attempt", 1) or 1))
         rel = posixpath.join(
@@ -104,8 +106,33 @@ class ArtifactStore:
                 indent=2,
                 default=str,
             )
+        return rel, payload, posixpath.join(self._root, rel)
+
+    def save_result(self, result: dict[str, Any]) -> str:
+        """写一条 WorkerResult；返回相对工作区根的 artifact 路径。"""
+        rel, payload, full_path = self._build(result)
         try:
-            self._fs.write_text(posixpath.join(self._root, rel), payload)
+            self._fs.write_text(full_path, payload)
         except (SandboxFsError, SandboxPathError):
             return ""
         return rel
+
+    def save_many(self, results: list[dict[str, Any]]) -> list[str]:
+        """一次沙箱往返写多条结果；返回与输入对齐的路径列表。
+
+        失败时整批返回空串：artifact 是诊断能力，不能拖垮运行；批量写
+        的“全量校验后一次落盘”也保证不会留下半批文件。
+        """
+        if not results:
+            return []
+        built = [self._build(result) for result in results]
+        files = {
+            full_path: payload for _rel, payload, full_path in built
+        }
+        if not files:
+            return ["" for _ in built]
+        try:
+            self._fs.write_many(files)
+        except (SandboxFsError, SandboxPathError):
+            return ["" for _ in built]
+        return [rel for rel, _payload, _full in built]

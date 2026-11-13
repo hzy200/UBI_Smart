@@ -62,10 +62,15 @@ class ControlServer:
     token: str
     port: int
     log_path: Path
+    # 账号登录模式下页面不能带静态 token，否则前端会跳过登录页。
+    include_token_in_url: bool = True
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/#token={self.token}"
+        base = f"http://127.0.0.1:{self.port}/"
+        if not self.include_token_in_url:
+            return base
+        return f"{base}#token={self.token}"
 
     def stop(self, *, timeout: float = 10.0) -> None:
         for path in ("/api/desktop/cancel_all", "/api/desktop/shutdown"):
@@ -110,6 +115,11 @@ def _env_port(name: str, default: int) -> int:
     except ValueError:
         return default
     return value if 0 < value < 65536 else default
+
+
+def resolve_agent_port() -> int:
+    """Agent 端口；桌面启动器需要提前知道以便并行启动控制面。"""
+    return _env_port("AGENT_DESKTOP_AGENT_PORT", DEFAULT_AGENT_PORT)
 
 
 def _port_available(port: int) -> bool:
@@ -218,6 +228,17 @@ def build_command(
     ]
 
 
+def _has_migrate_target(config: LauncherConfig) -> bool:
+    """只有存在 migrator URL（或 SQLite 开发库）时才自动迁移。"""
+    if os.environ.get("AGENT_CONTROL_DB_MIGRATE_URL", "").strip():
+        return True
+    db = (
+        str(config.control_db_url or "").strip()
+        or os.environ.get("AGENT_CONTROL_DB_URL", "").strip()
+    )
+    return db.startswith("sqlite")
+
+
 def build_control_command(
     config: LauncherConfig, *, port: int = 0
 ) -> list[str]:
@@ -233,14 +254,26 @@ def build_control_command(
         "--log-level",
         "warning",
     ]
-    if (
-        str(config.control_db_url or "").strip()
-        or os.environ.get("AGENT_CONTROL_DB_URL", "").strip()
-    ):
+    if _has_migrate_target(config):
         command.append("--migrate")
     if config.allow_write:
         command.append("--write")
     return command
+
+
+def _clean_line(line: str) -> str:
+    """清洗 wsl.exe 偶发混入的 UTF-16LE 输出。
+
+    配置 localhost 代理时，wsl.exe 会用 UTF-16LE 打印告警；按 UTF-8 读入
+    后每个字符间夹着 NUL，握手 JSON 会解析失败。用 surrogateescape 保留
+    原始字节，确认是 UTF-16LE 后重新解码。
+    """
+    if "\x00" not in line:
+        return line
+    raw = line.encode("utf-8", "surrogateescape")
+    if len(raw) >= 2 and raw[1::2].count(0) > len(raw) // 4:
+        return raw.decode("utf-16-le", "replace")
+    return line.replace("\x00", "")
 
 
 def _spawn(
@@ -251,12 +284,17 @@ def _spawn(
     port: int,
     log_path: Path,
     env: dict[str, str] | None = None,
-    timeout: float = 20.0,
+    timeout: float = 60.0,
 ) -> subprocess.Popen:
     log_handle = log_path.open("a", encoding="utf-8")
     creationflags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     )
+    if env is None:
+        env = dict(os.environ)
+    if Path(command[0]).name.lower() in {"wsl.exe", "wsl"}:
+        # 显式要求 UTF-8，避免 WSL 按控制台代码页输出 UTF-16LE。
+        env.setdefault("WSL_UTF8", "1")
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -264,7 +302,7 @@ def _spawn(
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors="surrogateescape",
         bufsize=1,
         creationflags=creationflags,
         env=env,
@@ -280,7 +318,8 @@ def _spawn(
     def reader() -> None:
         handshake_sent = False
         assert proc.stdout is not None
-        for line in proc.stdout:
+        for raw in proc.stdout:
+            line = _clean_line(raw)
             log_handle.write(line)
             log_handle.flush()
             tail.append(line.rstrip())
@@ -305,8 +344,12 @@ def _spawn(
         if isinstance(payload, Exception):
             raise payload
         actual = int(payload.get("port") or port)
-        wait_health(f"http://127.0.0.1:{actual}/healthz", timeout_s=15)
+        wait_health(f"http://127.0.0.1:{actual}/healthz", timeout_s=30)
     except Exception:
+        if event == "coding_agent_agent_server":
+            # 只杀 Windows 侧 wsl.exe 不会结束 WSL 内的 Agent，残留进程会
+            # 一直占着端口，让下一次启动在 bind 阶段失败。先优雅停掉。
+            _post(port, token, "/v1/shutdown")
         _stop_proc(proc, timeout=5)
         detail = "\n".join(tail[-8:])
         raise RuntimeError(detail or "无输出") from None
@@ -527,6 +570,7 @@ def start_control(
     port: int | None = None,
     token: str | None = None,
     extra_env: dict[str, str] | None = None,
+    include_token_in_url: bool = True,
 ) -> ControlServer:
     """启动 Windows 本机 A2，并把 A3 的地址与 token 注入其环境。"""
     chosen = (
@@ -565,7 +609,11 @@ def start_control(
         env=env,
     )
     return ControlServer(
-        proc=proc, token=token, port=chosen, log_path=log_path
+        proc=proc,
+        token=token,
+        port=chosen,
+        log_path=log_path,
+        include_token_in_url=include_token_in_url,
     )
 
 

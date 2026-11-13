@@ -32,11 +32,13 @@
             :title="i18n.nav.memory" :aria-label="i18n.nav.memory">
       <svg class="icon" aria-hidden="true"><use href="#i-memory"></use></svg>
     </button>
-    <button class="activity-item" :class="viewClasses.library" data-action="view" data-view="library" @click="onAction"
+    <button class="activity-item activity-item-labeled" :class="viewClasses.library" data-action="view" data-view="library" @click="onAction"
             x-show="libraryEnabled"
             :aria-pressed="viewFlags.library"
-            :title="i18n.nav.library" :aria-label="i18n.nav.library">
+            :title="libraryEntryLabel"
+            :aria-label="libraryEntryLabel">
       <svg class="icon" aria-hidden="true"><use href="#i-library"></use></svg>
+      <span class="activity-label" x-text="i18n.library.shortLabel"></span>
     </button>
     <button class="activity-item" :class="viewClasses.audit" data-action="view" data-view="audit" @click="onAction"
             :aria-pressed="viewFlags.audit"
@@ -72,7 +74,28 @@
 
   <div class="sidebar-body">
     <div class="view" x-show="viewFlags.sessions">
-      <div class="session-form">
+      <button class="session-form-toggle" @click="toggleSessionForm"
+              :aria-expanded="sessionFormOpen">
+        <span x-text="sessionFormToggleText"></span>
+        <span class="session-form-toggle-chevron" x-text="sessionFormToggleChevron" aria-hidden="true"></span>
+      </button>
+      <button class="primary session-quick-create" x-show="sessionFormClosed"
+              @click="createSession" :disabled="createSessionDisabled"
+              x-text="i18n.sidebar.createSession"></button>
+      <button class="library-entry" x-show="libraryEnabled"
+              data-action="view" data-view="library" @click="onAction"
+              :title="i18n.library.intro">
+        <span class="library-entry-icon" aria-hidden="true">
+          <svg class="icon" aria-hidden="true"><use href="#i-library"></use></svg>
+        </span>
+        <span class="library-entry-copy">
+          <span class="library-entry-title" x-text="i18n.library.title"></span>
+          <span class="library-entry-hint" x-text="i18n.library.entryHint"></span>
+        </span>
+        <span class="library-entry-count" x-show="libraryTotal"
+              x-text="libraryTotal" aria-hidden="true"></span>
+      </button>
+      <div class="session-form" x-show="sessionFormOpen">
         <div x-show="capabilities.workspace_registry">
           <label x-text="i18n.sidebar.project"></label>
           <div class="row">
@@ -87,6 +110,7 @@
                     :title="i18n.sidebar.localHint" x-text="i18n.sidebar.local"></button>
           </div>
           <div class="note" x-show="noProjects" x-text="i18n.sidebar.noProjects"></div>
+          <div class="note" x-show="projectMessage" x-text="projectMessage"></div>
           <div class="note" x-text="i18n.sidebar.switchProjectNote"></div>
           <div class="note note-ok" x-show="threadId">
             <span x-text="i18n.sidebar.boundLabel"></span><span x-text="workspaceDisplay"></span><span x-text="i18n.sidebar.immutable"></span>
@@ -141,42 +165,48 @@
         <button data-action="session-batch" data-op="clear" @click="onAction">取消</button>
       </div>
       <div class="session-list">
-        <template x-for="s in sessionRows" :key="s.thread_id">
-          <div class="session-entry">
-            <div class="session-group" x-show="s._showGroup"
-                 x-text="s._groupLabel"></div>
-            <div class="session-item" :class="s._cls" data-action="session" data-op="open" :data-id="s.thread_id" @click="onAction">
-              <div class="t">
-                <input type="checkbox" class="session-check" :checked="s._selected"
-                       :aria-label="s._selectTitle"
-                       data-action="session-select" :data-id="s.thread_id" @click.stop="onAction">
-                <span class="session-unread-dot" x-show="s.unread" title="未读"></span>
-                <span class="session-pin" x-show="s.pinned" title="已置顶">★</span>
-                <span x-text="s._title"></span>
-              </div>
-              <div class="session-preview" x-show="s._preview" x-text="s._preview"></div>
-              <div class="session-tags" x-show="s._hasTags">
-                <template x-for="tag in s.tags" :key="tag">
-                  <span class="session-tag" x-text="tag"></span>
-                </template>
-              </div>
-              <div class="m" x-text="s._meta"></div>
-              <div class="session-actions">
-                <button data-action="session" data-op="pin" :data-id="s.thread_id" @click.stop="onAction"
-                        x-text="s._pinLabel"></button>
-                <button data-action="session" data-op="archive" :data-id="s.thread_id" @click.stop="onAction"
-                        x-text="s._archiveLabel"></button>
-                <button data-action="session" data-op="unread" :data-id="s.thread_id" @click.stop="onAction"
-                        x-text="s._unreadLabel"></button>
-                <button data-action="session" data-op="split" :data-id="s.thread_id" @click.stop="onAction">分屏</button>
-                <button data-action="session" data-op="compare" :data-id="s.thread_id" @click.stop="onAction">对比</button>
-                <button data-action="session" data-op="share" :data-id="s.thread_id" @click.stop="onAction">分享</button>
-                <button data-action="session" data-op="tags" :data-id="s.thread_id" @click.stop="onAction">标签</button>
-                <button data-action="session" data-op="rename" :data-id="s.thread_id" @click.stop="onAction">改名</button>
-                <button data-action="session" data-op="export" :data-id="s.thread_id" @click.stop="onAction">导出</button>
-                <button data-action="session" data-op="export-json" :data-id="s.thread_id" @click.stop="onAction" x-text="i18n.sidebar.exportJson"></button>
-                <button class="danger" data-action="session" data-op="delete" :data-id="s.thread_id" @click.stop="onAction">删除</button>
-              </div>
+        <template x-for="g in sessionGroups" :key="g.key">
+          <div class="session-group-block">
+            <div class="session-section-title" x-show="g._heading" x-text="g._heading"></div>
+            <button class="session-folder" data-action="session-group" :data-group="g.key"
+                    @click="onAction" :aria-expanded="g._open">
+              <svg class="icon session-folder-icon" aria-hidden="true"><use :href="g._icon"></use></svg>
+              <span class="session-folder-name" x-text="g._label" :title="g._tooltip"></span>
+              <span class="session-folder-count" x-text="g._count"></span>
+              <span class="session-folder-time" x-text="g._latest"></span>
+              <span class="session-folder-chevron" x-text="g._chevron" aria-hidden="true"></span>
+            </button>
+            <div class="session-children" x-show="g._open">
+              <template x-for="s in g.sessions" :key="s.thread_id">
+                <div class="session-item" :class="s._cls" :title="s._tooltip"
+                     data-action="session" data-op="open" :data-id="s.thread_id" @click="onAction">
+                  <div class="t">
+                    <input type="checkbox" class="session-check" :checked="s._selected"
+                           :aria-label="s._selectTitle"
+                           data-action="session-select" :data-id="s.thread_id" @click.stop="onAction">
+                    <span class="session-unread-dot" x-show="s.unread" title="未读"></span>
+                    <span class="session-pin" x-show="s.pinned" title="已置顶">★</span>
+                    <span class="session-title" x-text="s._title"></span>
+                    <span class="session-time" x-text="s._relative"></span>
+                  </div>
+                  <div class="session-actions">
+                    <button data-action="session" data-op="pin" :data-id="s.thread_id" @click.stop="onAction"
+                            x-text="s._pinLabel"></button>
+                    <button data-action="session" data-op="archive" :data-id="s.thread_id" @click.stop="onAction"
+                            x-text="s._archiveLabel"></button>
+                    <button data-action="session" data-op="unread" :data-id="s.thread_id" @click.stop="onAction"
+                            x-text="s._unreadLabel"></button>
+                    <button data-action="session" data-op="split" :data-id="s.thread_id" @click.stop="onAction">分屏</button>
+                    <button data-action="session" data-op="compare" :data-id="s.thread_id" @click.stop="onAction">对比</button>
+                    <button data-action="session" data-op="share" :data-id="s.thread_id" @click.stop="onAction">分享</button>
+                    <button data-action="session" data-op="tags" :data-id="s.thread_id" @click.stop="onAction">标签</button>
+                    <button data-action="session" data-op="rename" :data-id="s.thread_id" @click.stop="onAction">改名</button>
+                    <button data-action="session" data-op="export" :data-id="s.thread_id" @click.stop="onAction">导出</button>
+                    <button data-action="session" data-op="export-json" :data-id="s.thread_id" @click.stop="onAction" x-text="i18n.sidebar.exportJson"></button>
+                    <button class="danger" data-action="session" data-op="delete" :data-id="s.thread_id" @click.stop="onAction">删除</button>
+                  </div>
+                </div>
+              </template>
             </div>
           </div>
         </template>
@@ -290,6 +320,7 @@
             <span x-show="task._tokens" x-text="task._tokens"></span>
             <span x-show="task._toolCallsText" x-text="task._toolCallsText"></span>
             <span class="note-bad" x-show="task.merge_error" x-text="task.merge_error"></span>
+            <span class="note-bad" x-show="task.blocked_reason" x-text="task.blocked_reason"></span>
           </div>
         </div>
       </template>
@@ -311,6 +342,10 @@
     </div>
 
     <div class="view" x-show="viewFlags.library">
+      <div class="library-intro">
+        <strong x-text="i18n.library.title"></strong>
+        <span x-text="i18n.library.intro"></span>
+      </div>
       <div class="panel-actions">
         <label class="upload-label">
           <span x-text="i18n.library.upload"></span>
@@ -428,7 +463,7 @@
             <button x-show="item._canReindex" data-action="library-reindex" :data-id="item.item_id"
                     @click="onAction" x-text="i18n.library.reindex"></button>
             <button class="danger" x-show="item._canDelete" data-action="library-delete" :data-id="item.item_id"
-                    @click="onAction" x-text="i18n.library.delete"></button>
+                    @click="onAction" x-text="i18n.library.remove"></button>
           </div>
         </div>
       </template>
@@ -492,5 +527,10 @@
 </aside>
 
 <div class="splitter splitter-left" x-show="sidebarVisible"
-     data-side="sidebar" @pointerdown="onStartResize"
-     role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度"></div>
+     data-side="sidebar" @pointerdown="onStartResize" @mousedown="onStartResize"
+     @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
+     tabindex="0"
+     title="拖动调整侧栏宽度；双击重置；←/→ 微调（Shift 加速）"
+     role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度">
+  <span class="splitter-hit" aria-hidden="true"></span>
+</div>

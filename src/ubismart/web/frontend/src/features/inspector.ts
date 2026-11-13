@@ -24,6 +24,16 @@ import {
   XLSX_DEFAULT_VIEWPORT,
 } from './viewers/table';
 
+function friendlyGitError(value: unknown): string {
+  const text = String(value || '').trim();
+  if (!text) return '不是 Git 仓库';
+  if (/not a git repository/i.test(text)) return '当前工作区不是 Git 仓库';
+  if (/not found|不是内部或外部命令|command not found/i.test(text)) {
+    return '未检测到 Git';
+  }
+  return text;
+}
+
 function escapeXmlAttr(text: string) {
   return String(text || '')
     .replace(/&/g, '&amp;')
@@ -614,11 +624,11 @@ export const inspectorMixin = {
       this.treeGit = data && data.is_repo ? buildGitStatusMap(data.changes) : {};
       this.treeGitState = data && data.is_repo
         ? ''
-        : (data && data.error) || '不是 Git 仓库';
+        : friendlyGitError(data && data.error);
     } catch (err) {
       if (this.threadId !== threadId) return;
       this.treeGit = {};
-      this.treeGitState = String(err);
+      this.treeGitState = friendlyGitError(err);
     } finally {
       if (this.threadId === threadId) this._treeGitLoaded = true;
     }
@@ -679,7 +689,7 @@ export const inspectorMixin = {
           _expandAttr: entry.is_dir ? (expanded ? 'true' : 'false') : '',
           _tabindex: entry.path === this.treeActivePath ? 0 : -1,
           _kind: entry.is_dir ? (loading ? '…' : (expanded ? '▾' : '▸')) : '·',
-          _style: `padding-left:${indent}px`,
+          _style: { 'padding-left': `${indent}px` },
         });
         if (entry.is_dir && expanded) walk(entry.path, depth + 1);
       }
@@ -709,7 +719,7 @@ export const inspectorMixin = {
             : '',
           _tabindex: entry.path === this.treeActivePath ? 0 : -1,
           _kind: entry.is_dir ? '目录' : '·',
-          _style: 'padding-left:8px',
+          _style: { 'padding-left': '8px' },
         });
         if (entry.is_dir) walk(entry.path);
       }
@@ -1549,7 +1559,7 @@ export const inspectorMixin = {
               _text: `${row.hash} ${row.date} ${row.subject}`,
             })),
           }
-        : { ...data, _state: data.error || '不是 Git 仓库', _changes: [], _commits: [] };
+        : { ...data, _state: friendlyGitError(data.error), _changes: [], _commits: [] };
       this.gitDiffText = diff
         ? `${data.diff || ''}\n${data.staged_diff || ''}`.trim() ||
           (data.diff_error

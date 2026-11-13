@@ -23,12 +23,14 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 
+from ubismart.agents.tool_loop import ToolOutcome, run_tool_loop
 from ubismart.codeintel.python_index import (
     build_index,
     collect_python_sources,
@@ -37,17 +39,19 @@ from ubismart.codeintel.python_index import (
 from ubismart.config import Settings
 from ubismart.execution.context import tool_execution_context
 from ubismart.execution.host_ops import HOST_ORIGIN, host_run
+from ubismart.llm.context import context_budget_for
 from ubismart.llm.prompts import (
     IMPLEMENT_WORKER_PROMPT,
+    bounded_memories,
     format_verification_feedback,
 )
 from ubismart.orchestrator.contracts import WorkerResult
 from ubismart.orchestrator.retry import format_retry_context
+from ubismart.platform.blocking import host_executor
 from ubismart.platform.read_cache import ReadCache
 from ubismart.protocol.messages import text_of
 from ubismart.sandbox.fs import SandboxFs
 from ubismart.sandbox.wsl_exec import WslSandbox
-from ubismart.session.recovery import retry_async
 from ubismart.tools.artifacts import unpack
 from ubismart.tools.files import (
     COPY_TOOL_NAME,
@@ -83,6 +87,12 @@ IMPLEMENT_TOOL_NAMES = frozenset(
 
 ImplementRunner = Callable[..., Awaitable[WorkerResult]]
 
+# 这些工具不改变 worktree 内容；其余白名单工具成功执行后，
+# `_changed_files` / AST 索引缓存必须失效。
+_IMPLEMENT_READ_ONLY_TOOLS = frozenset(
+    {READ_TOOL_NAME, LIST_TOOL_NAME, SEARCH_CODE, FIND_FILES}
+)
+
 
 def _safe_id(task_id: str) -> str:
     """worktree / patch 文件名。
@@ -101,14 +111,6 @@ def _worktree_id(task_id: str, attempt: int = 1) -> str:
     if number <= 1:
         return _safe_id(task_id)
     return _safe_id(f"{task_id}#attempt-{number}")
-
-
-def _usage(message: Any) -> tuple[int, int]:
-    meta = getattr(message, "usage_metadata", None) or {}
-    return (
-        int(meta.get("input_tokens") or 0),
-        int(meta.get("output_tokens") or 0),
-    )
 
 
 def _child_config(config: RunnableConfig | None, task_id: str) -> dict[str, Any]:
@@ -244,6 +246,7 @@ def _git_ready(
     root: str,
     *,
     allow_dirty_paths: set[str] | None = None,
+    allow_dirty: bool = False,
 ) -> tuple[bool, str]:
     """一次 wsl.exe 完成 worktree 前置检查。
 
@@ -283,6 +286,9 @@ if [ -z "$dirty" ]; then echo "CLEAN=1"; else echo "CLEAN=0"; fi
     if flags.get("HEAD") != "1":
         return False, "git 仓库还没有 HEAD（需要至少一次提交）"
     if flags.get("CLEAN") != "1":
+        if allow_dirty:
+            # 临时 base commit 已冻结当前 dirty 状态，worktree 不需要干净工作区。
+            return True, ""
         return _dirty_workspace_error(sandbox, root, allow_dirty_paths)
     return True, ""
 
@@ -543,6 +549,129 @@ def _apply_seed_patch(
         )
 
 
+def _create_seed_commit(
+    sandbox: WslSandbox,
+    root: str,
+    excludes: str,
+    settings: Settings,
+    *,
+    base_ref: str = "HEAD",
+    paths: list[str] | None = None,
+) -> tuple[bool, str, str, list[str], int]:
+    """把主工作区当前的 dirty 状态冻结成一个不可见临时 commit。
+
+    用临时 `GIT_INDEX_FILE`（不污染用户 index）、不建分支/引用；worktree 直接
+    基于该 SHA，后续 diff/patch 也以它为 base。这样 n 个顺序/晚启动 worker
+    只需生成一次基线，而不是各自重复 `git diff` + 逐文件补丁 + apply。
+
+    传入 `base_ref` + `paths` 时做**增量**更新：以上一个临时 commit 的树为
+    起点，只把新合并的路径 `git add` 进去。否则从 HEAD 全量扫描。
+    """
+    max_files = max(
+        int(getattr(settings, "orchestrator_seed_max_files", 200) or 0), 0
+    )
+    base = shlex.quote(base_ref or "HEAD")
+    if paths:
+        scope = " ".join(shlex.quote(path) for path in paths)
+    else:
+        scope = f". {excludes}"
+    index_rel = posixpath.join(".agent", f"seed-index-{uuid4().hex}")
+    script = f"""\
+set -e
+mkdir -p .agent
+idx={shlex.quote(index_rel)}
+rm -f "$idx"
+trap 'rm -f "$idx"' EXIT
+export GIT_INDEX_FILE="$idx"
+git read-tree {base}
+git add -A -- {scope}
+tree=$(git write-tree)
+commit=$(printf 'agent baseline\\n' | \\
+  GIT_AUTHOR_NAME=agent GIT_AUTHOR_EMAIL=agent@local \\
+  GIT_COMMITTER_NAME=agent GIT_COMMITTER_EMAIL=agent@local \\
+  git commit-tree "$tree" -p HEAD)
+echo "COMMIT=$commit"
+echo "TREE=$tree"
+tracked_bytes=$(git diff --binary {base} -- {scope} | wc -c | tr -d ' ')
+untracked_bytes=$(git ls-files --others --exclude-standard -z -- {scope} \
+  | xargs -0 -r wc -c 2>/dev/null | awk '/total/{{print $1}}')
+echo "BYTES=$((tracked_bytes + ${{untracked_bytes:-0}}))"
+"""
+    result = host_run(
+        sandbox,
+        script,
+        origin=HOST_ORIGIN,
+        kind="git_seed_commit",
+        cwd=root,
+    )
+    if not result.ok:
+        return (
+            f"无法生成临时基线：{result.render(300)}",
+            "",
+            "",
+            [],
+            0,
+        )
+    commit = ""
+    total_bytes = 0
+    for line in (result.stdout or "").splitlines():
+        if line.startswith("COMMIT="):
+            commit = line.split("=", 1)[1].strip()
+        elif line.startswith("BYTES="):
+            try:
+                total_bytes = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                total_bytes = 0
+    if not commit:
+        return "无法生成临时基线：未返回 commit", "", "", [], 0
+    max_bytes = max(
+        int(getattr(settings, "orchestrator_seed_max_bytes", 5_000_000) or 0),
+        0,
+    )
+    if max_bytes > 0 and total_bytes > max_bytes:
+        return (
+            f"基线 {total_bytes} 字节超过上限 {max_bytes}",
+            "",
+            "",
+            [],
+            0,
+        )
+
+    names = host_run(
+        sandbox,
+        f"git diff --name-only -z {base} -- {scope}",
+        origin=HOST_ORIGIN,
+        kind="git_seed_commit",
+        cwd=root,
+    )
+    listing = host_run(
+        sandbox,
+        f"git ls-files --others --exclude-standard -z -- {scope}",
+        origin=HOST_ORIGIN,
+        kind="git_seed_commit",
+        cwd=root,
+    )
+    seed_paths = {
+        item.strip()
+        for item in (names.stdout.split("\0") if names.ok else [])
+        if item.strip()
+    }
+    seed_paths.update(
+        item.strip()
+        for item in (listing.stdout.split("\0") if listing.ok else [])
+        if item.strip()
+    )
+    if max_files > 0 and len(seed_paths) > max_files:
+        return (
+            f"seed 文件数 {len(seed_paths)} 超过上限 {max_files}",
+            "",
+            "",
+            [],
+            0,
+        )
+    return "", "", commit, sorted(seed_paths), total_bytes
+
+
 def _seed_worktree(
     sandbox: WslSandbox,
     root: str,
@@ -641,14 +770,27 @@ def _build_worker_messages(
         write_scope="\n".join(f"- {scope}" for scope in scopes),
         max_rounds=max_rounds,
     )
-    facts = [str(fact).strip() for fact in (memories or []) if str(fact).strip()]
+    # 静态项目指令在前、任务相关记忆在后：同一批 worker 的静态前缀
+    # 完全相同，provider 的 prefix cache 才能复用。
+    if instructions:
+        system_text += f"\n\n{instructions}"
+    facts = bounded_memories(memories)
     if facts:
         system_text += (
             "\n\n关于这个项目的长期记忆（可信，必须遵守）：\n"
             + "\n".join(f"- {fact}" for fact in facts)
         )
-    if instructions:
-        system_text += f"\n\n{instructions}"
+    acceptance = [
+        str(item).strip()
+        for item in (task.get("acceptance") or [])
+        if str(item).strip()
+    ]
+    acceptance_text = (
+        "\n\n验收标准：\n"
+        + "\n".join(f"- {item}" for item in acceptance)
+        if acceptance
+        else ""
+    )
     message = (
         (
             "之前轮次的会话约束（继续遵守）：\n"
@@ -659,6 +801,7 @@ def _build_worker_messages(
         + f"当前用户请求：{parent_request or '（未提供）'}\n\n"
         f"实现任务：{str(task.get('goal', '')).strip()}\n\n"
         f"write_scope：{', '.join(scopes)}"
+        f"{acceptance_text}"
         f"{retry_note}"
         + (
             "\n\n本任务的 worktree 已包含上一波已合并的改动；"
@@ -772,13 +915,15 @@ class _ImplementRun:
         # seed_from_workspace 显式标记，而不是靠 stage 推断。
         self.sequential = bool(task.get("seed_from_workspace"))
         self.baseline_paths = _baseline_paths(task)
+        # 调度器生成的一次性临时 commit：worktree 直接基于它，跳过 per-worker seed。
+        self.worktree_base = str(task.get("worktree_base") or "").strip()
         self.worktree = posixpath.join(
             root, ".agent", "worktrees", self.safe
         )
         self.worktree_parent = posixpath.join(
             root, ".agent", "worktrees"
         )
-        self.base_ref = "HEAD"
+        self.base_ref = self.worktree_base or "HEAD"
         self.seed_files: list[str] = []
         self.seed_bytes = 0
         self.seed_error = ""
@@ -798,6 +943,11 @@ class _ImplementRun:
         self.cancelled = False
         self.timed_out = False
         self.budget_exhausted = False
+        # 修复轮之间会重复扫描 worktree；成功写入后失效，未写入则复用。
+        self._changed_cache: list[str] | None = None
+        self._related_tests_cache: (
+            tuple[tuple[str, ...], list[str]] | None
+        ) = None
 
     async def run(self) -> WorkerResult:
         # 取消可能落在 _prepare 的 worktree 创建/基线注入上；finally 必须
@@ -825,6 +975,7 @@ class _ImplementRun:
         if self.sequential and not await self._seed():
             await self._cleanup_worktree()
             return self._failed(self.seed_error)
+        await self._apply_retry_patch()
         self._build_agent()
         return None
 
@@ -837,14 +988,88 @@ class _ImplementRun:
         # 上下文（审计/工作区）必须显式带进线程。
         ctx = contextvars.copy_context()
         future = loop.run_in_executor(
-            None, ctx.run, functools.partial(fn, *args, **kwargs)
+            host_executor(),
+            ctx.run,
+            functools.partial(fn, *args, **kwargs),
         )
         self._thread_futures.add(future)
         future.add_done_callback(self._thread_futures.discard)
         # shield：外层取消不应把 executor future 一起取消（线程本来也停不了）。
         return await asyncio.shield(future)
 
+    async def _apply_retry_patch(self) -> None:
+        """把上一次失败尝试的补丁应用到**新的** worktree。
+
+        不变量 32 要求重试换 worktree（旧线程可能还在写）；这里只复用
+        冻结后的补丁文件，不复用旧目录。补丁仅在 `--check` 通过且路径
+        仍在 write_scope 内时应用，否则退回从头实现。
+        """
+        if self.attempt <= 1:
+            return
+        context = self.task.get("retry_context")
+        if not isinstance(context, dict):
+            return
+        patch_path = str(context.get("patch_path") or "").strip()
+        if not patch_path:
+            return
+        patches_root = posixpath.join(self.root, ".agent", "patches")
+        if not patch_path.startswith(patches_root.rstrip("/") + "/"):
+            return
+        from ubismart.orchestrator.merge import _patch_paths
+
+        paths, path_error = await self._call_thread(
+            _patch_paths, self.sandbox, patch_path, self.worktree
+        )
+        if path_error or not paths:
+            self.retry_note += (
+                "\n上一次尝试的补丁无法读取，请从头完成本次任务。"
+            )
+            return
+        if any(not _within_scope(path, self.scopes) for path in paths):
+            self.retry_note += (
+                "\n上一次尝试的补丁包含 write_scope 之外的路径，未复用。"
+            )
+            return
+        check = await self._call_thread(
+            host_run,
+            self.sandbox,
+            f"git apply --check {shlex.quote(patch_path)}",
+            origin=HOST_ORIGIN,
+            kind="git_apply",
+            cwd=self.worktree,
+        )
+        if not check.ok:
+            self.retry_note += (
+                "\n上一次尝试的补丁已无法应用（基线变化），请从头完成本次任务。"
+            )
+            return
+        applied = await self._call_thread(
+            host_run,
+            self.sandbox,
+            f"git apply {shlex.quote(patch_path)}",
+            origin=HOST_ORIGIN,
+            kind="git_apply",
+            cwd=self.worktree,
+        )
+        if not applied.ok:
+            self.retry_note += (
+                "\n上一次尝试的补丁应用失败，请从头完成本次任务。"
+            )
+            return
+        # 新 worktree 的内容已变化，下一次 verify/finish 必须重新扫描。
+        self._changed_cache = None
+        self._related_tests_cache = None
+        self.retry_note += (
+            "\n上一次尝试的补丁已应用到新的 worktree；"
+            "请在此基础上修复上次失败的原因，不要重复已完成的改动。"
+        )
+
     async def _check_git(self) -> tuple[bool, str]:
+        if self.worktree_base:
+            # 基线已由临时 commit 冻结；主工作区仍可能是脏的。
+            return await self._call_thread(
+                _git_ready, self.sandbox, self.root, allow_dirty=True
+            )
         if self.sequential:
             return await self._call_thread(
                 _git_ready,
@@ -915,9 +1140,10 @@ class _ImplementRun:
             f"rm -rf {shlex.quote(self.worktree)}",
             kind="worktree_cleanup",
         )
+        base = self.worktree_base or "HEAD"
         created = await self._shell(
             f"git worktree add --detach "
-            f"{shlex.quote(self.worktree)} HEAD",
+            f"{shlex.quote(self.worktree)} {shlex.quote(base)}",
             kind="git_worktree",
         )
         self.created = created
@@ -1001,6 +1227,9 @@ class _ImplementRun:
                 ),
                 # worktree 内独立缓存；写路径会失效，不能与主工作区共享。
                 read_cache=ReadCache(self.settings.read_cache_max_bytes),
+                # implement 只用文件与检索工具；不构造 shell/git/LSP/文档，
+                # 避免每个 worker 重复付出这些工具的初始化与探测成本。
+                groups=frozenset({"files", "search"}),
             )
             if tool.name in IMPLEMENT_TOOL_NAMES
         ]
@@ -1022,15 +1251,14 @@ class _ImplementRun:
             retry_note=self.retry_note,
         )
 
-    async def _invoke_call(
-        self, round_index: int, index: int, call: dict[str, Any]
-    ) -> bool:
-        """执行一条工具调用并回灌结果；返回 True 表示已被取消。"""
-        if self.cancel is not None and self.cancel():
-            return True
-        name = str(call.get("name", ""))
-        call_id = str(call.get("id", "")) or f"r{round_index}-{index}"
-        call_args = dict(call.get("args") or {})
+    async def _execute_tool(
+        self,
+        name: str,
+        call_id: str,
+        call_args: dict[str, Any],
+        round_index: int,
+        index: int,
+    ) -> ToolOutcome:
         tool = self.tool_map.get(name)
         tool_started = time.monotonic()
         artifact: dict[str, Any] | None = None
@@ -1060,7 +1288,10 @@ class _ImplementRun:
                 content = f"工具执行异常：{type(exc).__name__}: {exc}"
                 ok = False
         duration_ms = int((time.monotonic() - tool_started) * 1000)
-        self.tool_ms += duration_ms
+        if ok and name not in _IMPLEMENT_READ_ONLY_TOOLS:
+            # 内容已变，下次 verify/finish 必须重新扫描。
+            self._changed_cache = None
+            self._related_tests_cache = None
         if (
             isinstance(artifact, dict)
             and artifact.get("rejected")
@@ -1069,72 +1300,72 @@ class _ImplementRun:
             bad_path = str(artifact.get("path") or "")
             if bad_path:
                 self.scope_violations.append(bad_path)
-        self.records.append(
-            {
-                "call_id": call_id,
-                "name": name,
-                "args": call_args,
-                "ok": ok,
-                "duration_ms": duration_ms,
-                "round": round_index,
-            }
+        return ToolOutcome(
+            content=content, ok=ok, duration_ms=duration_ms
         )
-        self.messages.append(
-            ToolMessage(
-                content=content,
-                tool_call_id=call_id,
-                name=name,
-            )
-        )
-        return False
 
     async def _run_rounds(self) -> str:
-        for round_index in range(1, self.max_rounds + 1):
-            if self.cancel is not None and self.cancel():
-                self.cancelled = True
-                return "cancelled"
-            llm_started = time.monotonic()
-            response = await retry_async(
-                lambda: self.child_llm.ainvoke(
-                    self.messages, self.child_config
-                ),
-                attempts=self.settings.retry_attempts,
-                base_delay=self.settings.retry_base_delay_s,
-                max_delay=self.settings.retry_max_delay_s,
-                max_total_wait=self.settings.retry_max_total_wait_s,
-                label=f"implement:{self.task_id}",
-            )
-            self.llm_ms += int(
-                (time.monotonic() - llm_started) * 1000
-            )
-            used_in, used_out = _usage(response)
-            self.input_tokens += used_in
-            self.output_tokens += used_out
-            self.messages.append(response)
-            if (
-                self.max_tokens > 0
-                and self.input_tokens + self.output_tokens >= self.max_tokens
-            ):
-                self.budget_exhausted = True
-                return "budget"
-            calls = getattr(response, "tool_calls", None) or []
-            if not calls:
-                break
-            for index, call in enumerate(calls):
-                if await self._invoke_call(round_index, index, call):
-                    self.cancelled = True
-                    return "cancelled"
+        # implement 的工具调用必须串行（并发写会互相覆盖），所以并发度固定 1。
+        # 总超时由外层 `_run_with_timeout` 统一约束，这里不再叠加。
+        loop = await run_tool_loop(
+            llm=self.child_llm,
+            messages=self.messages,
+            config=self.child_config,
+            max_rounds=self.max_rounds,
+            timeout_s=0,
+            max_tokens=self.max_tokens,
+            cancel=self.cancel,
+            executor=self._execute_tool,
+            max_concurrent_tools=1,
+            retry_attempts=self.settings.retry_attempts,
+            retry_base_delay=self.settings.retry_base_delay_s,
+            retry_max_delay=self.settings.retry_max_delay_s,
+            retry_max_total_wait=self.settings.retry_max_total_wait_s,
+            label=f"implement:{self.task_id}",
+            context_budget=context_budget_for(
+                self.settings, "implement"
+            ),
+        )
+        self.records.extend(loop.records)
+        self.input_tokens += loop.input_tokens
+        self.output_tokens += loop.output_tokens
+        self.llm_ms += loop.llm_ms
+        self.tool_ms += loop.tool_ms
+        if loop.error:
+            self.error = self.error or loop.error
+        if loop.budget_exhausted:
+            self.budget_exhausted = True
+            return "budget"
+        if loop.cancelled:
+            self.cancelled = True
+            return "cancelled"
         return "done"
 
-    async def _verify(self) -> str:
-        changed = await self._call_thread(
-            _changed_files, self.sandbox, self.worktree, self.base_ref
+    async def _changed_files_cached(self) -> list[str]:
+        if self._changed_cache is None:
+            self._changed_cache = await self._call_thread(
+                _changed_files, self.sandbox, self.worktree, self.base_ref
+            )
+        return list(self._changed_cache)
+
+    async def _related_tests_cached(self, changed: list[str]) -> list[str]:
+        key = tuple(sorted(changed))
+        if (
+            self._related_tests_cache is not None
+            and self._related_tests_cache[0] == key
+        ):
+            return list(self._related_tests_cache[1])
+        related = await self._call_thread(
+            _impacted_tests, self.sandbox, self.worktree, changed
         )
+        self._related_tests_cache = (key, list(related))
+        return related
+
+    async def _verify(self) -> str:
+        changed = await self._changed_files_cached()
         if not changed:
             return "no_changes"
-        related = await self._call_thread(
-            _impacted_tests, self.sandbox, self.worktree, list(changed)
-        )
+        related = await self._related_tests_cached(list(changed))
         result = await self._call_thread(
             run_verification,
             self.sandbox,
@@ -1227,9 +1458,7 @@ class _ImplementRun:
                 },
             )
 
-        changed = await self._call_thread(
-            _changed_files, self.sandbox, self.worktree, self.base_ref
-        )
+        changed = await self._changed_files_cached()
         out_of_scope = [
             path
             for path in changed

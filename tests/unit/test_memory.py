@@ -84,10 +84,10 @@ def test_search_matches_chinese_bigrams() -> None:
     assert hits == ["依赖用 uv 管理，不要用 pip"]
 
 
-def test_search_falls_back_to_oldest_when_nothing_matches() -> None:
+def test_search_returns_empty_when_nothing_matches() -> None:
     memory = _memory(*FACTS)
     hits = memory.search("完全无关的词汇 zzzz", limit=2)
-    assert hits == list(FACTS[:2])
+    assert hits == []
 
 
 def test_search_without_query_keeps_order() -> None:
@@ -95,9 +95,9 @@ def test_search_without_query_keeps_order() -> None:
     assert memory.search("", limit=3) == list(FACTS[:3])
 
 
-def test_search_returns_everything_when_under_limit() -> None:
+def test_search_returns_only_matching_facts_when_under_limit() -> None:
     memory = _memory(*FACTS)
-    assert memory.search("pytest", limit=50) == list(FACTS)
+    assert memory.search("pytest", limit=50) == [FACTS[0]]
 
 
 def test_search_on_empty_memory() -> None:

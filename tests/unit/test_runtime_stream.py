@@ -11,14 +11,16 @@ TUI 测试用的是假 runtime，所以这一层此前几乎没被覆盖。
 from __future__ import annotations
 
 import asyncio
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langgraph.errors import GraphRecursionError
-from langgraph.types import Interrupt
+from langgraph.types import Command, Interrupt
 
-from ubismart.audit import AuditLogger, read_records
+from ubismart.audit import AuditError, AuditLogger, read_records
 from ubismart.config import Settings
 from ubismart.events import (
     ApprovalRequested,
@@ -567,6 +569,33 @@ def test_fresh_run_resets_resume_counter(tmp_path) -> None:
     assert not any(isinstance(e, RunFailed) for e in again)
 
 
+def test_fresh_run_resets_per_run_state(tmp_path) -> None:
+    """checkpoint 会保留上一轮没覆盖的键：必须是每轮显式归零。"""
+    runtime, graph = _runtime(
+        tmp_path, [_updates(respond={"messages": [AIMessage(content="x")]})]
+    )
+    _run(_collect(runtime))
+
+    payload = graph.payloads[-1]
+    assert payload["contract"] == {}
+    assert payload["contract_unknowns"] == []
+    assert payload["contract_review"] == {}
+    assert payload["plan_review_failed"] is False
+    assert payload["loop_abort"] == {}
+    assert payload["verification"] == {}
+    assert payload["review"] == {}
+    assert payload["last_verification"] == {}
+    assert payload["plan"] == []
+    assert payload["plan_kinds"] == []
+    assert payload["step_idx"] == 0
+    assert payload["review_watermark"] == ""
+    assert payload["control_checkpoints"] == []
+    assert payload["budget_snapshot"] == {}
+    assert payload["budget_abort"] == {}
+    assert payload["estimation_card"] == {}
+    assert payload["steering_aborted"] is False
+
+
 def test_plan_survives_resume_for_step_events(tmp_path) -> None:
     """挂起恢复后，advance 发出的 StepStarted 仍要带上计划文案。
 
@@ -688,6 +717,126 @@ def test_pending_call_args_survive_a_process_restart(tmp_path) -> None:
     call = next(r for r in read_records(runtime.audit_path) if r.kind == "tool_call")
     assert call.args["command"] == "pip install x"
     assert call.args["reason"] == "装依赖"
+
+
+def test_plan_survives_resume_after_process_restart(tmp_path) -> None:
+    """新进程没有 _progress：plan/step_idx 必须从 checkpoint 恢复。"""
+    resume_script = [
+        _updates(
+            tools={
+                "messages": [
+                    _shell_result("c1"),
+                ]
+            }
+        ),
+        _updates(advance={"step_idx": 1}),
+        _updates(respond={"messages": [AIMessage(content="好了")]}),
+    ]
+    runtime, _ = _runtime(tmp_path, resume_script)
+
+    async def _prior(_thread_id: str) -> dict:
+        return {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "shell_exec",
+                            "args": {"command": "ls"},
+                            "id": "c1",
+                        }
+                    ],
+                )
+            ],
+            "plan": ["第一步", "第二步"],
+            "plan_kinds": ["implement", "intermediate"],
+            "step_idx": 0,
+            "last_verification": {"status": "ok", "summary": "1 passed"},
+        }
+
+    runtime._prior_state = _prior  # type: ignore[assignment]
+    runtime._progress.clear()
+    runtime._pending_calls.clear()
+
+    events = _run(_collect_resume(runtime, {"c1": True}))
+
+    started = [
+        event for event in events if isinstance(event, StepStarted)
+    ]
+    assert any(
+        event.index == 1 and event.total == 2 and event.text == "第二步"
+        for event in started
+    )
+    # 恢复出的 step_open 让挂起步骤有配对收口。
+    assert any(
+        isinstance(event, StepFinished) and event.index == 0
+        for event in events
+    )
+
+
+def test_resume_restores_deadline_and_tolerates_old_checkpoints(
+    tmp_path, monkeypatch
+) -> None:
+    runtime, _ = _runtime(tmp_path, [])
+
+    async def prior_with_deadline(_thread_id: str) -> dict:
+        return {
+            "run_deadline_at": time.time() + 30,
+            "__checkpoint_ts__": time.time() - 1000,
+        }
+
+    async def prior_without_deadline(_thread_id: str) -> dict:
+        return {}
+
+    async def drain(progress: dict) -> None:
+        async for _ in runtime._prepare_stream_state(
+            THREAD, {}, progress, False
+        ):
+            pass
+
+    progress: dict = {}
+    monkeypatch.setattr(runtime, "_prior_state", prior_with_deadline)
+    asyncio.run(drain(progress))
+    # 原 deadline 只剩 30s；挂起 1000s 后应顺延到约 1030s。
+    assert 1025 < progress["deadline_at"] - time.monotonic() <= 1031
+
+    old_progress: dict = {}
+    monkeypatch.setattr(runtime, "_prior_state", prior_without_deadline)
+    asyncio.run(drain(old_progress))
+    assert "deadline_at" not in old_progress
+
+
+def test_resume_extends_deadline_by_the_suspension_wait(
+    tmp_path, monkeypatch
+) -> None:
+    """审批等待不计入总时限：resume 的 Command 要把 deadline 顺延。"""
+    runtime, _ = _runtime(tmp_path, [])
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    runtime._progress[THREAD] = {
+        "deadline_at": now_mono + 100,
+        "suspended_monotonic": now_mono - 1000,
+    }
+
+    async def _prior(_thread_id: str) -> dict:
+        return {
+            "run_deadline_at": now_wall + 100,
+            "__checkpoint_ts__": now_wall - 1000,
+        }
+
+    runtime._prior_state = _prior  # type: ignore[assignment]
+    graph = FakeGraph(
+        [_updates(respond={"messages": [AIMessage(content="x")]})]
+    )
+    runtime._graph = graph
+
+    events = _run(_collect_resume(runtime, {"c1": True}))
+
+    command = graph.payloads[0]
+    assert isinstance(command, Command)
+    assert command.update is not None
+    assert command.update["run_deadline_at"] >= now_wall + 1099
+    assert not any(isinstance(event, RunFailed) for event in events)
 
 
 def test_graph_recursion_error_reports_actionable_message(tmp_path) -> None:
@@ -868,6 +1017,119 @@ def test_audit_write_failure_surfaces_as_run_failed(tmp_path) -> None:
     events = _run(_collect(runtime))
     assert isinstance(events[-1], RunFailed)
     assert "审计日志写入失败" in events[-1].message
+
+
+def test_failed_run_cancels_active_tools_before_releasing_the_lock(
+    tmp_path, monkeypatch
+) -> None:
+    boom = RuntimeError("boom")
+    runtime, _ = _runtime(
+        tmp_path,
+        [("updates", boom)],
+        error=boom,
+        workspace_lock_enabled=False,
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        runtime._sandbox,
+        "cancel_active",
+        lambda: calls.append("cancel"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        runtime, "_release_workspace_lock", lambda: calls.append("release")
+    )
+
+    events = _run(_collect(runtime))
+
+    assert isinstance(events[-1], RunFailed)
+    assert calls == ["cancel", "release"]
+
+
+def test_normal_run_does_not_cancel_active_tools(tmp_path, monkeypatch) -> None:
+    runtime, _ = _runtime(
+        tmp_path,
+        [_updates(respond={"messages": [AIMessage(content="x")]})],
+        workspace_lock_enabled=False,
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        runtime._sandbox,
+        "cancel_active",
+        lambda: calls.append("cancel"),
+        raising=False,
+    )
+
+    _run(_collect(runtime))
+
+    assert calls == []
+
+
+def test_closing_the_stream_cancels_active_tools(
+    tmp_path, monkeypatch
+) -> None:
+    runtime, _ = _runtime(
+        tmp_path,
+        [_updates(respond={"messages": [AIMessage(content="x")]})],
+        workspace_lock_enabled=False,
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        runtime._sandbox,
+        "cancel_active",
+        lambda: calls.append("cancel"),
+        raising=False,
+    )
+
+    async def scenario() -> None:
+        stream = runtime.run("x", thread_id=THREAD)
+        await stream.__anext__()
+        await stream.aclose()
+
+    asyncio.run(scenario())
+    assert calls == ["cancel"]
+
+
+def test_regression_capture_failure_does_not_escape(
+    tmp_path, monkeypatch
+) -> None:
+    """回归采集发生在 RunFinished 之后；失败不能变成第二个终态事件。"""
+    runtime, _ = _runtime(tmp_path, [])
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(
+        "ubismart.runtime.stream.record_trajectory", boom
+    )
+    ctx = SimpleNamespace(
+        thread_id=THREAD,
+        progress={"orchestration_metrics": {"verify_failures": 1}},
+    )
+
+    asyncio.run(runtime._capture_regression(ctx))
+
+
+def test_audit_flush_failure_at_finish_becomes_run_failed(
+    tmp_path, monkeypatch
+) -> None:
+    """收尾刷盘失败不能裸抛给前端；必须以 RunFailed 收场。"""
+    runtime, _ = _runtime(
+        tmp_path,
+        [_updates(respond={"messages": [AIMessage(content="x")]})],
+    )
+
+    def boom(*_args, **_kwargs):
+        raise AuditError("审计异步写入失败：disk full")
+
+    monkeypatch.setattr(runtime.audit, "flush", boom)
+
+    events = _run(_collect(runtime))
+
+    assert isinstance(events[-1], RunFailed)
+    assert "disk full" in events[-1].message
+    assert not any(isinstance(event, RunFinished) for event in events)
+    assert sum(isinstance(event, StepFinished) for event in events) <= 1
 
 
 # ---------------- trace 配置 ----------------
@@ -1180,3 +1442,6 @@ def test_rollback_rewinds_after_the_stream_stops(tmp_path, monkeypatch) -> None:
     assert calls == [2]
     assert rollbacks
     assert "ckpt-1" in rollbacks[-1].detail
+    # 回退是终态：收尾会清掉暂停标记，不能再承诺 resume。
+    assert "本次运行已结束" in rollbacks[-1].detail
+    assert "可 resume 继续" not in rollbacks[-1].detail

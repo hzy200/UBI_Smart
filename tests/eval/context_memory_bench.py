@@ -203,9 +203,9 @@ def memory_benchmark(limit: int = 5) -> dict[str, Any]:
         else:
             misses.append({"query": query, "expected": fact, "got": results[:2]})
 
-    # 无关查询应回退到最早的 K 条，而不是硬凑一个“相似”结果
+    # 无关查询应返回空，而不是硬凑前 K 条无关事实。
     fallback = memory.search("量子纠缠 zzzz", limit)
-    fallback_ok = fallback == memory.load()[:limit]
+    fallback_ok = fallback == []
 
     # 冲突：同一件事的新版本应替换旧版本
     memory.add("提交信息使用英文", source="bench")

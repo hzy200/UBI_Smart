@@ -20,10 +20,19 @@ class _FakeFs:
     def __init__(self, sandbox: Any, root: str) -> None:
         self.root = root
         self.writes: dict[str, str] = {}
+        self.write_many_calls = 0
 
     def write_text(self, path: str, content: str) -> int:
         self.writes[path] = content
         return len(content)
+
+    def write_many(self, files: dict[str, str]) -> int:
+        self.write_many_calls += 1
+        total = 0
+        for path, content in files.items():
+            self.writes[path] = content
+            total += len(content)
+        return total
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -58,7 +67,7 @@ def _result(
 
 def test_failed_tasks_are_placed_before_successes() -> None:
     node = make_synthesize_node(_settings())
-    out = node(
+    out = asyncio.run(node(
         {
             "tasks": [],
             "task_status": {"bad": "failed", "good": "success"},
@@ -68,14 +77,14 @@ def test_failed_tasks_are_placed_before_successes() -> None:
             ],
         },
         None,
-    )
+    ))
     context = out["worker_context"]
     assert context.index("bad") < context.index("good")
 
 
 def test_head_warns_against_re_exploration() -> None:
     node = make_synthesize_node(_settings())
-    out = node(
+    out = asyncio.run(node(
         {
             "tasks": [],
             "task_status": {"t1": "success"},
@@ -84,7 +93,7 @@ def test_head_warns_against_re_exploration() -> None:
             ],
         },
         None,
-    )
+    ))
 
     assert "不要重复探索" in out["worker_context"]
 
@@ -95,14 +104,14 @@ def test_per_task_budget_truncates_but_keeps_every_task() -> None:
         _result(f"t{i}", status="success", summary="x" * 1_000)
         for i in range(3)
     ]
-    out = node(
+    out = asyncio.run(node(
         {
             "tasks": [],
             "task_status": {f"t{i}": "success" for i in range(3)},
             "worker_results": results,
         },
         None,
-    )
+    ))
     assert all(f"t{i}" in out["worker_context"] for i in range(3))
     assert "任务摘要已截断" in out["worker_context"]
 
@@ -121,7 +130,7 @@ def test_context_references_the_artifact_and_handoff_is_structured(
         artifacts=True,
     )
 
-    out = node(
+    out = asyncio.run(node(
         {
             "tasks": [{"id": "t1", "depends_on": []}],
             "task_status": {"t1": "success"},
@@ -130,7 +139,7 @@ def test_context_references_the_artifact_and_handoff_is_structured(
             ],
         },
         {"configurable": {"thread_id": "thread-1"}},
-    )
+    ))
 
     artifact = out["orchestration_handoff"]["tasks"][0]["artifact"]
     assert artifact.startswith(".agent/artifacts/")
@@ -140,10 +149,60 @@ def test_context_references_the_artifact_and_handoff_is_structured(
     assert out["orchestration_handoff"]["counts"]["completed"] == 1
 
 
+def test_fan_in_truncates_a_very_long_multiline_summary() -> None:
+    node = make_synthesize_node(_settings())
+    result = _result(
+        "t1",
+        status="success",
+        summary="\n".join(f"line {index}" for index in range(30)),
+    )
+
+    out = asyncio.run(
+        node(
+            {
+                "tasks": [{"id": "t1", "depends_on": []}],
+                "task_status": {"t1": "success"},
+                "worker_results": [result],
+            },
+            None,
+        )
+    )
+
+    assert "已省略" in out["worker_context"]
+
+
+def test_worker_context_marks_verified_and_summary_only() -> None:
+    node = make_synthesize_node(_settings())
+    verified = {
+        **_result("t1", status="success", summary="有证据"),
+        "citations": [{"path": "a.py", "line": 1, "note": "入口"}],
+    }
+    summary_only = _result("t2", status="success", summary="无证据")
+
+    out = asyncio.run(
+        node(
+            {
+                "tasks": [
+                    {"id": "t1", "depends_on": []},
+                    {"id": "t2", "depends_on": []},
+                ],
+                "task_status": {"t1": "success", "t2": "success"},
+                "worker_results": [verified, summary_only],
+            },
+            None,
+        )
+    )
+
+    context = out["worker_context"]
+    assert "[已验证: t1, citations=1]" in context
+    assert "[仅摘要: t2，需核对]" in context
+    assert "引用前需核对" in context
+
+
 def test_handoff_lists_unfinished_tasks_and_overlaps() -> None:
     node = make_synthesize_node(_settings())
 
-    out = node(
+    out = asyncio.run(node(
         {
             "tasks": [
                 {"id": "t1", "depends_on": []},
@@ -167,7 +226,7 @@ def test_handoff_lists_unfinished_tasks_and_overlaps() -> None:
             ],
         },
         None,
-    )
+    ))
 
     handoff = out["orchestration_handoff"]
     assert handoff["unfinished"] == ["t2"]
@@ -190,6 +249,28 @@ def test_artifact_store_writes_json(monkeypatch: pytest.MonkeyPatch) -> None:
     path = next(iter(fake.writes))
     payload = json.loads(fake.writes[path])
     assert payload["task_id"] == "t1"
+
+
+def test_artifact_store_writes_many_in_one_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeFs(object(), "/ws")
+    monkeypatch.setattr(
+        artifacts_module, "SandboxFs", lambda sandbox, root: fake
+    )
+    store = ArtifactStore(object(), "/ws", "run-1")  # type: ignore[arg-type]
+
+    rels = store.save_many(
+        [
+            {"task_id": "t1", "attempt": 1, "status": "success"},
+            {"task_id": "t2", "attempt": 1, "status": "failed"},
+        ]
+    )
+
+    assert len(rels) == 2
+    assert all(rel.startswith(".agent/artifacts/") for rel in rels)
+    assert fake.write_many_calls == 1
+    assert len(fake.writes) == 2
 
 
 def test_artifact_store_truncation_keeps_valid_json(

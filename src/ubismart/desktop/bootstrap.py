@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ubismart.config import Settings, get_settings
+from ubismart.desktop.config import webview_storage_dir
 from ubismart.desktop.http import local_open, wait_health
 from ubismart.identity.access import ACCESS_READ_ONLY
 from ubismart.session.workspace_lock import WorkspaceLock
@@ -224,6 +225,11 @@ def run_desktop(
 
         if window is not None:
             window.events.closing += on_closing
-        webview.start()
+        storage = webview_storage_dir()
+        storage.mkdir(parents=True, exist_ok=True)
+        webview.start(
+            private_mode=False,
+            storage_path=str(storage),
+        )
     finally:
         desktop.stop()

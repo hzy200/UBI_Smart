@@ -58,20 +58,47 @@ def _handshake(settings: Any) -> tuple[Any | None, dict[str, Any]]:
 
 
 def _migrate_control_db(settings: Any) -> int:
-    """把控制面数据库升级到 head；返回进程退出码。"""
-    url = str(settings.control_db_url or "").strip()
-    if not url:
+    """把控制面数据库升级到 head；返回进程退出码。
+
+    迁移使用单独的 migrator 账号：应用账号没有 DDL/TRIGGER 权限。
+    只有 SQLite 开发库允许回退到 `control_db_url`。
+    """
+    db_url = str(settings.control_db_url or "").strip()
+    migrate_url = str(
+        getattr(settings, "control_db_migrate_url", "") or ""
+    ).strip()
+    if not db_url and not migrate_url:
         print(
             json.dumps(
                 {
                     "event": "control_db_migrate_skipped",
-                    "reason": "AGENT_CONTROL_DB_URL 为空",
+                    "reason": "AGENT_CONTROL_DB_URL 与 "
+                    "AGENT_CONTROL_DB_MIGRATE_URL 均为空",
                 },
                 ensure_ascii=False,
             ),
             flush=True,
         )
         return 0
+    url = migrate_url
+    if not url and db_url.startswith("sqlite"):
+        url = db_url
+    if not url:
+        print(
+            json.dumps(
+                {
+                    "event": "control_db_migrate_failed",
+                    "error": (
+                        "MySQL 迁移必须配置 AGENT_CONTROL_DB_MIGRATE_URL；"
+                        "应用账号没有 DDL/TRIGGER 权限"
+                    ),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
     from ubismart.control.migrate import upgrade
 
@@ -199,7 +226,23 @@ def main() -> int:
     )
     parser.add_argument("--backup-out", default="")
     parser.add_argument("--backup-keep", type=int, default=14)
+    parser.add_argument(
+        "--backup-prune",
+        action="store_true",
+        help="轮换删除旧备份（必须同时传 --backup-confirm）",
+    )
+    parser.add_argument(
+        "--backup-confirm",
+        action="store_true",
+        help="确认执行旧备份轮换删除",
+    )
     args = parser.parse_args()
+    if args.backup_prune and not args.backup_confirm:
+        print(
+            "--backup-prune 需要同时传 --backup-confirm",
+            file=sys.stderr,
+        )
+        return 2
 
     settings = get_settings()
     from ubismart.platform.observability import configure_logging
@@ -223,6 +266,7 @@ def main() -> int:
                 url,
                 args.backup_out or None,
                 keep=max(0, int(args.backup_keep)),
+                prune=bool(args.backup_prune and args.backup_confirm),
             )
         except Exception as exc:  # noqa: BLE001 - CLI 要可读
             print(

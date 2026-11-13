@@ -1,5 +1,6 @@
 import './approvals.test';
 import './audit.test';
+import './context-usage.test';
 import './diff.test';
 import './drafts.test';
 import './error-boundary.test';

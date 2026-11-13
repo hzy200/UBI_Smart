@@ -140,6 +140,15 @@ def test_manifest_verdicts_do_not_share_a_cache_entry(monkeypatch, first, second
     )
 
 
+def test_pytest_probe_uses_an_isolated_interpreter(monkeypatch) -> None:
+    """探测不能把工作区里的 pytest.py 当成 pytest 导入执行。"""
+    sandbox, calls = _sandbox_with_run(monkeypatch, stdout=_PYTEST_HINTS)
+
+    detect_test_command(sandbox, "/ws/a")
+
+    assert "\"$BIN\" -I -c 'import pytest'" in calls[0][0]
+
+
 def test_test_command_is_probed_once_per_workspace(monkeypatch) -> None:
     sandbox, calls = _sandbox_with_run(monkeypatch, stdout=_PYTEST_HINTS)
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from ubismart.session.tool_journal import (
     ToolJournal,
     replayed_artifact,
@@ -69,6 +71,94 @@ def test_unknown_artifact_is_explicitly_not_a_success() -> None:
     artifact = unknown_result_artifact("shell_exec")
     assert artifact["ok"] is None
     assert artifact["interrupted"] is True
+
+
+def test_finish_records_args_sha_for_lookup(tmp_path) -> None:
+    journal = ToolJournal(tmp_path / "journal.jsonl")
+    args = {"path": "a.py", "content": "x"}
+    journal.begin("t1", "c1", "file_write", args)
+    journal.finish(
+        "t1",
+        "c1",
+        "file_write",
+        ok=True,
+        content="done",
+        artifact={"ok": True},
+        args=args,
+    )
+
+    record = journal.lookup(
+        "t1", "c1", tool="file_write", args=args
+    )
+
+    assert record is not None
+    assert record["event"] == "finished"
+
+
+def test_lookup_rejects_a_reused_call_id_with_different_args(tmp_path) -> None:
+    """同一 thread/call_id 换了参数，不能把上一轮结果当成这一轮的回放。"""
+    journal = ToolJournal(tmp_path / "journal.jsonl")
+    old_args = {"path": "a.py", "content": "old"}
+    new_args = {"path": "b.py", "content": "new"}
+    journal.begin("t1", "c1", "file_write", old_args)
+    journal.finish(
+        "t1",
+        "c1",
+        "file_write",
+        ok=True,
+        content="old result",
+        artifact={"ok": True},
+        args=old_args,
+    )
+
+    assert journal.lookup("t1", "c1", tool="file_write", args=new_args) is None
+    assert (
+        journal.lookup("t1", "c1", tool="file_write", args=old_args)
+        is not None
+    )
+
+
+def test_lookup_rejects_a_different_tool(tmp_path) -> None:
+    journal = ToolJournal(tmp_path / "journal.jsonl")
+    args = {"path": "a.py"}
+    journal.finish(
+        "t1",
+        "c1",
+        "file_write",
+        ok=True,
+        content="done",
+        artifact={"ok": True},
+        args=args,
+    )
+
+    assert journal.lookup("t1", "c1", tool="file_edit", args=args) is None
+
+
+def test_lookup_legacy_finished_record_falls_back_to_tool_match(tmp_path) -> None:
+    """旧日志没有 args_sha：保留按 tool 匹配的崩溃恢复能力。"""
+    path = tmp_path / "journal.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "event": "finished",
+                "thread_id": "t1",
+                "call_id": "c1",
+                "tool": "shell_exec",
+                "ok": True,
+                "content": "legacy",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    journal = ToolJournal(path)
+
+    record = journal.lookup(
+        "t1", "c1", tool="shell_exec", args={"command": "anything"}
+    )
+
+    assert record is not None
+    assert record["content"] == "legacy"
 
 
 def test_finished_journal_redacts_secrets(tmp_path) -> None:
