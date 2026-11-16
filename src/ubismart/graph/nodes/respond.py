@@ -16,7 +16,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 
-from ubismart.graph.grounding import grounding_note
+from ubismart.graph.grounding import answer_evidence, grounding_note
 from ubismart.graph.intent import (
     AnswerConstraints,
     constraints_met,
@@ -72,8 +72,14 @@ BUDGET_EXHAUSTED_NOTE = (
 )
 
 NO_CHANGES_NOTE = (
-    "注意：本次运行**没有产生任何文件改动**。如果任务要求实现或修改代码，"
-    "不要声称已经完成；请如实说明未完成的部分和你尝试过的方向。"
+    "注意：本次运行**没有通过文件工具产生任何文件改动**。"
+    "如果任务要求实现或修改代码，不要声称已经完成；"
+    "请如实说明未完成的部分和你尝试过的方向。"
+)
+
+NO_CHANGES_SUFFIX = (
+    "\n\n（系统提示：本次运行没有通过文件工具产生任何文件改动。"
+    "若任务要求实现或修改代码，以上答复不能视为已完成；请先核对 git diff。）"
 )
 
 VERIFICATION_MISSING_NOTE = (
@@ -234,10 +240,14 @@ def _guard_notes(state: AgentState, *, verify_enabled: bool = True) -> str:
     if state.get("budget_exhausted") and not state.get("dirty"):
         notes += "\n\n" + BUDGET_EXHAUSTED_NOTE
 
-    # 运行级护栏：多步任务一次写操作都没有，收尾时必须提醒模型别编造完成。
-    # 实测踩过：委派探索把「读」做完了，主 agent 一步没写，却在最终答复里
-    # 声称「功能已实现、测试全过」。判定层会判负，但用户看到的是假成功。
-    if not state.get("run_dirty") and len(state.get("plan") or []) > 1:
+    # 运行级护栏：多步任务没有通过文件工具真正改过源码，收尾时必须提醒模型
+    # 别编造完成。这里不能只看 run_dirty：pytest/清缓存也会让它变真，而源码
+    # 一行未改（实测出现过“声称改了 6 处、git diff 为空”）。
+    # 旧 checkpoint 没有 file_dirty 时回退到旧的 run_dirty 判定，避免误报。
+    file_dirty = state.get("file_dirty")
+    if file_dirty is None:
+        file_dirty = state.get("run_dirty", False)
+    if not file_dirty and len(state.get("plan") or []) > 1:
         notes += "\n\n" + NO_CHANGES_NOTE
 
     # 多步任务的早期实现步会跳过验证；若 replan 砍掉剩余步骤、或最后一步
@@ -377,7 +387,7 @@ def _apply_deterministic_notes(
     state: AgentState,
     *,
     verify_enabled: bool = True,
-) -> Any:
+) -> tuple[Any, dict[str, int]]:
     # 确定性护栏：模型可能忽略提示，仍然声称成功。验证失败是事实，
     # 直接追加到用户可见的答复里，不依赖模型自觉。
     if verification.get("status") == "failed":
@@ -407,6 +417,14 @@ def _apply_deterministic_notes(
                 else VERIFICATION_DISABLED_SUFFIX
             ),
         )
+
+    # 多步任务没有文件工具改动：即使模型声称“已改完”，也要在用户可见答复里
+    # 明确标出。只看 file_dirty，不能被 shell 的 run_dirty 掩盖。
+    file_dirty = state.get("file_dirty")
+    if file_dirty is None:
+        file_dirty = state.get("run_dirty", False)
+    if not file_dirty and len(state.get("plan") or []) > 1:
+        answer = _append_note(answer, NO_CHANGES_SUFFIX)
 
     # 取消/中止是用户可见的事实，同样不能只靠模型自觉。
     if state.get("steering_aborted"):
@@ -439,8 +457,10 @@ def _apply_deterministic_notes(
         )
     # 零模型成本的 grounding：答复里引用的路径/任务若在本轮证据里找不到，
     # 就在末尾明确标注“未验证”，不删改原文。
+    total_refs, unverified_refs = answer_evidence(text_of(answer), state)
     note = grounding_note(text_of(answer), state)
-    return _append_note(answer, note) if note else answer
+    grounded = _append_note(answer, note) if note else answer
+    return grounded, {"total": total_refs, "unverified": unverified_refs}
 
 
 def _merge_usage(*messages: Any) -> dict[str, int] | None:
@@ -513,7 +533,7 @@ async def _respond_impl(
         verification = _last_verification(state)
         retry_events: list[dict[str, Any]] = []
         if constraints_met(text_of(pure_answer), constraints):
-            answer = _apply_deterministic_notes(
+            answer, grounding = _apply_deterministic_notes(
                 pure_answer,
                 verification,
                 state,
@@ -525,13 +545,14 @@ async def _respond_impl(
                 "messages": [answer],
                 "run_status": "finished",
                 "transient_retries": 0,
+                "grounding_evidence": grounding,
             }
 
         expanded = await _expand_answer(
             state, config, deps, model, pure_answer, constraints, retry_events
         )
         answer = expanded or pure_answer
-        answer = _apply_deterministic_notes(
+        answer, grounding = _apply_deterministic_notes(
             answer,
             verification,
             state,
@@ -551,6 +572,7 @@ async def _respond_impl(
             "messages": [answer],
             "run_status": "finished",
             "transient_retries": len(retry_events),
+            "grounding_evidence": grounding,
         }
 
     system, instruction = _respond_prompt(state, deps, constraints)
@@ -582,7 +604,7 @@ async def _respond_impl(
                 update={"usage_metadata": _merge_usage(answer, expanded)}
             )
 
-    answer = _apply_deterministic_notes(
+    answer, grounding = _apply_deterministic_notes(
         answer,
         verification,
         state,
@@ -592,6 +614,7 @@ async def _respond_impl(
         "messages": [answer],
         "run_status": "finished",
         "transient_retries": len(retry_events),
+        "grounding_evidence": grounding,
         "context_trim": {
             **{
                 "trimmed": trim_report.trimmed,

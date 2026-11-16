@@ -2605,3 +2605,23 @@ criteria:
     status: implemented
     tests: [tests/unit/test_regression.py::test_trajectory_round_trip_and_summary, tests/unit/test_audit_async.py::test_async_writer_surfaces_background_failure, tests/unit/test_control_plane_blocking.py::test_control_plane_has_no_known_blocking_calls]
     see: docs/OBSERVABILITY.md
+
+  - id: REQ-271
+    title: 最终答复 grounding 指标可聚合
+    given: 一轮正常收尾的答复同时引用了有证据与无证据的路径
+    when: respond 写入 grounding_evidence，runtime 进入 _finish_events
+    then: |
+      agent_grounding_answers_total{outcome="flagged"} +1；
+      agent_grounding_answer_refs_total{kind="verified"/"unverified"} 累加对应条数；
+      agent_grounding_unverified_ratio = unverified / total；
+      展示仍最多列 5 条（计数不受展示截断影响）；
+      没有 grounding_evidence 的运行不参与分母。
+    status: implemented
+    tests:
+      - tests/unit/test_grounding.py::test_answer_evidence_counts_verified_and_unverified_refs
+      - tests/unit/test_grounding.py::test_answer_evidence_counts_all_unverified_refs_beyond_display_limit
+      - tests/unit/test_nodes_llm.py::test_respond_returns_grounding_evidence_increment
+      - tests/unit/test_runtime_stream.py::test_finish_events_records_grounding_metrics
+      - tests/unit/test_runtime_stream.py::test_run_without_grounding_evidence_is_not_counted
+      - tests/unit/test_observability.py::test_grounding_metrics_are_registered
+    see: docs/rfc/0011-answer-grounding-metrics.md

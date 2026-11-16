@@ -90,43 +90,62 @@ def _covered(path: str, evidence: set[str]) -> bool:
     )
 
 
-def check_answer(
+def _answer_refs(
     answer: str, state: dict[str, Any]
-) -> list[str]:
-    """返回答复中找不到证据的路径/任务引用（去重、限量）。"""
+) -> list[tuple[str, bool]]:
+    """枚举答复中的引用，返回 `(展示文本, 是否有证据)`。
+
+    去重按展示文本；`check_answer` 与 `answer_evidence` 共用这一份正则逻辑，
+    避免展示口径与计数口径漂移。
+    """
     text = _URL_RE.sub("", str(answer or ""))
     paths, tasks = collect_evidence(state)
-    unverified: list[str] = []
+    refs: list[tuple[str, bool]] = []
     seen: set[str] = set()
 
-    def _push(value: str) -> None:
-        if value in seen:
+    def _push(shown: str, covered: bool) -> None:
+        if shown in seen:
             return
-        seen.add(value)
-        unverified.append(value)
+        seen.add(shown)
+        refs.append((shown, covered))
 
     for match in _FILE_REF_RE.finditer(text):
         # `tests/a.py::test_x` 交给下面的 test 正则处理，避免重复报告。
         if text[match.end() : match.end() + 2] == "::":
             continue
         raw = _normalize_path(match.group(1))
-        if raw and not _covered(raw, paths):
-            _push(match.group(0).strip())
+        if raw:
+            _push(match.group(0).strip(), _covered(raw, paths))
     for match in _TEST_REF_RE.finditer(text):
         raw = _normalize_path(match.group(1))
-        if raw and not _covered(raw, paths):
-            _push(match.group(0).strip())
+        if raw:
+            _push(match.group(0).strip(), _covered(raw, paths))
     if tasks:
         for match in _TASK_REF_RE.finditer(text):
             task_id = str(match.group(1)).strip()
             # 只报告像任务 id 的引用，避免把 “task manager” 之类误判。
-            if (
-                task_id
-                and task_id not in tasks
-                and any(char.isdigit() for char in task_id)
-            ):
-                _push(f"任务 {task_id}")
-    return unverified[:_MAX_REPORTED]
+            if task_id and any(char.isdigit() for char in task_id):
+                _push(f"任务 {task_id}", task_id in tasks)
+    return refs
+
+
+def check_answer(
+    answer: str, state: dict[str, Any]
+) -> list[str]:
+    """返回答复中找不到证据的路径/任务引用（去重、限量展示）。"""
+    return [
+        shown for shown, covered in _answer_refs(answer, state) if not covered
+    ][:_MAX_REPORTED]
+
+
+def answer_evidence(answer: str, state: dict[str, Any]) -> tuple[int, int]:
+    """返回 `(引用总数, 无证据引用数)`，均按展示文本去重。
+
+    与 `check_answer` 的区别：这里**不**受 `_MAX_REPORTED` 展示上限影响，
+    供指标统计使用；展示仍由 `grounding_note` 负责截断。
+    """
+    refs = _answer_refs(answer, state)
+    return len(refs), sum(1 for _, covered in refs if not covered)
 
 
 def grounding_note(answer: str, state: dict[str, Any]) -> str:

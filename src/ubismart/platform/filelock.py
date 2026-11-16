@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -23,9 +24,10 @@ _THREAD_LOCKS_GUARD = threading.Lock()
 
 def _thread_lock_for(path: Path) -> threading.RLock:
     try:
-        key = str(path.resolve())
+        # Windows 路径大小写不敏感；不归一化会让同一文件拿到两把线程锁。
+        key = os.path.normcase(str(path.resolve()))
     except OSError:
-        key = str(path.absolute())
+        key = os.path.normcase(str(path.absolute()))
     with _THREAD_LOCKS_GUARD:
         lock = _THREAD_LOCKS.get(key)
         if lock is None:

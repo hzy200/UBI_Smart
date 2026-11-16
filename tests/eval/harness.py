@@ -58,7 +58,11 @@ from ubismart.sandbox.fs import SandboxFs
 from ubismart.sandbox.wsl_exec import WslSandbox, resolve_workspace
 from ubismart.tools.delegate import DELEGATE_EXPLORE
 from ubismart.tools.files import (
+    COPY_TOOL_NAME,
+    DELETE_TOOL_NAME,
+    EDIT_MANY_TOOL_NAME,
     EDIT_TOOL_NAME,
+    MOVE_TOOL_NAME,
     RESTORE_TOOL_NAME,
     WRITE_TOOL_NAME,
 )
@@ -85,7 +89,17 @@ EVAL_DIRNAME = ".agent/eval"
 # 判定用的是 stdlib unittest（见 DEFAULT_JUDGE），不受这个文件影响。
 # 「动了手没有」的判据：写工作区的工具。shell 不算 —— 它改了文件也不会置 dirty
 # 以外的痕迹，而且把 shell 算进来会让"只跑测试"看起来像"改过代码"。
-_WRITE_TOOLS = frozenset({WRITE_TOOL_NAME, EDIT_TOOL_NAME, RESTORE_TOOL_NAME})
+_WRITE_TOOLS = frozenset(
+    {
+        WRITE_TOOL_NAME,
+        EDIT_TOOL_NAME,
+        EDIT_MANY_TOOL_NAME,
+        RESTORE_TOOL_NAME,
+        MOVE_TOOL_NAME,
+        COPY_TOOL_NAME,
+        DELETE_TOOL_NAME,
+    }
+)
 
 PYTEST_INI_PATH = "pytest.ini"
 PYTEST_INI = "[pytest]\ntestpaths = .\n"

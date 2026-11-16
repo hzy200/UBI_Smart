@@ -212,6 +212,28 @@ def test_registry_requires_root_for_host_too(tmp_path, monkeypatch) -> None:
     assert response.status_code == 400
 
 
+def test_registry_allows_host_without_workspace(
+    tmp_path, monkeypatch
+) -> None:
+    """空 workspace 的 host 上下文不能被根校验误判成越界。
+
+    这是 68310ea 曾用整类跳过 host 校验来规避的场景；现在只放行空值，
+    非空路径仍必须走 ensure_inside。
+    """
+    client = _host_app(
+        tmp_path,
+        monkeypatch,
+        workspace_registry=True,
+        workspace_root="/srv/ws",
+    )
+    response = client.get(
+        "/v1/snapshots",
+        params={"thread_id": "t1"},
+        headers=_host_headers(""),
+    )
+    assert response.status_code == 200
+
+
 def test_host_register_skips_workspace_root_check(
     tmp_path, monkeypatch
 ) -> None:

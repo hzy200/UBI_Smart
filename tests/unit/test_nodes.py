@@ -290,6 +290,8 @@ def test_a_side_effect_with_only_started_is_not_replayed(tmp_path) -> None:
     # 不知道有没有改过文件 —— 强制进入验证。
     assert out["dirty"] is True
     assert out["run_dirty"] is True
+    # 这次未知结果来自 file_write，保守地按“可能已改源码”处理。
+    assert out["file_dirty"] is True
 
 
 def test_a_finished_side_effect_is_replayed_without_executing(tmp_path) -> None:
@@ -379,6 +381,7 @@ def test_successful_file_write_marks_path_stale() -> None:
     )
     out = _tools_run(node, _approved_state(message), None)
     assert out["stale_paths"] == ["src/a.py"]
+    assert out["file_dirty"] is True
 
     # 已记录过的路径不重复追加
     again = _tools_run(
@@ -402,6 +405,7 @@ def test_partial_file_operation_marks_dirty() -> None:
 
     assert out["dirty"] is True
     assert out["run_dirty"] is True
+    assert out["file_dirty"] is True
     assert out["stale_paths"] == ["src/a.py"]
 
 
@@ -533,6 +537,7 @@ def test_tools_sets_run_dirty_for_a_mutation() -> None:
 
     assert out["dirty"] is True
     assert out["run_dirty"] is True
+    assert out["file_dirty"] is True
 
 
 def test_tools_does_not_set_run_dirty_for_a_read() -> None:
@@ -543,6 +548,7 @@ def test_tools_does_not_set_run_dirty_for_a_read() -> None:
 
     assert out["dirty"] is False
     assert out["run_dirty"] is False
+    assert out["file_dirty"] is False
 
 
 def test_approvals_are_consumed_after_use() -> None:
@@ -610,6 +616,8 @@ def test_shell_mutation_marks_dirty() -> None:
     message = _tool_call("shell_exec", {"command": "sed -i 's/a/b/' f.py", "reason": "r"})
     out = _tools_run(node, _approved_state(message), None)
     assert out["dirty"] is True
+    # shell 可能只改了缓存/产物，不能当作“源码已改”的证据。
+    assert out["file_dirty"] is False
 
 
 def test_shell_git_add_marks_dirty() -> None:
@@ -617,6 +625,7 @@ def test_shell_git_add_marks_dirty() -> None:
     message = _tool_call("shell_exec", {"command": "git add src/", "reason": "r"})
     out = _tools_run(node, _approved_state(message), None)
     assert out["dirty"] is True
+    assert out["file_dirty"] is False
 
 
 def test_failed_shell_mutation_still_marks_dirty() -> None:
@@ -632,6 +641,7 @@ def test_failed_shell_mutation_still_marks_dirty() -> None:
     out = _tools_run(node, _approved_state(message), None)
 
     assert out["dirty"] is True
+    assert out["file_dirty"] is False
     # 提示同样要给出：改动确实发生了，而且没有留底
     assert "没有快照留底" in out["messages"][0].content
 

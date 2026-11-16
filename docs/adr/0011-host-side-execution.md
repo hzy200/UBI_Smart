@@ -49,6 +49,7 @@ host_run(sandbox, command, *, origin, kind, cwd)
 | `git_worktree` | `git worktree` | worktree 创建/移除/list/prune |
 | `git_patch_prepare` | `git add`、`git diff` | 生成 worker 补丁 |
 | `git_probe` | `inside=$(git` | 写 worker 前置检查脚本 |
+| `git_seed_commit` | `set -e` / `mkdir -p .agent` / `idx=`（连续三行） | 把 seed 基线写成不可见临时 commit（不移动 HEAD） |
 | `worktree_prepare` | `mkdir -p` | worktree 父目录 |
 | `worktree_cleanup` | `rm -rf` | 取消/失败时清理 worktree |
 | `merge_temp_cleanup` | `rm -f` | 清理 3-way 临时 index |
@@ -60,7 +61,7 @@ host_run(sandbox, command, *, origin, kind, cwd)
 - `orchestrator/merge.py`：`git apply --check/--numstat/--3way/apply/-R`、
   `read-tree`、`reset`、`rm -f`、快照读取；
 - `orchestrator/implement.py`：`git worktree add/remove/prune`、`mkdir -p`、
-  `rm -rf`、`git add/diff`、前置检查脚本；
+  `rm -rf`、`git add/diff`、前置检查脚本、seed 基线临时 commit；
 - `orchestrator/survey.py`：只读仓库画像脚本。
 
 这些路径的上游保障：

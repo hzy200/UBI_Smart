@@ -763,6 +763,9 @@ class AgentRuntime(
             "budget_exhausted": False,
             "dirty": False,
             "run_dirty": False,
+            "file_dirty": False,
+            "write_expected": False,
+            "write_gate_nudged": False,
             # checkpoint 会保留上一轮没有被覆盖的键。这些语义状态必须在
             # 每轮显式归零，否则上一轮的契约未知/熔断/验证结论会串到下一轮
             # （典型症状：direct 问答被追加“任务尚未执行/请先确认未知项”）。
@@ -802,6 +805,8 @@ class AgentRuntime(
             "budget_abort": {},
             "estimation_card": {},
             "context_trim": {},
+            # 上一轮的 grounding 计数不能串到下一轮；respond 收尾时会重新写入。
+            "grounding_evidence": {},
             # 编排合并补丁后由 scheduler 置位；新一轮必须复位。
             "pending_verification": False,
             # 修复轮（RFC-0008）：每轮 run 从零开始。
@@ -930,7 +935,7 @@ class AgentRuntime(
         # resume 丢失此前累计的顺延。
         return {"run_deadline_at": deadline + elapsed}
 
-    def _fail_resume(self, thread_id: str, detail: str) -> None:
+    async def _fail_resume(self, thread_id: str, detail: str) -> None:
         try:
             self._audit(
                 AuditRecord(
@@ -942,7 +947,7 @@ class AgentRuntime(
             )
         except Exception as exc:  # noqa: BLE001 - 已在错误路径上，不再二次抛出
             _swallow_audit("audit_run_error", exc)
-        self._forget_thread(thread_id)
+        await self._forget_thread(thread_id)
 
     async def resume(self, thread_id: str, decisions: dict[str, bool]) -> AsyncIterator[Event]:
         """带着审批结果继续被挂起的图（持有工作区单写者锁）。"""
@@ -979,7 +984,7 @@ class AgentRuntime(
         """
         detail = self._resume_limit_error(thread_id)
         if detail:
-            self._fail_resume(thread_id, detail)
+            await self._fail_resume(thread_id, detail)
             yield RunFailed(message=detail)
             return
 
@@ -1086,7 +1091,7 @@ class AgentRuntime(
         """从 steering pause 恢复。审批恢复请走 `resume()`。"""
         detail = self._resume_limit_error(thread_id)
         if detail:
-            self._fail_resume(thread_id, detail)
+            await self._fail_resume(thread_id, detail)
             yield RunFailed(message=detail)
             return
 

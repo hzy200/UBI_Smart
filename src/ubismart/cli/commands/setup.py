@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata as metadata
+import json
 import sys
 from pathlib import Path
 
@@ -185,6 +186,78 @@ def _check_file_locks(settings: Settings) -> list[bool]:
         return []
     return [_report("跨进程文件锁", True, "OS 文件锁可用")]
 
+
+def _check_shell_limits(settings: Settings) -> list[bool]:
+    """沙箱资源上限：内存默认不限制是有意取舍，但必须让人看得见。"""
+    memory = int(settings.shell_memory_mb or 0)
+    memory_text = (
+        "内存不限制（默认；不可信仓库建议设置 AGENT_SHELL_MEMORY_MB=2048）"
+        if memory <= 0
+        else f"内存 {memory}MB"
+    )
+    return [
+        _report(
+            "沙箱资源上限",
+            True,
+            f"CPU {settings.shell_cpu_seconds}s · "
+            f"文件 {settings.shell_max_file_mb}MB · "
+            f"进程 {settings.shell_max_processes} · {memory_text}",
+        )
+    ]
+
+
+def _check_cost_estimation(settings: Settings) -> list[bool]:
+    """成本估算依赖 provider 单价；未配置时把 0 说清楚，别当成真实成本。"""
+    raw = str(settings.llm_providers or "").strip()
+    if not raw:
+        return [
+            _report(
+                "成本估算",
+                True,
+                "未配置 AGENT_LLM_PROVIDERS：cost_usd 恒为 0，"
+                "成本路由/预算不可用；需要时在 provider JSON 里填 "
+                "input_cost_per_1m / output_cost_per_1m",
+            )
+        ]
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return [
+            _report("成本估算", False, "AGENT_LLM_PROVIDERS 不是合法 JSON")
+        ]
+    items = parsed if isinstance(parsed, list) else [parsed]
+    enabled = [
+        item
+        for item in items
+        if isinstance(item, dict) and item.get("enabled", True) is not False
+    ]
+    priced = [
+        item
+        for item in enabled
+        if float(item.get("input_cost_per_1m", 0) or 0) > 0
+        or float(item.get("output_cost_per_1m", 0) or 0) > 0
+    ]
+    if not enabled:
+        return [
+            _report("成本估算", False, "AGENT_LLM_PROVIDERS 中没有启用的 provider")
+        ]
+    if not priced:
+        return [
+            _report(
+                "成本估算",
+                True,
+                "provider 单价均为 0：cost_usd 恒为 0，成本路由/预算不可用",
+            )
+        ]
+    return [
+        _report(
+            "成本估算",
+            True,
+            f"{len(priced)}/{len(enabled)} 个 provider 配置了单价",
+        )
+    ]
+
+
 def doctor() -> None:
     """检查运行环境：Python、依赖、API Key、WSL 沙箱。"""
     settings = get_settings()
@@ -222,6 +295,8 @@ def doctor() -> None:
     results.extend(_check_memory_vectors(settings))
     results.extend(_check_file_locks(settings))
     results.extend(_check_host_isolation(settings))
+    results.extend(_check_shell_limits(settings))
+    results.extend(_check_cost_estimation(settings))
     profile = str(settings.security_profile or "local").strip().lower()
     results.append(
         _report(

@@ -35,9 +35,9 @@ def test_matches_worst_case_topology() -> None:
     per_step += 1
     # 失败修订若让本步通过，仍会走 advance → steering_step → replan
     # （步进微调，独立额度），相邻步骤之间最多各多两个超步；
-    # 收尾多一个 steering_final。
+    # 收尾多一个 steering_final，计划耗尽后最多多一个 ensure_write 步。
     assert estimate_recursion_limit(steps, rounds, repairs, replans) == (
-        steps * (per_step + 2) + 1 + MARGIN
+        (steps + 1) * (per_step + 2) + 1 + MARGIN
     )
 
 

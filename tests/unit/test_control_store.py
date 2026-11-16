@@ -376,3 +376,58 @@ def test_purge_usage_events(tmp_path) -> None:
     assert store.purge_usage_events("2021-01-01") == 1
     assert store.purge_usage_events("2021-01-01") == 0
     store.close()
+
+
+def test_session_transcript_roundtrip_and_truncation(tmp_path) -> None:
+    store = ControlStore(_url(tmp_path))
+    messages = [{"role": "user", "content": str(index)} for index in range(3)]
+    store.save_session_transcript("alice", "t1", messages)
+
+    items, truncated = store.load_session_transcript("alice", "t1")
+    assert items == messages
+    assert truncated is False
+
+    tail, truncated = store.load_session_transcript("alice", "t1", limit=2)
+    assert tail == messages[-2:]
+    assert truncated is True
+    store.close()
+
+
+def test_session_transcript_ignores_empty_scope_or_thread(tmp_path) -> None:
+    """空租户/空 thread 直接 no-op，不能写入一行无主轨迹。"""
+    store = ControlStore(_url(tmp_path))
+    store.save_session_transcript("", "t1", [{"role": "user"}])
+
+    assert store.load_session_transcript("", "t1") is None
+    assert store.load_session_transcript("alice", "") is None
+    store.close()
+
+
+def _corrupt_transcript(store, payload: str) -> None:
+    from sqlalchemy.orm import Session
+
+    from ubismart.control.schema import ControlSessionTranscript
+
+    with Session(store.engine) as session, session.begin():
+        row = session.get(ControlSessionTranscript, ("alice", "t1"))
+        assert row is not None
+        row.messages = payload
+
+
+def test_session_transcript_corrupt_payload_returns_empty(tmp_path) -> None:
+    """坏 JSON 不能让会话列表/恢复路径炸掉。"""
+    store = ControlStore(_url(tmp_path))
+    store.save_session_transcript("alice", "t1", [{"role": "user"}])
+    _corrupt_transcript(store, "{not json")
+
+    assert store.load_session_transcript("alice", "t1") == ([], False)
+    store.close()
+
+
+def test_session_transcript_non_list_payload_returns_empty(tmp_path) -> None:
+    store = ControlStore(_url(tmp_path))
+    store.save_session_transcript("alice", "t1", [{"role": "user"}])
+    _corrupt_transcript(store, '{"role": "user"}')
+
+    assert store.load_session_transcript("alice", "t1") == ([], False)
+    store.close()

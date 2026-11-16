@@ -49,7 +49,7 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemM
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field
 
-from ubismart.graph.plan import PlanStepModel, align_kinds
+from ubismart.graph.plan import IMPLEMENT, PlanStepModel, align_kinds
 from ubismart.graph.state import AgentState
 from ubismart.llm.deepseek import with_json_output
 from ubismart.llm.prompts import REPLAN_AFTER_FAILURE_PROMPT, REPLAN_PROMPT
@@ -373,6 +373,14 @@ def make_replan_node(
     )
 
     async def replan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-        return await _replan_impl(state, config, deps)
+        update = await _replan_impl(state, config, deps)
+        # replan 可以删掉剩余实现步，但不能把“任务本来需要写代码”一起删掉；
+        # 否则收尾护栏会误以为这是只读任务。只有计划真的变了才写回该键，
+        # 无变化路径保持空更新（既有契约与事件都依赖这一点）。
+        if "plan_kinds" in update:
+            update["write_expected"] = bool(state.get("write_expected")) or (
+                IMPLEMENT in update["plan_kinds"]
+            )
+        return update
 
     return replan

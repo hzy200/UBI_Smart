@@ -144,3 +144,33 @@ MySQL 演练会清空该库的表，脚本强制库名包含 `test`。CI 只跑 
 - 多实例 Redis 事件传输延迟与跨机 TLS/mTLS：未在本轮范围；
 - 提示注入（T2 主战场）：仍按 `docs/THREAT_MODEL.md` 的残余边界处理，
   不属于本阶段可自动验收项。
+
+## 5. 2026-11-14 当前 HEAD 重跑
+
+命令：
+
+```bash
+python scripts/phase_f_bench.py --rounds 60 --host-rounds 20 \
+  --wsl-rounds 5 --snapshot-rounds 2
+```
+
+原始 JSON：[`PHASE_F_2026-11-14.json`](PHASE_F_2026-11-14.json)。
+本机 Windows 11 / conda `agent`，HEAD `68310ea`，WSL 段落可用。
+轮次低于 2026-10-24 基线（400/100/20/5），只用于确认链路仍可用与量级未漂移，
+**不与历史绝对值做严格比较**。
+
+| 指标 | 结果 |
+|---|---|
+| ExecutionService 直调 p50 / p95 | 0.001 / 0.002 ms |
+| 经代理 + 回执 p50 / p95 | 0.023 / 0.143 ms |
+| SQLite `save_sessions` p50 / p95 | 3.428 / 4.336 ms |
+| SQLite `index_audit`(500) | 26.724 ms |
+| A2 启动 → `/healthz` | 2.80 s |
+| SSE 首事件 p50 / p95 | 37.65 / 68.07 ms |
+| A2L `host.stat` p50 / p95 | 1.54 / 4.24 ms |
+| A2L `read_text` p50 / p95 | 2.25 / 13.98 ms |
+| 1 MB host read p50 / p95 | 25.74 / 30.62 ms |
+| WSL 常驻 shell p50 / p95 | 13.42 / 16.59 ms |
+| WSL 逐命令 p50 / p95 | 178.17 / 202.27 ms |
+| 快照 1 KB / 100 KB / 1 MB p50 | 24.72 / 158.60 / 401.76 ms |
+| 1 MB `write_with_snapshot` p50 | 625.27 ms |

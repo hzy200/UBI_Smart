@@ -72,6 +72,16 @@ class AgentState(TypedDict, total=False):
     # 整个任务是否产生过任何改动。与 `dirty` 的区别：后者每步重置，
     # 前者只由 planner 归零。用于收尾时防止「一次都没写却声称已完成」。
     run_dirty: bool
+    # 整个任务是否通过**文件内容工具**真正改过源码。shell 只置 run_dirty
+    # （pytest/清缓存也会改工作区），不能拿它当“源码已改”的证据；收尾的
+    # 零改动护栏只看 file_dirty。
+    file_dirty: bool
+    # 整轮是否曾规划过 implement 步。replan 可以删掉剩余实现步，但不能把
+    # “任务本来需要写代码”这件事一起忘掉；收尾护栏用它判断是否补一次实现。
+    write_expected: bool
+    # 收尾前是否已经补过一次“必须写文件”的 implement 步。只补一次，
+    # 防止零写入任务在 respond 与 ensure_write 之间反复循环。
+    write_gate_nudged: bool
     # 编排层合并过补丁、但主 agent 还没跑过一次自动验证。
     #
     # 合并发生在主 planner 之前，而 planner 会按步重置 `dirty`；若只看 `dirty`，
@@ -175,6 +185,9 @@ class AgentState(TypedDict, total=False):
     worker_context: str
     # 最近一次 act/respond 的上下文裁剪报告（字符/估算 token）。
     context_trim: dict[str, Any]
+    # 最近一次 respond 的引用/无证据引用计数（respond 写入；runtime 每轮归零）。
+    # 只用于指标与排查，不进入答复文本；与 context_trim 同属 per-run 语义。
+    grounding_evidence: dict[str, int]
     # fan-in 的结构化产物索引；完整结果在 .agent/artifacts/ 下。
     worker_brief: str
     orchestration_artifacts: list[dict[str, Any]]

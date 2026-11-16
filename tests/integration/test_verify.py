@@ -171,7 +171,8 @@ def test_timeout_is_reported(require_wsl, workdir, settings) -> None:
     require_wsl.run("true", timeout=60)  # 预热，避免冷启动耗时被算进超时
     result = run_verification(WslSandbox(scoped), workdir)
 
-    assert result.status == "failed"
+    # 超时是执行环境/资源问题，不是断言失败；不进入 repair。
+    assert result.status == "error"
     assert result.timed_out is True
     assert result.summary == "超时"
 

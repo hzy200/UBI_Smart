@@ -1,0 +1,120 @@
+{
+  "ok": true,
+  "execution_proxy": {
+    "direct": {
+      "count": 60,
+      "mean_ms": 0.001,
+      "p50_ms": 0.001,
+      "p95_ms": 0.002
+    },
+    "proxied": {
+      "count": 60,
+      "mean_ms": 0.041,
+      "p50_ms": 0.025,
+      "p95_ms": 0.143
+    },
+    "journal_bytes": 23781
+  },
+  "control_store_sqlite": {
+    "save_sessions": {
+      "count": 60,
+      "mean_ms": 3.531,
+      "p50_ms": 3.432,
+      "p95_ms": 3.98
+    },
+    "index_audit_500_ms": 26.084,
+    "indexed": 500,
+    "db_bytes": 4096
+  },
+  "sse_proxy": {
+    "a2_startup": {
+      "count": 1,
+      "mean_ms": 2307.031,
+      "p50_ms": 2307.031,
+      "p95_ms": 2307.031
+    },
+    "first_event": {
+      "count": 20,
+      "mean_ms": 41.568,
+      "p50_ms": 39.979,
+      "p95_ms": 88.785
+    },
+    "a2_to_fake_a3": true
+  },
+  "host_rpc": {
+    "stat_rpc": {
+      "count": 20,
+      "mean_ms": 1.568,
+      "p50_ms": 1.506,
+      "p95_ms": 2.305
+    },
+    "read_text_rpc": {
+      "count": 20,
+      "mean_ms": 2.755,
+      "p50_ms": 1.907,
+      "p95_ms": 17.859
+    },
+    "read_text_tool": {
+      "count": 20,
+      "mean_ms": 3.141,
+      "p50_ms": 3.159,
+      "p95_ms": 3.755
+    },
+    "read_bytes_1mb_tool": {
+      "count": 4,
+      "mean_ms": 22.17,
+      "p50_ms": 21.539,
+      "p95_ms": 30.482
+    },
+    "rpc_count": {
+      "stat_rpc": 1,
+      "read_text_rpc": 1,
+      "read_text_tool": 2,
+      "read_bytes_1mb_tool": 3
+    }
+  },
+  "wsl_shell": {
+    "persistent": {
+      "count": 5,
+      "mean_ms": 14.217,
+      "p50_ms": 14.551,
+      "p95_ms": 14.832,
+      "command_count": 1,
+      "ok": true
+    },
+    "one_shot": {
+      "count": 5,
+      "mean_ms": 140.68,
+      "p50_ms": 139.849,
+      "p95_ms": 159.243,
+      "command_count": 8,
+      "ok": true
+    }
+  },
+  "snapshot_write": {
+    "save_1kb": {
+      "count": 2,
+      "mean_ms": 22.173,
+      "p50_ms": 23.258,
+      "p95_ms": 23.258
+    },
+    "save_100kb": {
+      "count": 2,
+      "mean_ms": 153.117,
+      "p50_ms": 153.284,
+      "p95_ms": 153.284
+    },
+    "save_1mb": {
+      "count": 2,
+      "mean_ms": 337.964,
+      "p50_ms": 339.417,
+      "p95_ms": 339.417
+    },
+    "write_with_snapshot_1mb": {
+      "count": 2,
+      "mean_ms": 659.469,
+      "p50_ms": 695.324,
+      "p95_ms": 695.324
+    }
+  }
+}

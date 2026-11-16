@@ -237,6 +237,8 @@ workspace/audit/checkpoint/memory；非 loopback 必须 token + TLS（本进程
 **内存上限默认关闭。**
 `ulimit -v` 默认 0（不限）。JVM / Node / 编译器会索取远超实际使用的
 虚拟地址空间，贸然开启会把正常构建打死。CPU 时间、文件大小、进程数都有限制。
+取舍、代价与复查条件见 [ADR-0042](adr/0042-sandbox-memory-limit-default-off.md)；
+`agent doctor` 会显示当前四项上限。
 
 **经 shell 的修改不产生快照。**
 文件修改的正道是 `file_*` 工具（精确替换 + diff + 写前备份）。模型若用 shell

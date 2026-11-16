@@ -40,6 +40,9 @@ _SAMPLES = {
     "git_probe": "inside=$(git rev-parse --is-inside-work-tree 2>/dev/null)",
     "git_seed_probe": "git diff --binary HEAD -- .",
     "git_seed_baseline": "git write-tree",
+    "git_seed_commit": (
+        "set -e\nmkdir -p .agent\nidx=.agent/seed-index-deadbeef"
+    ),
     "worktree_prepare": "mkdir -p /ws/.agent/worktrees",
     "worktree_cleanup": "rm -rf /ws/.agent/worktrees/t1",
     "merge_temp_cleanup": "rm -f /tmp/agent-merge-index-deadbeef",

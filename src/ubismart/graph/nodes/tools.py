@@ -761,8 +761,9 @@ def _track_mutation(
     content: str,
     dirty: bool,
     run_dirty: bool,
+    file_dirty: bool,
     stale_paths: list[str],
-) -> tuple[bool, bool, list[str], str]:
+) -> tuple[bool, bool, bool, list[str], str]:
     # "改动了工作区"与"这次调用成功了"是两件事，不能互相否决。
     # shell 尤其如此：sed -i 改完了才失败、gcc 出了产物才报错，
     # 非零退出不代表没动过文件 —— 那种情况下跳过验证最危险。
@@ -776,12 +777,15 @@ def _track_mutation(
         dirty = True
         run_dirty = True
         if name in _STALE_TOOLS:
+            # 只有文件内容工具才置 file_dirty。shell 可能只改了缓存/测试产物，
+            # 不能拿它当“源码已改”的证据；但它仍置 run_dirty，验证照跑。
+            file_dirty = True
             stale_paths = _record_stale(
                 name, args, artifact, stale_paths
             )
     if name == SHELL_TOOL_NAME:
         content += _SHELL_MUTATION_NOTE
-    return dirty, run_dirty, stale_paths, content
+    return dirty, run_dirty, file_dirty, stale_paths, content
 
 
 def _delegate_result(
@@ -829,8 +833,9 @@ async def _process_call(
     effective_max: int,
     dirty: bool,
     run_dirty: bool,
+    file_dirty: bool,
     stale_paths: list[str],
-) -> tuple[ToolMessage, bool, bool, list[str]]:
+) -> tuple[ToolMessage, bool, bool, bool, list[str]]:
     name = str(call.get("name", ""))
     call_id = str(call.get("id", ""))
     args = dict(call.get("args", {}) or {})
@@ -841,6 +846,7 @@ async def _process_call(
             _denied_tool_message(call_id, name, args, decision),
             dirty,
             run_dirty,
+            file_dirty,
             stale_paths,
         )
 
@@ -853,7 +859,7 @@ async def _process_call(
 
     precomputed = parallel_messages.get(call_id)
     if precomputed is not None:
-        return precomputed, dirty, run_dirty, stale_paths
+        return precomputed, dirty, run_dirty, file_dirty, stale_paths
 
     if name == DELEGATE_EXPLORE:
         return (
@@ -870,6 +876,7 @@ async def _process_call(
             ),
             dirty,
             run_dirty,
+            file_dirty,
             stale_paths,
         )
 
@@ -887,6 +894,7 @@ async def _process_call(
             ),
             dirty,
             run_dirty,
+            file_dirty,
             stale_paths,
         )
 
@@ -896,6 +904,9 @@ async def _process_call(
     if outcome.force_dirty:
         dirty = True
         run_dirty = True
+        # 未知结果发生在文件工具上时，保守地按“可能已改源码”处理。
+        if name in _STALE_TOOLS:
+            file_dirty = True
     if outcome.finalized:
         content = await _clip_tool_text(
             ctx, thread_id, call_id, name, outcome.content
@@ -912,6 +923,7 @@ async def _process_call(
             ),
             dirty,
             run_dirty,
+            file_dirty,
             stale_paths,
         )
 
@@ -923,8 +935,15 @@ async def _process_call(
     if isinstance(artifact, dict):
         artifact["decision"] = decision
         if _mutates_workspace(name, args):
-            dirty, run_dirty, stale_paths, content = _track_mutation(
-                name, args, artifact, content, dirty, run_dirty, stale_paths
+            dirty, run_dirty, file_dirty, stale_paths, content = _track_mutation(
+                name,
+                args,
+                artifact,
+                content,
+                dirty,
+                run_dirty,
+                file_dirty,
+                stale_paths,
             )
         content = pack(content, _model_artifact(artifact))
 
@@ -937,6 +956,7 @@ async def _process_call(
         ),
         dirty,
         run_dirty,
+        file_dirty,
         stale_paths,
     )
 
@@ -955,6 +975,9 @@ async def _run_tools(
     # 整个任务是否改过东西 —— 只在收尾时用来阻止「零改动却声称完成」。
     # 必须与 dirty 分开：dirty 每步被 advance/planner 重置，存不住。
     run_dirty = bool(state.get("run_dirty"))
+    # 是否通过文件内容工具真正改过源码。shell 只置 run_dirty，不能拿来证明
+    # 源码已改（pytest/清缓存也会让 run_dirty 变真）。
+    file_dirty = bool(state.get("file_dirty"))
     # 本次运行已改过的文件：一旦写入成功，历史里更早的 file_read 就过期了
     stale_paths = list(state.get("stale_paths") or [])
     # 任务级委派预算：planner 归零，这里递增
@@ -997,7 +1020,7 @@ async def _run_tools(
 
     results: list[ToolMessage] = []
     for call in calls:
-        message, dirty, run_dirty, stale_paths = await _process_call(
+        message, dirty, run_dirty, file_dirty, stale_paths = await _process_call(
             ctx,
             call,
             approvals=approvals,
@@ -1012,6 +1035,7 @@ async def _run_tools(
             effective_max=effective_max,
             dirty=dirty,
             run_dirty=run_dirty,
+            file_dirty=file_dirty,
             stale_paths=stale_paths,
         )
         results.append(message)
@@ -1022,6 +1046,7 @@ async def _run_tools(
         "approvals": {},
         "dirty": dirty,
         "run_dirty": run_dirty,
+        "file_dirty": file_dirty,
         "delegate_calls": delegate_calls,
         "stale_paths": stale_paths,
     }

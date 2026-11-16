@@ -584,7 +584,12 @@ rm -f "$idx"
 trap 'rm -f "$idx"' EXIT
 export GIT_INDEX_FILE="$idx"
 git read-tree {base}
-git add -A -- {scope}
+# `.agent` 等被 gitignore 的路径会让 `git add -A` 以 exit=1 报警告，
+# 但真实改动已暂存（不变量 56）；只有非 ignored 错误才中止。
+add_log=$(git add -A -- {scope} 2>&1) || case "$add_log" in
+  *"paths are ignored"*) ;;
+  *) printf '%s\n' "$add_log" >&2; exit 1 ;;
+esac
 tree=$(git write-tree)
 commit=$(printf 'agent baseline\\n' | \\
   GIT_AUTHOR_NAME=agent GIT_AUTHOR_EMAIL=agent@local \\
@@ -641,14 +646,14 @@ echo "BYTES=$((tracked_bytes + ${{untracked_bytes:-0}}))"
         sandbox,
         f"git diff --name-only -z {base} -- {scope}",
         origin=HOST_ORIGIN,
-        kind="git_seed_commit",
+        kind="git_seed_probe",
         cwd=root,
     )
     listing = host_run(
         sandbox,
         f"git ls-files --others --exclude-standard -z -- {scope}",
         origin=HOST_ORIGIN,
-        kind="git_seed_commit",
+        kind="git_seed_probe",
         cwd=root,
     )
     seed_paths = {
@@ -670,6 +675,41 @@ echo "BYTES=$((tracked_bytes + ${{untracked_bytes:-0}}))"
             0,
         )
     return "", "", commit, sorted(seed_paths), total_bytes
+
+
+def _seed_file_list(
+    sandbox: WslSandbox, root: str, base_ref: str
+) -> tuple[list[str], int]:
+    """临时 commit 路径下，审计仍要记录基线注入了哪些文件与字节数。"""
+    base = shlex.quote(base_ref)
+    result = host_run(
+        sandbox,
+        f"git diff --name-only -z HEAD {base}",
+        origin=HOST_ORIGIN,
+        kind="git_seed_probe",
+        cwd=root,
+    )
+    size = host_run(
+        sandbox,
+        f"git diff --binary HEAD {base} | wc -c | tr -d ' '",
+        origin=HOST_ORIGIN,
+        kind="git_seed_probe",
+        cwd=root,
+    )
+    files = (
+        [
+            item.strip()
+            for item in (result.stdout or "").split("\0")
+            if item.strip()
+        ]
+        if result.ok
+        else []
+    )
+    try:
+        total = int((size.stdout or "0").strip() or 0)
+    except ValueError:
+        total = 0
+    return files, total
 
 
 def _seed_worktree(
@@ -975,6 +1015,18 @@ class _ImplementRun:
         if self.sequential and not await self._seed():
             await self._cleanup_worktree()
             return self._failed(self.seed_error)
+        if not self.sequential and self.worktree_base:
+            # 基线已冻结进临时 commit；worktree 直接基于它，但审计仍要
+            # 记录注入了哪些文件与字节数（否则 seed_files/seed_bytes 恒为空）。
+            (
+                self.seed_files,
+                self.seed_bytes,
+            ) = await self._call_thread(
+                _seed_file_list,
+                self.sandbox,
+                self.root,
+                self.worktree_base,
+            )
         await self._apply_retry_patch()
         self._build_agent()
         return None

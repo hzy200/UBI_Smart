@@ -310,6 +310,8 @@ def test_review_runner_uses_the_review_prompt_and_role() -> None:
     assert artifact.role == "review"
     assert artifact.agent_id == "review:r1"
     assert "审查" in str(llm.seen[0][0].content)
+    # 持久化字段的读取方检查是长程任务的高频缺口，不能从审查清单里悄悄丢掉。
+    assert "所有读取方" in str(llm.seen[0][0].content)
     assert artifact.summary == "发现一个边界条件问题"
 
 

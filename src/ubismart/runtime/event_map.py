@@ -81,6 +81,11 @@ MUTATING_FILE_ACTIONS = frozenset(
 STREAMING_NODES = frozenset({"act", "respond"})
 
 _PREVIEW_CHARS = 240
+# SSE 单帧上限：事件只用于展示，不能把 file_write 的 content 或整段 diff
+# 原样塞进流里（大文件会让单帧达到 MB 级，挤占带宽并拖慢前端解析）。
+_MAX_ARG_CHARS = 2_000
+_MAX_ARGS_CHARS = 16_000
+_MAX_DIFF_CHARS = 64_000
 
 _FAILURE_MARKERS = ("工具执行异常：", "错误：")
 
@@ -129,6 +134,29 @@ def _worker_key(result: dict[str, Any]) -> str:
 def _preview(text: str, limit: int = _PREVIEW_CHARS) -> str:
     text = text.strip()
     return text if len(text) <= limit else f"{text[:limit]}…"
+
+
+def _bounded_args(args: dict[str, Any]) -> dict[str, Any]:
+    """把工具参数限长；大字段只保留前缀，完整内容仍在工作区。"""
+    bounded: dict[str, Any] = {}
+    total = 0
+    for key, value in args.items():
+        if isinstance(value, str) and len(value) > _MAX_ARG_CHARS:
+            value = f"{value[:_MAX_ARG_CHARS]}…（已截断）"
+        size = len(str(value))
+        if total + size > _MAX_ARGS_CHARS:
+            bounded[key] = "…（已截断）"
+            continue
+        bounded[key] = value
+        total += size
+    return bounded
+
+
+def _bounded_diff(diff: str) -> str:
+    text = str(diff or "")
+    if len(text) <= _MAX_DIFF_CHARS:
+        return text
+    return f"{text[:_MAX_DIFF_CHARS]}\n…（diff 已截断）"
 
 def _summarize_args(args: dict[str, Any]) -> str:
     for key in _SUMMARY_KEYS:
@@ -199,6 +227,16 @@ class EventMapMixin:
             ctx.progress["transient_retries"] = (
                 int(ctx.progress.get("transient_retries", 0)) + retries
             )
+
+        # grounding 只进 per-run progress 供收尾计数，不产事件、不改答复。
+        grounding = update.get("grounding_evidence")
+        if isinstance(grounding, dict):
+            ctx.progress["grounding_evidence"] = {
+                "total": max(0, int(grounding.get("total", 0) or 0)),
+                "unverified": max(
+                    0, int(grounding.get("unverified", 0) or 0)
+                ),
+            }
 
         trim = update.get("context_trim")
         if isinstance(trim, dict):
@@ -1139,7 +1177,7 @@ class EventMapMixin:
         return ToolCallStarted(
             call_id=call_id,
             name=name,
-            args=args,
+            args=_bounded_args(args),
             summary=_summarize_args(args),
             level=level,
         )
@@ -1281,7 +1319,7 @@ class EventMapMixin:
             action=artifact.action,
             added=artifact.added,
             removed=artifact.removed,
-            diff=artifact.diff,
+            diff=_bounded_diff(artifact.diff),
             snapshot_id=artifact.snapshot_id,
         )
 
@@ -1311,7 +1349,7 @@ class EventMapMixin:
                         action=action,
                         added=int(raw.get("added", 0) or 0),
                         removed=int(raw.get("removed", 0) or 0),
-                        diff=str(raw.get("diff", "") or ""),
+                        diff=_bounded_diff(str(raw.get("diff", "") or "")),
                         snapshot_id=str(raw.get("snapshot_id") or "") or None,
                     )
                 )

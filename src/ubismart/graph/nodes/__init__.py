@@ -1,6 +1,7 @@
 from ubismart.graph.nodes.act import make_act_node
 from ubismart.graph.nodes.advance import advance
 from ubismart.graph.nodes.approve import make_approval_gate_node, tool_level
+from ubismart.graph.nodes.ensure_write import ensure_write
 from ubismart.graph.nodes.nudge import nudge
 from ubismart.graph.nodes.planner import TaskPlan, make_planner_node
 from ubismart.graph.nodes.repair import repair
@@ -27,6 +28,7 @@ __all__ = [
     "make_replan_node",
     "make_respond_node",
     "make_review_node",
+    "ensure_write",
     "make_steering_cancel_node",
     "make_steering_dispatch_node",
     "make_steering_final_node",

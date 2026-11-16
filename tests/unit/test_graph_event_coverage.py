@@ -49,6 +49,9 @@ SILENT_NODES = {
     # RFC-0008 的修复准备节点只改 state（清任务图、递增轮数）；随后进入
     # orchestrator 子图，用户看到的是 WorkflowSelected / worker 事件。
     "orchestrator_fix",
+    # 计划级零写入护栏只往 state 补一个内部 implement 步，不产生独立事件；
+    # 后续 act/tools 的工具事件会体现实际动作。
+    "ensure_write",
 }
 
 # 子图内部节点：运行时通过 subgraphs=True 看到它们，但父图拓扑里只有

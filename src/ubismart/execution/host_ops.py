@@ -33,6 +33,9 @@ HOST_KINDS: dict[str, tuple[str, ...]] = {
     "git_seed_probe": ("git diff ", "git ls-files "),
     # 顺序写：在 worktree 内记录 seed 后的基线树（不移动 HEAD）
     "git_seed_baseline": ("git add ", "git write-tree", "git reset"),
+    # 顺序写：把 seed 基线写成不可见临时 commit（临时 index，不移动 HEAD）。
+    # 前缀取脚本固定的前三行，避免用宽泛的 `set -e` 放开任意脚本。
+    "git_seed_commit": ("set -e\nmkdir -p .agent\nidx=",),
     # worktree 目录准备与清理
     "worktree_prepare": ("mkdir -p ",),
     "worktree_cleanup": ("rm -rf ",),

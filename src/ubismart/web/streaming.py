@@ -77,7 +77,9 @@ class StreamManager:
             try:
                 queue.put_nowait((entry.seq, event))
             except asyncio.QueueFull:
-                pass
+                # 订阅者落后于事件生产：丢帧不能静默。计数走既有
+                # silent_failures（有告警规则），客户端仍可用 Last-Event-ID 重放。
+                note_silent_failure("sse_subscriber_queue_full")
 
     async def publish_event(
         self, entry: StreamEntry, event: Event
@@ -172,7 +174,9 @@ class StreamManager:
                 try:
                     queue.put_nowait(None)
                 except asyncio.QueueFull:
-                    pass
+                    # 终止信号也可能因队列满而丢失；订阅者会靠 keepalive
+                    # 超时退出，但丢信号必须可计数。
+                    note_silent_failure("sse_subscriber_done_drop")
 
     def reserve(
         self, key: tuple[str, str], *, require_suspended: bool = False
@@ -271,6 +275,20 @@ class StreamManager:
     ) -> StreamingResponse:
         async def stream() -> AsyncIterator[str]:
             last = max(0, int(after))
+            # 重连起点早于缓冲头部：静默从尾部继续会让前端缺一段状态。
+            if last > 0 and entry.seq > 0 and (
+                not entry.events or last + 1 < entry.events[0][0]
+            ):
+                yield sse(
+                    RunFailed(
+                        thread_id=entry.public_thread,
+                        message=(
+                            "事件缓冲已裁剪，重连起点过早；"
+                            "请重新加载会话以恢复完整状态。"
+                        ),
+                    )
+                )
+                return
             queue: asyncio.Queue = asyncio.Queue(maxsize=2_000)
             entry.subscribers.append(queue)
             try:
@@ -324,6 +342,17 @@ class StreamManager:
                     )
                 except Exception:  # noqa: BLE001 - 传输故障不伪造事件
                     _LOG.warning("事件传输重放失败", exc_info=True)
+                    return
+                if last > 0 and rows and last + 1 < rows[0][0]:
+                    yield sse(
+                        RunFailed(
+                            thread_id=public_thread,
+                            message=(
+                                "事件传输已裁剪，重连起点过早；"
+                                "请重新加载会话以恢复完整状态。"
+                            ),
+                        )
+                    )
                     return
                 for seq, payload in rows:
                     if seq <= last:

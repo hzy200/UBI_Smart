@@ -881,6 +881,10 @@ def create_app(
         app.router.on_shutdown.append(transport.close)
     if agent_client is not None:
         app.router.on_shutdown.append(agent_client.aclose)
+    # 退出阶段不再等待可能仍阻塞在 WSL 命令上的宿主 IO 线程。
+    from ubismart.platform.blocking import shutdown_host_executor
+
+    app.router.on_shutdown.append(shutdown_host_executor)
 
     @app.get("/config.json", include_in_schema=False)
     async def runtime_config() -> JSONResponse:

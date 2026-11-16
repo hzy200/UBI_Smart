@@ -35,7 +35,9 @@ from ubismart.llm.billing import fetch_billing
 from ubismart.llm.ratelimit import GLOBAL_LIMITER
 from ubismart.platform.observability import (
     ensure_event_loop_lag_watchdog,
+    inc,
     note_silent_failure,
+    set_gauge,
 )
 from ubismart.protocol.messages import unanswered_tool_calls
 from ubismart.runtime.cards import CardProjector
@@ -198,6 +200,41 @@ class StreamMixin:
             billing_providers=billing_providers,
         )
 
+    @staticmethod
+    def _record_grounding_metrics(ctx: _StreamCtx) -> None:
+        """把本轮 grounding 计数写入进程内指标。
+
+        只在 respond 写过 `grounding_evidence` 时计数；异常/取消/旧 checkpoint
+        不参与分母（口径见 docs/OBSERVABILITY.md）。
+        """
+        grounding = ctx.progress.get("grounding_evidence")
+        if not isinstance(grounding, dict):
+            return
+        total_refs = max(0, int(grounding.get("total", 0) or 0))
+        unverified_refs = min(
+            total_refs, max(0, int(grounding.get("unverified", 0) or 0))
+        )
+        inc(
+            "agent_grounding_answers_total",
+            {"outcome": "flagged" if unverified_refs else "clean"},
+        )
+        if total_refs > unverified_refs:
+            inc(
+                "agent_grounding_answer_refs_total",
+                {"kind": "verified"},
+                value=total_refs - unverified_refs,
+            )
+        if unverified_refs:
+            inc(
+                "agent_grounding_answer_refs_total",
+                {"kind": "unverified"},
+                value=unverified_refs,
+            )
+        set_gauge(
+            "agent_grounding_unverified_ratio",
+            (unverified_refs / total_refs) if total_refs else 0.0,
+        )
+
     async def _finish_events(
         self, ctx: _StreamCtx, run_started_at: float
     ) -> AsyncIterator[Event]:
@@ -205,6 +242,7 @@ class StreamMixin:
         summary = await self._cost_summary(ctx.thread_id, run_started_at)
         usage = summary.usage
         retry_count = int(ctx.progress.get("transient_retries", 0))
+        self._record_grounding_metrics(ctx)
         run_detail = final
         if retry_count:
             run_detail += f"\n（本次运行因瞬时错误重试 {retry_count} 次）"
@@ -285,7 +323,7 @@ class StreamMixin:
             },
         )
         await self._prune_checkpoints(ctx.thread_id)
-        self._forget_thread(ctx.thread_id)
+        await self._forget_thread(ctx.thread_id)
         yield RunFinished(
             thread_id=ctx.thread_id,
             answer=final,
@@ -370,7 +408,7 @@ class StreamMixin:
         except Exception as exc:  # noqa: BLE001 - 已在错误路径上，不覆盖原始原因
             _swallow_audit("audit_flush_error_path", exc)
         await self._prune_checkpoints(ctx.thread_id)
-        self._forget_thread(ctx.thread_id)
+        await self._forget_thread(ctx.thread_id)
         yield RunFailed(
             message=detail,
             input_tokens=ctx.input_tokens or None,
@@ -717,6 +755,8 @@ class StreamMixin:
         if fresh_run:
             progress.pop("approval_requested_at", None)
             progress.pop("approval_ack_ms", None)
+            # 上一轮的 grounding 计数不能串到新一轮；resume 必须保留。
+            progress.pop("grounding_evidence", None)
         else:
             requested_at = progress.pop("approval_requested_at", None)
             if requested_at:

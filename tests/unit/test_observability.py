@@ -54,6 +54,21 @@ def test_gauge_is_settable() -> None:
     assert observability.snapshot()["agent_active_runs"] == 3
 
 
+def test_grounding_metrics_are_registered() -> None:
+    """grounding 指标必须登记；标签只用有界枚举。"""
+    observability.inc("agent_grounding_answers_total", {"outcome": "flagged"})
+    observability.inc(
+        "agent_grounding_answer_refs_total", {"kind": "unverified"}, value=2
+    )
+    observability.set_gauge("agent_grounding_unverified_ratio", 0.5)
+
+    text = observability.render()
+    assert "agent_grounding_answers_total" in text
+    assert 'outcome="flagged"' in text
+    assert 'kind="unverified"' in text
+    assert "agent_grounding_unverified_ratio 0.5" in text
+
+
 def test_a2_exposes_metrics(settings) -> None:
     response = TestClient(web.create_app(settings)).get("/metrics")
     assert response.status_code == 200

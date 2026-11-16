@@ -65,13 +65,19 @@ _HANDOFF_ROLE_KINDS = {
 
 
 def plan_from_handoff(
-    state: AgentState, *, max_steps: int
+    state: AgentState, *, max_steps: int, allow_write: bool = False
 ) -> tuple[list[str], list[str]] | None:
     """把编排 handoff 确定性映射成主图计划。
 
     fan-in 已经产出带 role/status/merged 的任务级交接；只要每个任务都能
     映射、且步数不超过 `max_steps`，就不必再问一次 planner 模型。返回
     `None` 表示映射不完整，调用方回退到原 planner。
+
+    `allow_write` 为真、workflow 是 `parallel_readonly`、且 handoff 里没有任何
+    implement 任务时，必须返回 `None`：只读 worker 只收集事实，主 agent 仍需
+    实现。若走快捷映射，主计划会全是 explore/review 步骤，而 nudge 只对
+    implement 步生效 —— 模型会把「诊断完」当成「做完了」。回退给 LLM planner
+    才能基于 worker_context 规划真正的实现步骤。
 
     步数上限与 LLM 规划一致，因此 `estimate_recursion_limit` 的推导仍然成立。
     """
@@ -80,6 +86,17 @@ def plan_from_handoff(
         return None
     tasks = handoff.get("tasks")
     if not isinstance(tasks, list) or not tasks:
+        return None
+    roles: list[str] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            return None
+        roles.append(str(task.get("role") or "").strip().lower())
+    if (
+        allow_write
+        and str(state.get("workflow") or "") == "parallel_readonly"
+        and "implement" not in roles
+    ):
         return None
     steps: list[str] = []
     kinds: list[str] = []
@@ -144,9 +161,10 @@ def _plan_delta(
     degraded: bool,
     retry_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    aligned_kinds = align_kinds(steps, kinds)
     return {
         "plan": steps,
-        "plan_kinds": align_kinds(steps, kinds),
+        "plan_kinds": aligned_kinds,
         "plan_degraded": degraded,
         "plan_version": int(state.get("plan_version", 0) or 0) + 1,
         "transient_retries": len(retry_events),
@@ -165,6 +183,15 @@ def _plan_delta(
         "dirty": bool(state.get("run_dirty")),
         # run_dirty 是**整轮**的：orchestrator 合并写 worker 的补丁后会置 True，
         # planner 不能把它清掉（新一轮由 runtime.run 的 inputs 重置）。
+        # file_dirty 只在文件内容工具/已合并补丁时置位；replan 同样不能清掉，
+        # 否则后续 shell 缓存变动会重新污染“源码是否改过”的判断。
+        "file_dirty": bool(state.get("file_dirty"))
+        or bool(state.get("pending_verification")),
+        # 计划可以变，但“任务需要写代码”这件事不能因为 replan 删掉实现步就消失。
+        # 已合并的编排补丁同样说明本轮是写任务。
+        "write_expected": bool(state.get("write_expected"))
+        or bool(state.get("pending_verification"))
+        or IMPLEMENT in aligned_kinds,
         "empty_step_nudged": False,
         "verification": {},
         "review": {},
@@ -207,7 +234,9 @@ def make_planner_node(
         ):
             worker_context = worker_context[: context_budget.max_chars]
         # 编排 handoff 能完整映射时，跳过 planner 的结构化 LLM 调用。
-        direct = plan_from_handoff(state, max_steps=max_steps)
+        direct = plan_from_handoff(
+            state, max_steps=max_steps, allow_write=allow_write
+        )
         if direct is not None:
             steps, kinds = direct
             return _plan_delta(

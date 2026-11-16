@@ -52,9 +52,10 @@ LLM 拿不到操作系统句柄，只能产出结构化调用 `{tool, args}`；�
 │   → review → advance → steering_step → replan → …         │
 │   编排路径：plan_tasks → steering_plan → scheduler        │
 │             ⇄ steering_dispatch → fan-in              │
-│   所有收尾路径经 steering_final → respond                  │
+│   收尾经 steering_final → ensure_write? → respond          │
 │   两道质量关：verify 管行为对不对，review 管代码干不干净      │
-│   一步没有产生任何改动 → nudge 打回重做一次（上限一次）        │
+│   一步零改动 → nudge；整轮零文件工具改动 → ensure_write      │
+│   补一次实现步（上限一次），仍不落笔才如实收尾                 │
 │   步进后经 replan：计划可在执行中被修正（修的是"后面"）        │
 │   节点只读状态、返回状态增量；不碰 I/O 以外的宿主资源         │
 └───────────────────────┬──────────────────────────────────┘
@@ -824,8 +825,10 @@ P2/P3 核心（写/快照/AppContainer exec）已落地；revision、企业分�
   可走独立 `ubismart-agent` 进程，未配置时仍同进程。Phase D 增加
   `/v1/meta`（版本/能力握手）、`/v1/cancel_all` 与 `/v1/shutdown`。
 
-对外控制 API 仍以现有 `/api/*` 为基线；事件唯一契约仍是 `events.py`（28 个领域
-事件）。SSE 的 `seq`、`Last-Event-ID` 重放、挂起收尾语义冻结在 Phase A：
+对外控制 API 仍以现有 `/api/*` 为基线；事件唯一契约仍是 `events.py`，事件清单
+与数量以 [`contracts/events.md`](contracts/events.md)（由 `gen_contracts.py`
+生成）为准，**不要在文档里手抄数量**。SSE 的 `seq`、`Last-Event-ID` 重放、
+挂起收尾语义冻结在 Phase A：
 `ApprovalRequested` 或 `SteeringApplied(pause)` 表示挂起且不发 `RunFinished`。
 默认仍是单进程内存缓冲；配置 `AGENT_EVENT_TRANSPORT=redis` 后，事件同时写入
 共享传输，A2 在本地流缺失时按 `seq` 重放（当前轮询式，consumer group 待补）。

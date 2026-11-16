@@ -232,6 +232,25 @@ _METRIC_SPEC: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
         "",
         ("backend",),
     ),
+    # grounding 是形式可核验性代理指标，不是幻觉率；口径见 docs/OBSERVABILITY.md。
+    "agent_grounding_answers_total": (
+        "counter",
+        "正常收尾的答复数（grounding 分母）",
+        "",
+        ("outcome",),
+    ),
+    "agent_grounding_answer_refs_total": (
+        "counter",
+        "答复中按展示文本去重后的引用数",
+        "",
+        ("kind",),
+    ),
+    "agent_grounding_unverified_ratio": (
+        "gauge",
+        "最近一轮答复中无证据引用占比（last-value，非分布）",
+        "",
+        (),
+    ),
 }
 
 for _name, (_kind, _help, _unit, _labels) in _METRIC_SPEC.items():

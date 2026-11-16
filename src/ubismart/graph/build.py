@@ -21,6 +21,9 @@ planner 开局分解，**replan 在每次步进后重新审视剩余步骤** —
 「修不了就改计划」是自主性的另一半：repair 修的是**这一步**，replan 修的是**后面**。
 
 advance 步进，respond 收尾。
+
+收尾前还有 `ensure_write`：计划含 implement、但整轮没有通过文件工具改过源码时，
+补一个明确的实现步回到 act；只补一次，避免只读计划直接进入 respond。
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from ubismart.config import (
 )
 from ubismart.graph.nodes import (
     advance,
+    ensure_write,
     make_act_node,
     make_approval_gate_node,
     make_planner_node,
@@ -62,6 +66,7 @@ from ubismart.graph.routing import (
     ACT,
     ADVANCE,
     APPROVE,
+    ENSURE_WRITE,
     NUDGE,
     ORCHESTRATOR_FIX,
     PLAN_PREVIEW,
@@ -75,6 +80,7 @@ from ubismart.graph.routing import (
     TOOLS,
     VERIFY,
     make_route_after_review,
+    make_route_after_steering_final,
     make_route_after_verify,
     route_after_planner,
     route_after_replan,
@@ -156,6 +162,8 @@ def estimate_recursion_limit(
        这一整块会再重复 (重规划次数+1) 遍。
     3. `replan` 的**两个入口各有一个额度**（见 nodes/replan.py），所以一步做完后
        除了失败重规划，还可能再走一次「步进微调」，两者会叠加。
+    4. `ensure_write` 在计划耗尽、整轮零文件工具改动时还会补**一个** implement
+       步（见 nodes/ensure_write.py），因此最多比 `max_plan_steps` 多一步。
 
     漏算任何一项，走了那条路径的任务都会撞上 GraphRecursionError，
     而拿不到「试过但没修好」的收尾。
@@ -184,7 +192,9 @@ def estimate_recursion_limit(
     per_step += 1
     # 失败重规划若让本步通过，仍会走 advance → steering_step → replan
     # （步进微调），这两个超步落在相邻步骤之间，最多每步各一次。
-    base = max_plan_steps * (per_step + 2) + 1 + _RECURSION_MARGIN
+    # ensure_write 在计划耗尽后还会补一个 implement 步（上限一次），
+    # 这一步仍可能走完整的 act/verify/review/replan 周期。
+    base = (max_plan_steps + 1) * (per_step + 2) + 1 + _RECURSION_MARGIN
     if not orchestrator_enabled:
         return base
     # 独立子图：survey + select_workflow + plan_tasks + steering_plan +
@@ -644,6 +654,7 @@ def build_graph(
         STEERING_CANCEL, make_steering_cancel_node(steering, settings)
     )
     graph.add_node(STEERING_FINAL, make_steering_final_node(steering, settings))
+    graph.add_node(ENSURE_WRITE, ensure_write)
 
     # direct 走单 agent；orchestrated 进独立子图，最后仍回到 planner。
     graph.add_conditional_edges(
@@ -728,7 +739,14 @@ def build_graph(
         {ACT: ACT, RESPOND: STEERING_FINAL},
     )
     # 所有进入 respond 的路径都先经过 final 消费点：单步任务也能被取消。
-    graph.add_edge(STEERING_FINAL, RESPOND)
+    # 收尾前再做一次确定性的零写入检查：计划含 implement 但整轮没有文件工具
+    # 改动时，补一个实现步给 act，而不是让 respond 直接接受“诊断完”。
+    graph.add_conditional_edges(
+        STEERING_FINAL,
+        make_route_after_steering_final(allow_write=allow_write),
+        {ENSURE_WRITE: ENSURE_WRITE, RESPOND: RESPOND},
+    )
+    graph.add_edge(ENSURE_WRITE, ACT)
     graph.add_edge(RESPOND, END)
 
     return graph.compile(checkpointer=checkpointer or MemorySaver())

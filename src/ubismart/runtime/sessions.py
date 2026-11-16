@@ -18,6 +18,7 @@ from ubismart.audit.logger import now_iso, truncate
 from ubismart.llm.context import summarize_messages
 from ubismart.memory.sessions import SessionIndex
 from ubismart.orchestrator.merge_journal import MergeJournal
+from ubismart.platform.blocking import run_blocking
 from ubismart.protocol.messages import text_of
 
 
@@ -319,6 +320,9 @@ class SessionsMixin:
             "budget_exhausted": False,
             "dirty": False,
             "run_dirty": False,
+            "file_dirty": False,
+            "write_expected": False,
+            "write_gate_nudged": False,
             "pending_verification": False,
             "empty_step_nudged": False,
             "verification": {},
@@ -449,7 +453,7 @@ class SessionsMixin:
             await self._store.aclose()
             self._graph = None
 
-    def _forget_thread(self, thread_id: str) -> None:
+    async def _forget_thread(self, thread_id: str) -> None:
         """运行收尾后清掉按 thread_id 累积的状态。
 
         `_pending_calls` / `_progress` 只为「挂起与恢复是两次 `_stream`」而存在
@@ -464,6 +468,6 @@ class SessionsMixin:
         self._pending_calls.pop(thread_id, None)
         self._progress.pop(thread_id, None)
         # 一轮结束：未消费的迟到指令与暂停标记都作废，但丢弃动作留审计。
-        discarded = self.steering.clear(thread_id)
+        discarded = await run_blocking(self.steering.clear, thread_id)
         if discarded:
             self._audit_discarded_steering(thread_id, discarded, "run 结束")

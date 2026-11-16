@@ -1,0 +1,1735 @@
+{
+  "passed": 4,
+  "total": 6,
+  "pass_rate": 0.5834,
+  "by_category": {
+    "cross_file": {
+      "passed": 4,
+      "total": 5,
+      "pass_rate": 0.7
+    },
+    "spec": {
+      "passed": 0,
+      "total": 1,
+      "pass_rate": 0.0
+    }
+  },
+  "by_tier": {
+    "long": {
+      "passed": 3,
+      "total": 6,
+      "pass_rate": 0.5833
+    }
+  },
+  "mechanism": {
+    "runs": 2,
+    "verifications": {
+      "failed": 26,
+      "ok": 16
+    },
+    "subagent_statuses": {},
+    "max_delegate_batch": 0,
+    "subagent_input_tokens": null,
+    "subagent_output_tokens": null,
+    "workflows": {
+      "parallel_readonly": 12
+    },
+    "worker_statuses": {
+      "failed": 18,
+      "partial": 35,
+      "success": 2
+    },
+    "worker_statuses_by_role": {
+      "explore": {
+        "partial": 25
+      },
+      "review": {
+        "partial": 10
+      },
+      "test": {
+        "failed": 18,
+        "success": 2
+      }
+    },
+    "worker_roles": {
+      "explore": 25,
+      "review": 10,
+      "test": 20
+    },
+    "max_worker_batch": 4,
+    "tasks_with_verification": 11,
+    "repairs": 17,
+    "tasks_with_repair": 7,
+    "approvals": 58,
+    "approvals_approved": 58,
+    "tasks_with_approvals": 10,
+    "tasks_budget_exceeded": 1,
+    "replans": 19,
+    "tasks_reporting_tokens": 12,
+    "subagents": 0,
+    "tasks_with_subagents": 0,
+    "tasks_planned": 46,
+    "workers": 55,
+    "tasks_with_workers": 12,
+    "worker_retries": 9,
+    "worker_merged": 0,
+    "worker_tool_calls": 352,
+    "tasks_reporting_worker_tokens": 12,
+    "tasks_reporting_cache": 12,
+    "worker_merge_attempts": 0,
+    "worker_conflicts": 0,
+    "worker_input_tokens": 1094439,
+    "worker_output_tokens": 56124,
+    "total_input_tokens": 9493395,
+    "total_output_tokens": 206467,
+    "worker_seconds": 402.198,
+    "agent_seconds": 1906.195,
+    "worker_parallelism": 0.211,
+    "merge_success_rate": null,
+    "conflict_rate": null,
+    "input_tokens": 8398956,
+    "output_tokens": 150343,
+    "cache_hit_tokens": 1959040,
+    "cache_miss_tokens": 7440462,
+    "cache_hit_rate": 0.2084
+  },
+  "tasks": [
+    {
+      "id": "long/discount_pipeline",
+      "category": "cross_file",
+      "tier": "long",
+      "verdict": "passed",
+      "tool_calls": 67,
+      "steps": 6,
+      "replans": 3,
+      "verifications": {
+        "failed": 8,
+        "ok": 3
+      },
+      "repairs": 6,
+      "approvals": 1,
+      "approvals_approved": 1,
+      "writes": 10,
+      "subagents": 0,
+      "subagent_statuses": {},
+      "max_delegate_batch": 0,
+      "subagent_input_tokens": 0,
+      "subagent_output_tokens": 0,
+      "workflow": "parallel_readonly",
+      "tasks_planned": 11,
+      "workers": 13,
+      "worker_statuses": {
+        "failed": 4,
+        "partial": 9
+      },
+      "worker_statuses_by_role": {
+        "explore": {
+          "partial": 7
+        },
+        "review": {
+          "partial": 2
+        },
+        "test": {
+          "failed": 4
+        }
+      },
+      "max_worker_batch": 4,
+      "worker_retries": 2,
+      "worker_merged": 0,
+      "worker_tool_calls": 86,
+      "worker_input_tokens": 298327,
+      "worker_output_tokens": 10674,
+      "worker_seconds": 88.579,
+      "worker_roles": {
+        "explore": 7,
+        "review": 2,
+        "test": 4
+      },
+      "worker_merge_attempts": 0,
+      "worker_conflicts": 0,
+      "worker_parallelism": 0.228,
+      "budget": {
+        "max_plan_steps": 8,
+        "max_tool_rounds": 16,
+        "max_repair_rounds": 5,
+        "max_replans": 3
+      },
+      "token_budget": 1800000,
+      "budget_exceeded": false,
+      "context_profile": {
+        "repo_map_chars": 0,
+        "repo_summary_chars": 297,
+        "project_instructions_chars": 0,
+        "session_brief_chars": 0,
+        "worker_context_chars": 4875,
+        "orchestrator_summary_chars": 38,
+        "worker_brief_chars": 4875,
+        "worker_summary_chars": 6877,
+        "worker_findings_chars": 1296,
+        "planned_tasks": 5,
+        "context_trim": {
+          "before_chars": 79254,
+          "after_chars": 15999,
+          "before_tokens": 41712,
+          "after_tokens": 15581,
+          "trimmed": 65,
+          "node": "respond"
+        }
+      },
+      "input_tokens": 1934251,
+      "output_tokens": 31010,
+      "cache_hit_tokens": 526848,
+      "cache_miss_tokens": 1685778,
+      "agent_seconds": 388.2,
+      "total_input_tokens": 2232578,
+      "total_output_tokens": 41684,
+      "passes": 2,
+      "repeats": 2
+    },
+    {
+      "id": "long/discount_spec",
+      "category": "spec",
+      "tier": "long",
+      "verdict": "failed",
+      "tool_calls": 127,
+      "steps": 7,
+      "replans": 3,
+      "verifications": {
+        "ok": 5
+      },
+      "repairs": 0,
+      "approvals": 13,
+      "approvals_approved": 13,
+      "writes": 0,
+      "subagents": 0,
+      "subagent_statuses": {},
+      "max_delegate_batch": 0,
+      "subagent_input_tokens": 0,
+      "subagent_output_tokens": 0,
+      "workflow": "parallel_readonly",
+      "tasks_planned": 8,
+      "workers": 8,
+      "worker_statuses": {
+        "partial": 6,
+        "success": 2
+      },
+      "worker_statuses_by_role": {
+        "explore": {
+          "partial": 4
+        },
+        "review": {
+          "partial": 2
+        },
+        "test": {
+          "success": 2
+        }
+      },
+      "max_worker_batch": 3,
+      "worker_retries": 0,
+      "worker_merged": 0,
+      "worker_tool_calls": 70,
+      "worker_input_tokens": 216650,
+      "worker_output_tokens": 7299,
+      "worker_seconds": 55.898,
+      "worker_roles": {
+        "explore": 4,
+        "review": 2,
+        "test": 2
+      },
+      "worker_merge_attempts": 0,
+      "worker_conflicts": 0,
+      "worker_parallelism": 0.126,
+      "budget": {
+        "max_plan_steps": 8,
+        "max_tool_rounds": 16,
+        "max_repair_rounds": 5,
+        "max_replans": 3
+      },
+      "token_budget": 1800000,
+      "budget_exceeded": false,
+      "context_profile": {
+        "repo_map_chars": 0,
+        "repo_summary_chars": 297,
+        "project_instructions_chars": 0,
+        "session_brief_chars": 0,
+        "worker_context_chars": 2694,
+        "orchestrator_summary_chars": 38,
+        "worker_brief_chars": 2694,
+        "worker_summary_chars": 4477,
+        "worker_findings_chars": 0,
+        "planned_tasks": 4,
+        "context_trim": {
+          "before_chars": 126176,
+          "after_chars": 7852,
+          "before_tokens": 65855,
+          "after_tokens": 19763,
+          "trimmed": 309,
+          "node": "respond"
+        }
+      },
+      "input_tokens": 2065233,
+      "output_tokens": 41450,
+      "cache_hit_tokens": 391936,
+      "cache_miss_tokens": 1878119,
+      "agent_seconds": 442.4,
+      "total_input_tokens": 2281883,
+      "total_output_tokens": 48749,
+      "passes": 0,
+      "repeats": 2
+    },
+    {
+      "id": "long/discount_partial",
+      "category": "cross_file",
+      "tier": "long",
+      "verdict": "flaky",
+      "tool_calls": 24,
+      "steps": 2,
+      "replans": 6,
+      "verifications": {
+        "failed": 8,
+        "ok": 1
+      },
+      "repairs": 4,
+      "approvals": 1,
+      "approvals_approved": 1,
+      "writes": 0,
+      "subagents": 0,
+      "subagent_statuses": {},
+      "max_delegate_batch": 0,
+      "subagent_input_tokens": 0,
+      "subagent_output_tokens": 0,
+      "workflow": "parallel_readonly",
+      "tasks_planned": 8,
+      "workers": 10,
+      "worker_statuses": {
+        "failed": 4,
+        "partial": 6
+      },
+      "worker_statuses_by_role": {
+        "explore": {
+          "partial": 4
+        },
+        "review": {
+          "partial": 2
+        },
+        "test": {
+          "failed": 4
+        }
+      },
+      "max_worker_batch": 4,
+      "worker_retries": 2,
+      "worker_merged": 0,
+      "worker_tool_calls": 61,
+      "worker_input_tokens": 176485,
+      "worker_output_tokens": 8023,
+      "worker_seconds": 60.558,
+      "worker_roles": {
+        "explore": 4,
+        "review": 2,
+        "test": 4
+      },
+      "worker_merge_attempts": 0,
+      "worker_conflicts": 0,
+      "worker_parallelism": 0.276,
+      "budget": {
+        "max_plan_steps": 8,
+        "max_tool_rounds": 16,
+        "max_repair_rounds": 5,
+        "max_replans": 3
+      },
+      "token_budget": 1800000,
+      "budget_exceeded": false,
+      "context_profile": {
+        "repo_map_chars": 0,
+        "repo_summary_chars": 297,
+        "project_instructions_chars": 0,
+        "session_brief_chars": 0,
+        "worker_context_chars": 3936,
+        "orchestrator_summary_chars": 38,
+        "worker_brief_chars": 3936,
+        "worker_summary_chars": 6836,
+        "worker_findings_chars": 1296,
+        "planned_tasks": 5,
+        "context_trim": {
+          "before_chars": 51276,
+          "after_chars": 9945,
+          "before_tokens": 29707,
+          "after_tokens": 11631,
+          "trimmed": 41,
+          "node": "respond"
+        }
+      },
+      "input_tokens": 510151,
+      "output_tokens": 12677,
+      "cache_hit_tokens": 195072,
+      "cache_miss_tokens": 478168,
+      "agent_seconds": 219.4,
+      "total_input_tokens": 686636,
+      "total_output_tokens": 20700,
+      "passes": 1,
+      "repeats": 2
+    },
+    {
+      "id": "long/audit_trail",
+      "category": "cross_file",
+      "tier": "long",
+      "verdict": "flaky",
+      "tool_calls": 54,
+      "steps": 3,
+      "replans": 2,
+      "verifications": {
+        "failed": 3,
+        "ok": 1
+      },
+      "repairs": 2,
+      "approvals": 0,
+      "approvals_approved": 0,
+      "writes": 4,
+      "subagents": 0,
+      "subagent_statuses": {},
+      "max_delegate_batch": 0,
+      "subagent_input_tokens": 0,
+      "subagent_output_tokens": 0,
+      "workflow": "parallel_readonly",
+      "tasks_planned": 5,
+      "workers": 6,
+      "worker_statuses": {
+        "failed": 2,
+        "partial": 4
+      },
+      "worker_statuses_by_role": {
+        "explore": {
+          "partial": 3
+        },
+        "review": {
+          "partial": 1
+        },
+        "test": {
+          "failed": 2
+        }
+      },
+      "max_worker_batch": 3,
+      "worker_retries": 1,
+      "worker_merged": 0,
+      "worker_tool_calls": 42,
+      "worker_input_tokens": 119478,
+      "worker_output_tokens": 6084,
+      "worker_seconds": 43.723,
+      "worker_roles": {
+        "explore": 3,
+        "review": 1,
+        "test": 2
+      },
+      "worker_merge_attempts": 0,
+      "worker_conflicts": 0,
+      "worker_parallelism": 0.175,
+      "budget": {
+        "max_plan_steps": 8,
+        "max_tool_rounds": 16,
+        "max_repair_rounds": 5,
+        "max_replans": 3
+      },
+      "token_budget": 1800000,
+      "budget_exceeded": false,
+      "context_profile": {
+        "repo_map_chars": 0,
+        "repo_summary_chars": 297,
+        "project_instructions_chars": 0,
+        "session_brief_chars": 0,
+        "worker_context_chars": 2778,
+        "orchestrator_summary_chars": 38,
+        "worker_brief_chars": 2778,
+        "worker_summary_chars": 1873,
+        "worker_findings_chars": 1632,
+        "planned_tasks": 4,
+        "context_trim": {
+          "before_chars": 60948,
+          "after_chars": 14539,
+          "before_tokens": 34509,
+          "after_tokens": 15945,
+          "trimmed": 55,
+          "node": "respond"
+        }
+      },
+      "input_tokens": 971359,
+      "output_tokens": 18287,
+      "cache_hit_tokens": 242048,
+      "cache_miss_tokens": 835499,
+      "agent_seconds": 249.5,
+      "total_input_tokens": 1090837,
+      "total_output_tokens": 24371,
+      "passes": 1,
+      "repeats": 2
+    },
+    {
+      "id": "long/discount_and_audit",
+      "category": "cross_file",
+      "tier": "long",
+      "verdict": "flaky",
+      "tool_calls": 126,
+      "steps": 6,
+      "replans": 3,
+      "verifications": {
+        "failed": 7,
+        "ok": 2
+      },
+      "repairs": 5,
+      "approvals": 2,
+      "approvals_approved": 2,
+      "writes": 20,
+      "subagents": 0,
+      "subagent_statuses": {},
+      "max_delegate_batch": 0,
+      "subagent_input_tokens": 0,
+      "subagent_output_tokens": 0,
+      "workflow": "parallel_readonly",
+      "tasks_planned": 8,
+      "workers": 10,
+      "worker_statuses": {
+        "failed": 4,
+        "partial": 6
+      },
+      "worker_statuses_by_role": {
+        "explore": {
+          "partial": 4
+        },
+        "review": {
+          "partial": 2
+        },
+        "test": {
+          "failed": 4
+        }
+      },
+      "max_worker_batch": 3,
+      "worker_retries": 2,
+      "worker_merged": 0,
+      "worker_tool_calls": 57,
+      "worker_input_tokens": 193640,
+      "worker_output_tokens": 6771,
+      "worker_seconds": 53.819,
+      "worker_roles": {
+        "explore": 4,
+        "review": 2,
+        "test": 4
+      },
+      "worker_merge_attempts": 0,
+      "worker_conflicts": 0,
+      "worker_parallelism": 0.136,
+      "budget": {
+        "max_plan_steps": 8,
+        "max_tool_rounds": 16,
+        "max_repair_rounds": 5,
+        "max_replans": 3
+      },
+      "token_budget": 1800000,
+      "budget_exceeded": false,
+      "context_profile": {
+        "repo_map_chars": 0,
+        "repo_summary_chars": 297,
+        "project_instructions_chars": 0,
+        "session_brief_chars": 0,
+        "worker_context_chars": 2531,
+        "orchestrator_summary_chars": 38,
+        "worker_brief_chars": 2531,
+        "worker_summary_chars": 5639,
+        "worker_findings_chars": 2888,
+        "planned_tasks": 4,
+        "context_trim": {
+          "before_chars": 150388,
+          "after_chars": 8315,
+          "before_tokens": 75989,
+          "after_tokens": 18917,
+          "trimmed": 345,
+          "node": "respond"
+        }
+      },
+      "input_tokens": 2539432,
+      "output_tokens": 34616,
+      "cache_hit_tokens": 451712,
+      "cache_miss_tokens": 2257713,
+      "agent_seconds": 395.6,
+      "total_input_tokens": 2733072,
+      "total_output_tokens": 41387,
+      "passes": 1,
+      "repeats": 2
+    },
+    {
+      "id": "long/parallel_modules",
+      "category": "cross_file",
+      "tier": "long",
+      "verdict": "passed",
+      "tool_calls": 36,
+      "steps": 2,
+      "replans": 2,
+      "verifications": {
+        "ok": 4
+      },
+      "repairs": 0,
+      "approvals": 9,
+      "approvals_approved": 9,
+      "writes": 6,
+      "subagents": 0,
+      "subagent_statuses": {},
+      "max_delegate_batch": 0,
+      "subagent_input_tokens": 0,
+      "subagent_output_tokens": 0,
+      "workflow": "parallel_readonly",
+      "tasks_planned": 6,
+      "workers": 8,
+      "worker_statuses": {
+        "failed": 4,
+        "partial": 4
+      },
+      "worker_statuses_by_role": {
+        "explore": {
+          "partial": 3
+        },
+        "review": {
+          "partial": 1
+        },
+        "test": {
+          "failed": 4
+        }
+      },
+      "max_worker_batch": 3,
+      "worker_retries": 2,
+      "worker_merged": 0,
+      "worker_tool_calls": 36,
+      "worker_input_tokens": 89859,
+      "worker_output_tokens": 17273,
+      "worker_seconds": 99.621,
+      "worker_roles": {
+        "explore": 3,
+        "review": 1,
+        "test": 4
+      },
+      "worker_merge_attempts": 0,
+      "worker_conflicts": 0,
+      "worker_parallelism": 0.472,
+      "budget": {
+        "max_plan_steps": 8,
+        "max_tool_rounds": 16,
+        "max_repair_rounds": 5,
+        "max_replans": 3
+      },
+      "token_budget": 1800000,
+      "budget_exceeded": false,
+      "context_profile": {
+        "repo_map_chars": 0,
+        "repo_summary_chars": 297,
+        "project_instructions_chars": 0,
+        "session_brief_chars": 0,
+        "worker_context_chars": 2521,
+        "orchestrator_summary_chars": 38,
+        "worker_brief_chars": 2521,
+        "worker_summary_chars": 8036,
+        "worker_findings_chars": 3402,
+        "planned_tasks": 3,
+        "context_trim": {
+          "before_chars": 22803,
+          "after_chars": 9767,
+          "before_tokens": 19778,
+          "after_tokens": 12887,
+          "trimmed": 29,
+          "node": "respond"
+        }
+      },
+      "input_tokens": 378530,
+      "output_tokens": 12303,
+      "cache_hit_tokens": 151424,
+      "cache_miss_tokens": 305185,
+      "agent_seconds": 211.1,
+      "total_input_tokens": 468389,
+      "total_output_tokens": 29576,
+      "passes": 2,
+      "repeats": 2
+    }
+  ],
+  "recorded_at": "2026-11-16T03:44:57+00:00",
+  "model": "deepseek-flash",
+  "git_commit": "b133a12",
+  "git_dirty": false,
+  "aggregation": "mean_over_repeats",
+  "noise": {
+    "repeats": 2,
+    "pass_rate_per_run": [
+      0.5,
+      0.6667
+    ],
+    "min": 0.5,
+    "max": 0.6667,
+    "spread": 0.1667,
+    "flipped": [
+      "long/audit_trail",
+      "long/discount_and_audit",
+      "long/discount_partial"
+    ],
+    "one_task_flip": 0.1667,
+    "note": "观测到的逐次波动，不是置信区间；重复次数少时无统计效力。能分辨的最小差异由 spread 决定，不是由 one_task_flip 决定 —— 后者只是翻一个任务的算术粒度。"
+  },
+  "per_run": [
+    [
+      {
+        "id": "long/discount_pipeline",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "passed",
+        "tool_calls": 31,
+        "steps": 7,
+        "replans": 1,
+        "verifications": {
+          "failed": 4,
+          "ok": 1
+        },
+        "repairs": 3,
+        "approvals": 1,
+        "approvals_approved": 1,
+        "writes": 0,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 6,
+        "workers": 7,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 5
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 4
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 4,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 53,
+        "worker_input_tokens": 183397,
+        "worker_output_tokens": 6151,
+        "worker_seconds": 50.744,
+        "worker_roles": {
+          "explore": 4,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.265,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 3753,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 3753,
+          "worker_summary_chars": 7644,
+          "worker_findings_chars": 1280,
+          "planned_tasks": 6,
+          "context_trim": {
+            "before_chars": 69784,
+            "after_chars": 14729,
+            "before_tokens": 36598,
+            "after_tokens": 16077,
+            "trimmed": 61,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 844011,
+        "output_tokens": 16010,
+        "cache_hit_tokens": 260608,
+        "cache_miss_tokens": 746848,
+        "agent_seconds": 191.1
+      },
+      {
+        "id": "long/discount_spec",
+        "category": "spec",
+        "tier": "long",
+        "verdict": "failed",
+        "tool_calls": 86,
+        "steps": 8,
+        "replans": 2,
+        "verifications": {
+          "ok": 3
+        },
+        "repairs": 0,
+        "approvals": 13,
+        "approvals_approved": 13,
+        "writes": 0,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 4,
+        "workers": 4,
+        "worker_statuses": {
+          "success": 1,
+          "partial": 3
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 2
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "success": 1
+          }
+        },
+        "max_worker_batch": 3,
+        "worker_retries": 0,
+        "worker_merged": 0,
+        "worker_tool_calls": 35,
+        "worker_input_tokens": 109831,
+        "worker_output_tokens": 3606,
+        "worker_seconds": 27.435,
+        "worker_roles": {
+          "explore": 2,
+          "review": 1,
+          "test": 1
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.102,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 2694,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 2694,
+          "worker_summary_chars": 4477,
+          "worker_findings_chars": 0,
+          "planned_tasks": 4,
+          "context_trim": {
+            "before_chars": 126176,
+            "after_chars": 7852,
+            "before_tokens": 65855,
+            "after_tokens": 19763,
+            "trimmed": 309,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 1353430,
+        "output_tokens": 26562,
+        "cache_hit_tokens": 220160,
+        "cache_miss_tokens": 1231273,
+        "agent_seconds": 268.1
+      },
+      {
+        "id": "long/discount_partial",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "failed",
+        "tool_calls": 2,
+        "steps": 1,
+        "replans": 4,
+        "verifications": {
+          "failed": 6
+        },
+        "repairs": 2,
+        "approvals": 1,
+        "approvals_approved": 1,
+        "writes": 0,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 3,
+        "workers": 4,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 2
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 1
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 2,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 25,
+        "worker_input_tokens": 63942,
+        "worker_output_tokens": 2598,
+        "worker_seconds": 17.717,
+        "worker_roles": {
+          "explore": 1,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.204,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 1690,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 1690,
+          "worker_summary_chars": 1085,
+          "worker_findings_chars": 1280,
+          "planned_tasks": 3,
+          "context_trim": {
+            "before_chars": 10858,
+            "after_chars": 10858,
+            "before_tokens": 10652,
+            "after_tokens": 10652,
+            "trimmed": 0,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 97855,
+        "output_tokens": 3364,
+        "cache_hit_tokens": 55168,
+        "cache_miss_tokens": 93233,
+        "agent_seconds": 87.0
+      },
+      {
+        "id": "long/audit_trail",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "failed",
+        "tool_calls": 20,
+        "steps": 1,
+        "replans": 0,
+        "verifications": {},
+        "repairs": 0,
+        "approvals": 0,
+        "approvals_approved": 0,
+        "writes": 0,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 1,
+        "workers": 1,
+        "worker_statuses": {
+          "partial": 1
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 1
+          }
+        },
+        "max_worker_batch": 1,
+        "worker_retries": 0,
+        "worker_merged": 0,
+        "worker_tool_calls": 9,
+        "worker_input_tokens": 32714,
+        "worker_output_tokens": 1142,
+        "worker_seconds": 9.25,
+        "worker_roles": {
+          "explore": 1
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.104,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 2045,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 2045,
+          "worker_summary_chars": 2669,
+          "worker_findings_chars": 0,
+          "planned_tasks": 1,
+          "context_trim": {
+            "before_chars": 41886,
+            "after_chars": 7452,
+            "before_tokens": 27247,
+            "after_tokens": 8572,
+            "trimmed": 27,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 163361,
+        "output_tokens": 4708,
+        "cache_hit_tokens": 73344,
+        "cache_miss_tokens": 113374,
+        "agent_seconds": 88.7
+      },
+      {
+        "id": "long/discount_and_audit",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "passed",
+        "tool_calls": 31,
+        "steps": 3,
+        "replans": 1,
+        "verifications": {
+          "failed": 1,
+          "ok": 1
+        },
+        "repairs": 1,
+        "approvals": 2,
+        "approvals_approved": 2,
+        "writes": 1,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 4,
+        "workers": 5,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 3
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 2
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 3,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 27,
+        "worker_input_tokens": 82983,
+        "worker_output_tokens": 3456,
+        "worker_seconds": 25.779,
+        "worker_roles": {
+          "explore": 2,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.239,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 1852,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 1852,
+          "worker_summary_chars": 924,
+          "worker_findings_chars": 2904,
+          "planned_tasks": 4,
+          "context_trim": {
+            "before_chars": 63974,
+            "after_chars": 11974,
+            "before_tokens": 34693,
+            "after_tokens": 12845,
+            "trimmed": 51,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 478728,
+        "output_tokens": 10361,
+        "cache_hit_tokens": 134144,
+        "cache_miss_tokens": 403920,
+        "agent_seconds": 108.1
+      },
+      {
+        "id": "long/parallel_modules",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "passed",
+        "tool_calls": 25,
+        "steps": 2,
+        "replans": 1,
+        "verifications": {
+          "ok": 2
+        },
+        "repairs": 0,
+        "approvals": 9,
+        "approvals_approved": 9,
+        "writes": 4,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 3,
+        "workers": 4,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 2
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 2
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 3,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 16,
+        "worker_input_tokens": 52849,
+        "worker_output_tokens": 11599,
+        "worker_seconds": 63.004,
+        "worker_roles": {
+          "explore": 2,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.609,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 2521,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 2521,
+          "worker_summary_chars": 8036,
+          "worker_findings_chars": 3402,
+          "planned_tasks": 3,
+          "context_trim": {
+            "before_chars": 22803,
+            "after_chars": 9767,
+            "before_tokens": 19778,
+            "after_tokens": 12887,
+            "trimmed": 29,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 274332,
+        "output_tokens": 7400,
+        "cache_hit_tokens": 83584,
+        "cache_miss_tokens": 235254,
+        "agent_seconds": 103.5
+      }
+    ],
+    [
+      {
+        "id": "long/discount_pipeline",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "passed",
+        "tool_calls": 36,
+        "steps": 6,
+        "replans": 2,
+        "verifications": {
+          "failed": 4,
+          "ok": 2
+        },
+        "repairs": 3,
+        "approvals": 2,
+        "approvals_approved": 2,
+        "writes": 10,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 5,
+        "workers": 6,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 4
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 3
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 4,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 33,
+        "worker_input_tokens": 114930,
+        "worker_output_tokens": 4523,
+        "worker_seconds": 37.835,
+        "worker_roles": {
+          "explore": 3,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.192,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 4875,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 4875,
+          "worker_summary_chars": 6877,
+          "worker_findings_chars": 1296,
+          "planned_tasks": 5,
+          "context_trim": {
+            "before_chars": 79254,
+            "after_chars": 15999,
+            "before_tokens": 41712,
+            "after_tokens": 15581,
+            "trimmed": 65,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 1090240,
+        "output_tokens": 15000,
+        "cache_hit_tokens": 266240,
+        "cache_miss_tokens": 938930,
+        "agent_seconds": 197.1
+      },
+      {
+        "id": "long/discount_spec",
+        "category": "spec",
+        "tier": "long",
+        "verdict": "failed",
+        "tool_calls": 41,
+        "steps": 6,
+        "replans": 1,
+        "verifications": {
+          "ok": 2
+        },
+        "repairs": 0,
+        "approvals": 5,
+        "approvals_approved": 5,
+        "writes": 0,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 4,
+        "workers": 4,
+        "worker_statuses": {
+          "success": 1,
+          "partial": 3
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 2
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "success": 1
+          }
+        },
+        "max_worker_batch": 3,
+        "worker_retries": 0,
+        "worker_merged": 0,
+        "worker_tool_calls": 35,
+        "worker_input_tokens": 106819,
+        "worker_output_tokens": 3693,
+        "worker_seconds": 28.463,
+        "worker_roles": {
+          "explore": 2,
+          "review": 1,
+          "test": 1
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.163,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 3196,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 3196,
+          "worker_summary_chars": 2367,
+          "worker_findings_chars": 0,
+          "planned_tasks": 4,
+          "context_trim": {
+            "before_chars": 79420,
+            "after_chars": 15263,
+            "before_tokens": 42206,
+            "after_tokens": 15227,
+            "trimmed": 64,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 711803,
+        "output_tokens": 14888,
+        "cache_hit_tokens": 171776,
+        "cache_miss_tokens": 646846,
+        "agent_seconds": 174.3
+      },
+      {
+        "id": "long/discount_partial",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "passed",
+        "tool_calls": 22,
+        "steps": 3,
+        "replans": 2,
+        "verifications": {
+          "failed": 2,
+          "ok": 1
+        },
+        "repairs": 2,
+        "approvals": 0,
+        "approvals_approved": 0,
+        "writes": 0,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 5,
+        "workers": 6,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 4
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 3
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 4,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 36,
+        "worker_input_tokens": 112543,
+        "worker_output_tokens": 5425,
+        "worker_seconds": 42.841,
+        "worker_roles": {
+          "explore": 3,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.324,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 3936,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 3936,
+          "worker_summary_chars": 6836,
+          "worker_findings_chars": 1296,
+          "planned_tasks": 5,
+          "context_trim": {
+            "before_chars": 51276,
+            "after_chars": 9945,
+            "before_tokens": 29707,
+            "after_tokens": 11631,
+            "trimmed": 41,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 412296,
+        "output_tokens": 9313,
+        "cache_hit_tokens": 139904,
+        "cache_miss_tokens": 384935,
+        "agent_seconds": 132.4
+      },
+      {
+        "id": "long/audit_trail",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "passed",
+        "tool_calls": 34,
+        "steps": 5,
+        "replans": 2,
+        "verifications": {
+          "failed": 3,
+          "ok": 1
+        },
+        "repairs": 2,
+        "approvals": 5,
+        "approvals_approved": 5,
+        "writes": 4,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 4,
+        "workers": 5,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 3
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 2
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 3,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 33,
+        "worker_input_tokens": 86764,
+        "worker_output_tokens": 4942,
+        "worker_seconds": 34.473,
+        "worker_roles": {
+          "explore": 2,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.214,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 2778,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 2778,
+          "worker_summary_chars": 1873,
+          "worker_findings_chars": 1632,
+          "planned_tasks": 4,
+          "context_trim": {
+            "before_chars": 60948,
+            "after_chars": 14539,
+            "before_tokens": 34509,
+            "after_tokens": 15945,
+            "trimmed": 55,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 807998,
+        "output_tokens": 13579,
+        "cache_hit_tokens": 168704,
+        "cache_miss_tokens": 722125,
+        "agent_seconds": 160.8
+      },
+      {
+        "id": "long/discount_and_audit",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "failed",
+        "tool_calls": 95,
+        "steps": 8,
+        "replans": 2,
+        "verifications": {
+          "failed": 6,
+          "ok": 1
+        },
+        "repairs": 4,
+        "approvals": 19,
+        "approvals_approved": 19,
+        "writes": 19,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 4,
+        "workers": 5,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 3
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 2
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 3,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 30,
+        "worker_input_tokens": 110657,
+        "worker_output_tokens": 3315,
+        "worker_seconds": 28.04,
+        "worker_roles": {
+          "explore": 2,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.098,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": true,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 2531,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 2531,
+          "worker_summary_chars": 5639,
+          "worker_findings_chars": 2888,
+          "planned_tasks": 4,
+          "context_trim": {
+            "before_chars": 150388,
+            "after_chars": 8315,
+            "before_tokens": 75989,
+            "after_tokens": 18917,
+            "trimmed": 345,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 2060704,
+        "output_tokens": 24255,
+        "cache_hit_tokens": 317568,
+        "cache_miss_tokens": 1853793,
+        "agent_seconds": 287.5
+      },
+      {
+        "id": "long/parallel_modules",
+        "category": "cross_file",
+        "tier": "long",
+        "verdict": "passed",
+        "tool_calls": 11,
+        "steps": 2,
+        "replans": 1,
+        "verifications": {
+          "ok": 2
+        },
+        "repairs": 0,
+        "approvals": 1,
+        "approvals_approved": 1,
+        "writes": 2,
+        "subagents": 0,
+        "subagent_statuses": {},
+        "max_delegate_batch": 0,
+        "subagent_input_tokens": 0,
+        "subagent_output_tokens": 0,
+        "workflow": "parallel_readonly",
+        "tasks_planned": 3,
+        "workers": 4,
+        "worker_statuses": {
+          "failed": 2,
+          "partial": 2
+        },
+        "worker_statuses_by_role": {
+          "explore": {
+            "partial": 1
+          },
+          "review": {
+            "partial": 1
+          },
+          "test": {
+            "failed": 2
+          }
+        },
+        "max_worker_batch": 2,
+        "worker_retries": 1,
+        "worker_merged": 0,
+        "worker_tool_calls": 20,
+        "worker_input_tokens": 37010,
+        "worker_output_tokens": 5674,
+        "worker_seconds": 36.617,
+        "worker_roles": {
+          "explore": 1,
+          "review": 1,
+          "test": 2
+        },
+        "worker_merge_attempts": 0,
+        "worker_conflicts": 0,
+        "worker_parallelism": 0.34,
+        "budget": {
+          "max_plan_steps": 8,
+          "max_tool_rounds": 16,
+          "max_repair_rounds": 5,
+          "max_replans": 3
+        },
+        "token_budget": 1800000,
+        "budget_exceeded": false,
+        "context_profile": {
+          "repo_map_chars": 0,
+          "repo_summary_chars": 297,
+          "project_instructions_chars": 0,
+          "session_brief_chars": 0,
+          "worker_context_chars": 3441,
+          "orchestrator_summary_chars": 38,
+          "worker_brief_chars": 3441,
+          "worker_summary_chars": 3285,
+          "worker_findings_chars": 3434,
+          "planned_tasks": 3,
+          "context_trim": {
+            "before_chars": 14899,
+            "after_chars": 12708,
+            "before_tokens": 15022,
+            "after_tokens": 13764,
+            "trimmed": 1,
+            "node": "respond"
+          }
+        },
+        "input_tokens": 104198,
+        "output_tokens": 4903,
+        "cache_hit_tokens": 67840,
+        "cache_miss_tokens": 69931,
+        "agent_seconds": 107.6
+      }
+    ]
+  ],
+  "sandbox_capabilities": {
+    "python3": true,
+    "pytest": true,
+    "make": false,
+    "node": false,
+    "cargo": false,
+    "go": false
+  },
+  "max_replans": 2,
+  "review_enabled": true,
+  "nudge_empty_steps": true,
+  "explore_enabled": false,
+  "max_concurrent_agents": 4,
+  "orchestrator_enabled": true,
+  "orchestrator_max_tasks": 6,
+  "orchestrator_max_concurrent_workers": 4,
+  "orchestrator_task_retries": 1,
+  "orchestrator_write_enabled": false,
+  "orchestrator_worker_rounds": 12,
+  "orchestrator_worker_repairs": 2,
+  "suite": "long",
+  "subset_filter": "",
+  "comparable": true,
+  "comparable_reason": ""
+}

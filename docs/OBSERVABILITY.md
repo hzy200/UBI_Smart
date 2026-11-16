@@ -4,7 +4,7 @@ doc_id: observability
 title: 可观测性：指标、日志与告警
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-04
+last_reviewed: 2026-11-14
 review_cadence: 指标/日志/告警或抓取方式变动时
 ---
 
@@ -51,6 +51,9 @@ A2 与 A3 都暴露 Prometheus text exposition：
 | `agent_library_ingest_p95_ms` | gauge | `action` | 进程内最近 512 次摄取/重建耗时的 p95 |
 | `agent_library_jobs_active` / `agent_library_jobs_pending` | gauge | — | 在飞与排队任务数 |
 | `agent_library_vector_index_size` | gauge | `backend` | 当前进程内向量索引条目数 |
+| `agent_grounding_answers_total` | counter | `outcome` | 正常收尾答复数（`clean` / `flagged`），grounding 分母 |
+| `agent_grounding_answer_refs_total` | counter | `kind` | 答复引用数（`verified` / `unverified`），按展示文本去重 |
+| `agent_grounding_unverified_ratio` | gauge | — | 最近一轮无证据引用占比（last-value，非分布） |
 
 > 资料库的 p95 是**进程内、最近 512 次**的近似值，不是跨实例聚合；
 > 多实例部署时按实例观察。
@@ -132,5 +135,8 @@ A2 与 A3 都暴露 Prometheus text exposition：
 
 - 指标是进程内的，A2/A3 多实例各自暴露；聚合由 Prometheus 负责。
 - 没有直方图/分位数；SLO 需要 p95 时先用请求日志/外部 APM 补。
+- `agent_grounding_*` 只覆盖 `path:line` / `test::case` / 任务 id 三类引用，是
+  **形式可核验性代理指标，不是幻觉率**；分母只统计正常收尾，`RunFailed` / 取消 /
+  旧 checkpoint 不参与；`unverified_ratio` 是 last-value，不能当 p95 用。
 - 审批待办 gauge 在抓取时查询控制面库，库不可达时保留上一次值。
 - 审计 JSONL 仍是本地哈希链；SIEM 转发/外部锚定不在本轮范围。

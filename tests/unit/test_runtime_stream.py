@@ -482,6 +482,53 @@ def test_run_end_audit_records_token_usage(tmp_path) -> None:
     assert (end.input_tokens, end.output_tokens) == (130, 30)
 
 
+def test_finish_events_records_grounding_metrics(tmp_path) -> None:
+    from ubismart.platform import observability
+
+    before_answers = observability.snapshot().get(
+        "agent_grounding_answers_total", 0
+    )
+    before_refs = observability.snapshot().get(
+        "agent_grounding_answer_refs_total", 0
+    )
+    runtime, _ = _runtime(
+        tmp_path,
+        [
+            _updates(
+                respond={
+                    "messages": [AIMessage(content="见 src/missing.py:12")],
+                    "grounding_evidence": {"total": 2, "unverified": 1},
+                }
+            )
+        ],
+    )
+    _run(_collect(runtime))
+
+    assert (
+        observability.snapshot()["agent_grounding_answers_total"]
+        == before_answers + 1
+    )
+    assert (
+        observability.snapshot()["agent_grounding_answer_refs_total"]
+        == before_refs + 2
+    )
+    assert observability.snapshot()["agent_grounding_unverified_ratio"] == 0.5
+
+
+def test_run_without_grounding_evidence_is_not_counted(tmp_path) -> None:
+    """旧 checkpoint / 异常收尾不参与分母，避免把“没检查”算成 clean。"""
+    from ubismart.platform import observability
+
+    runtime, _ = _runtime(
+        tmp_path, [_updates(respond={"messages": [AIMessage(content="x")]})]
+    )
+    before = observability.snapshot().get("agent_grounding_answers_total", 0)
+    _run(_collect(runtime))
+    after = observability.snapshot().get("agent_grounding_answers_total", 0)
+
+    assert after == before
+
+
 def test_run_end_has_no_token_fields_when_provider_omits_usage(tmp_path) -> None:
     runtime, _ = _runtime(tmp_path, [_updates(respond={"messages": [AIMessage(content="x")]})])
     _run(_collect(runtime))

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from ubismart.graph.grounding import check_answer, grounding_note
+from ubismart.graph.grounding import (
+    answer_evidence,
+    check_answer,
+    grounding_note,
+)
 
 
 def _state(messages, *, handoff=None):  # noqa: ANN001
@@ -97,3 +101,39 @@ def test_grounding_note_is_idempotent() -> None:
     note = grounding_note(answer, state)
     assert note
     assert grounding_note(answer + note, state) == ""
+
+
+def test_answer_evidence_counts_verified_and_unverified_refs() -> None:
+    state = _state(
+        [
+            HumanMessage(content="看 app/a.py"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "file_read",
+                        "args": {"path": "app/a.py"},
+                        "id": "c1",
+                    }
+                ],
+            ),
+            ToolMessage(content="app/a.py:3 def main", tool_call_id="c1"),
+        ]
+    )
+
+    total, unverified = answer_evidence(
+        "入口在 app/a.py:3，另见 src/missing.py:12", state
+    )
+
+    assert (total, unverified) == (2, 1)
+
+
+def test_answer_evidence_counts_all_unverified_refs_beyond_display_limit() -> None:
+    """展示最多 5 条，但计数必须是全量。"""
+    state = _state([HumanMessage(content="x")])
+    answer = " ".join(f"src/missing_{i}.py" for i in range(8))
+
+    total, unverified = answer_evidence(answer, state)
+
+    assert (total, unverified) == (8, 8)
+    assert len(check_answer(answer, state)) == 5

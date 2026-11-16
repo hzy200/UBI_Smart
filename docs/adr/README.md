@@ -4,7 +4,7 @@ doc_id: adr-index
 title: 架构决策记录索引
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-02
+last_reviewed: 2026-11-14
 review_cadence: 每次新增决策时
 ---
 
@@ -67,6 +67,8 @@ review_cadence: 每次新增决策时
 | [0038](0038-structured-document-matrix-and-attribution.md) | 结构化文档矩阵、分层归并与跨文档归属校验 | accepted | 文档 · 长上下文 · 评测 |
 | [0039](0039-per-user-library.md) | 资料库放服务器执行面，按用户跨工作区隔离 | accepted | 架构 · 存储 · 安全 · 检索 |
 | [0040](0040-innovation-extraction-and-novelty-critic.md) | 创新点提炼与 novelty critic | accepted | 文档 · 创新 · 评测 |
+| [0041](0041-answer-grounding-metrics.md) | 最终答复证据校验的可度量指标 | accepted | 可观测性 · 质量 · 状态 |
+| [0042](0042-sandbox-memory-limit-default-off.md) | 沙箱内存上限默认关闭 | accepted | 沙箱 · 资源 · 取舍 |
 
 ## 待补录候选
 
@@ -75,7 +77,6 @@ review_cadence: 每次新增决策时
 - 编排采用「独立子图 + 事件驱动 DAG」而非「在主图里塞 orchestrator 逻辑」（`HARNESS.md §15`）
 - 并发写采用「worktree 隔离 + 顺序 patch 合并」而非「文件锁 + 就地写」（`HARNESS.md §8`）
 - 上下文裁剪用「字符 + 估算 token 双预算」而不引入 tokenizer（`WORKFLOW.md §2.9 W4`）
-- 内存上限（`ulimit -v`）默认关闭（`ACCEPTANCE.md §4`）
 - 命令分级用「词法 best-effort + 可选 bwrap」而非「默认内核级隔离」（`THREAT_MODEL.md §5`）
 - 审计与 checkpoint 落宿主侧而非工作区（`THREAT_MODEL.md §1`）
 - 干预只在节点边界生效、cancel 是协作式的（`HARNESS.md §10.3`）

@@ -6,7 +6,7 @@
 
 version: 1
 owner: 项目作者
-last_reviewed: 2026-11-04
+last_reviewed: 2026-11-14
 review_cadence: 每次发版前过一遍；超过 due 的条目必须在 PR 里说明
 
 items:
@@ -973,3 +973,18 @@ paid_off:
     owner: 项目作者
     due: 调整早停/gate 阈值前
     do_not: 不要用单次回归结果证明“更早拦住且不误杀”
+
+  - id: TD-061
+    title: 语义幻觉率仍未度量
+    where: graph/grounding.py, platform/observability.py
+    why_now: 现有 grounding 只检查 path/test/任务 id 三类引用是否在本轮证据里，
+      检测不到数值编造、跨文档归属错误与概述失真；150 条 pending-human
+      标注队列仍需人工填写，ADR-0037 的 require_human=True 拒绝合成标签
+    debt_type: 能力缺口
+    severity: medium
+    workaround: 用 agent_grounding_unverified_ratio 观察形式可核验性趋势；
+      不设告警阈值，避免把代理指标当幻觉率
+    owner: 项目作者
+    due: 需要对外报告质量指标或开启文档矩阵/归属校验前
+    do_not: 不要把 unverified_ratio 写成“幻觉率/准确率”，也不要让 AI 代填
+      pending-human 标签

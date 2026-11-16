@@ -118,6 +118,20 @@ def run_in_process(
         process.start()
         # 父进程不持有子端；否则 poll 永远等不到 EOF。
         child_conn.close()
+    except BaseException as exc:
+        # 启动失败（不可 pickle、spawn 失败等）时子进程没有 pid，
+        # 不能再 join；必须在这里显式归还槽位，否则进程池会永久饱和。
+        try:
+            child_conn.close()
+        except OSError:
+            pass
+        parent_conn.close()
+        with _ACTIVE_LOCK:
+            _ACTIVE = max(0, _ACTIVE - 1)
+        inc_gauge("agent_process_active", -1)
+        inc("agent_process_runs_total", {"outcome": "error"})
+        _SEMAPHORE.release()
+        raise ProcessError(f"进程任务启动失败：{exc}") from exc
     finally:
         os.environ.update(coverage_env)
     try:
@@ -155,6 +169,9 @@ def run_in_process(
         if process.is_alive():
             process.terminate()
             process.join(timeout=1.0)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=1.0)
         with _ACTIVE_LOCK:
             _ACTIVE = max(0, _ACTIVE - 1)
         inc_gauge("agent_process_active", -1)

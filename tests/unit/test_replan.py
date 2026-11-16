@@ -95,6 +95,28 @@ def test_revision_preserves_step_kinds() -> None:
     assert out["plan_kinds"] == ["explore", "implement"]
 
 
+def test_replan_preserves_write_expected_when_new_plan_is_read_only() -> None:
+    """一次 replan 删掉 implement 步，不能把“任务本来要写代码”一起忘掉。"""
+    node, _ = _node(
+        ReplanDecision(
+            revise=True,
+            steps=[PlanStepModel(text="只读复核", kind="explore")],
+        )
+    )
+    out = node(
+        _state(
+            plan=["实现"],
+            plan_kinds=["implement"],
+            step_idx=0,
+            write_expected=True,
+        ),
+        {},
+    )
+
+    assert out["plan_kinds"] == ["explore"]
+    assert out["write_expected"] is True
+
+
 def test_replan_goes_through_the_async_llm_api() -> None:
     """replan 每次步进都可能问一次模型，同样必须走可取消的 ainvoke。"""
     llm = _AsyncOnlyLLM(ReplanDecision(revise=False))
@@ -495,6 +517,7 @@ def test_review_block_at_the_cap_still_returns_a_changed_plan() -> None:
         "plan_kinds": ["unknown"],
         "replan_count": MAX_REPLANS,
         "plan_version": 1,
+        "write_expected": False,
     }
     assert llm.calls == 0  # 到顶之后不再问模型
 

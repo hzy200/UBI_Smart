@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from ubismart.llm.ratelimit import GLOBAL_LIMITER, RateLimitCoordinator
+from ubismart.platform.blocking import run_blocking
 from ubismart.platform.concurrency import ConcurrencyGovernor, ResourceTimeout
 from ubismart.session.recovery import TRANSIENT, classify_error
 
@@ -230,12 +231,14 @@ class ProviderRouter:
     def _clamp_limit(self, value: int) -> int:
         return max(self._aimd_min, min(self._aimd_max, int(value)))
 
-    def _sync_shared_limit(self, index: int):
-        """把其他进程写入的自适应并发同步到本地池。"""
+    async def _sync_shared_limit(self, index: int):
+        """把其他进程写入的自适应并发同步到本地池（读盘移出事件循环）。"""
         pool = self._pool_for(index)
         if pool is None:
             return None
-        shared = self._limiter.concurrency_limit(self._keys[index])
+        shared = await run_blocking(
+            self._limiter.concurrency_limit, self._keys[index]
+        )
         if shared > 0:
             pool.set_limit(self._clamp_limit(shared))
         return pool
@@ -254,29 +257,36 @@ class ProviderRouter:
         timeout = self._acquire_timeout_s or None
         # 先拿 provider 的专用槽，再拿全局槽：全局槽通常更宽，等待它时
         # 只占住本 provider，不会连带堵住其它 provider。
-        pool = self._sync_shared_limit(index)
+        pool = await self._sync_shared_limit(index)
         assert pool is not None
         async with pool.lease(timeout=timeout):
             async with self._governor.llm_global.lease(timeout=timeout):
                 yield
 
-    def _aimd_success(self, index: int) -> None:
-        pool = self._sync_shared_limit(index)
+    async def _aimd_success(self, index: int) -> None:
+        pool = await self._sync_shared_limit(index)
         if pool is None:
             return
-        shared = self._write_shared_limit(index, pool.limit + 1)
+        shared = await run_blocking(
+            self._write_shared_limit, index, pool.limit + 1
+        )
         pool.set_limit(self._clamp_limit(shared))
 
-    def _aimd_failure(self, index: int, exc: BaseException) -> None:
-        pool = self._sync_shared_limit(index)
+    async def _aimd_failure(
+        self, index: int, exc: BaseException
+    ) -> None:
+        pool = await self._sync_shared_limit(index)
         if pool is None:
             return
         if _is_rate_limit(exc):
-            shared = self._write_shared_limit(index, pool.limit // 2)
+            value = pool.limit // 2
         elif classify_error(exc) == TRANSIENT:
-            shared = self._write_shared_limit(index, pool.limit - 1)
+            value = pool.limit - 1
         else:
             return
+        shared = await run_blocking(
+            self._write_shared_limit, index, value
+        )
         pool.set_limit(self._clamp_limit(shared))
 
     # ---------------- LangChain 兼容面 ----------------
@@ -378,11 +388,11 @@ class ProviderRouter:
                         )
                     self._record_usage(index, result, _run_id(config))
                     self._limiter.record_success(key)
-                    self._aimd_success(index)
+                    await self._aimd_success(index)
                 except ResourceTimeout as exc:
                     errors.append(f"{name}: {exc}")
                 except Exception as exc:  # noqa: BLE001 - 逐个 provider 回退
-                    self._aimd_failure(index, exc)
+                    await self._aimd_failure(index, exc)
                     errors.append(
                         await self._handle_failure(
                             index, key, exc, streaming_started=False
@@ -463,11 +473,11 @@ class ProviderRouter:
                     cache_miss,
                 )
                 self._limiter.record_success(key)
-                self._aimd_success(index)
+                await self._aimd_success(index)
             except ResourceTimeout as exc:
                 errors.append(f"{name}: {exc}")
             except Exception as exc:  # noqa: BLE001
-                self._aimd_failure(index, exc)
+                await self._aimd_failure(index, exc)
                 if emitted:
                     # 已经输出过内容，不能再换 provider 重放。
                     raise

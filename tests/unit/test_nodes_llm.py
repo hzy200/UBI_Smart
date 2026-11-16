@@ -22,6 +22,7 @@ from ubismart.graph.nodes.planner import TaskPlan, make_planner_node
 from ubismart.graph.nodes.respond import (
     BUDGET_EXHAUSTED_NOTE,
     NO_CHANGES_NOTE,
+    NO_CHANGES_SUFFIX,
     REPAIRS_EXHAUSTED,
     VERIFICATION_DISABLED_NOTE,
     VERIFICATION_FAILED_NOTE,
@@ -338,6 +339,7 @@ def test_planner_uses_model_steps() -> None:
     assert out["step_idx"] == 0
     assert out["retry"] == 0
     assert out["dirty"] is False
+    assert out["file_dirty"] is False
 
 
 def test_planner_keeps_orchestrator_merges_visible_to_verify_and_review() -> None:
@@ -355,8 +357,26 @@ def test_planner_keeps_orchestrator_merges_visible_to_verify_and_review() -> Non
     )
 
     assert out["dirty"] is True
+    # 已合并的编排补丁是源码改动，零改动护栏不能误报。
+    assert out["file_dirty"] is True
+    assert out["write_expected"] is True
     # pending 标志由 verify 消费，planner 不能顺手清掉。
     assert "pending_verification" not in out
+
+
+def test_planner_preserves_file_dirty_across_replan() -> None:
+    structured = _FakeStructured(TaskPlan(steps=["继续实现"]))
+    node = _sync(
+        make_planner_node(
+            _FakeStructuredLLM(structured), max_steps=5, allow_write=True
+        )
+    )
+
+    kept = node({**_plan_state(), "file_dirty": True}, None)
+    assert kept["file_dirty"] is True
+
+    fresh = node(_plan_state(), None)
+    assert fresh["file_dirty"] is False
 
 
 def test_planner_injects_the_worker_context() -> None:
@@ -618,6 +638,7 @@ def test_planner_preserves_step_kinds() -> None:
 
     assert out["plan"] == ["读代码", "加函数", "跑测试"]
     assert out["plan_kinds"] == ["explore", "implement", "verify"]
+    assert out["write_expected"] is True
 
 
 def test_planner_asks_with_pydantic_schema() -> None:
@@ -731,7 +752,12 @@ def test_planner_sends_the_latest_human_message() -> None:
 # ---------------- respond ----------------
 
 def _respond_state(**extra) -> dict:
-    return {"messages": [HumanMessage(content="干活"), AIMessage(content="干完了")], **extra}
+    # 默认无源码改动；需要模拟“确实写了文件”的用例显式传 file_dirty=True。
+    return {
+        "messages": [HumanMessage(content="干活"), AIMessage(content="干完了")],
+        "file_dirty": False,
+        **extra,
+    }
 
 
 def test_planner_injects_long_term_memory() -> None:
@@ -784,6 +810,14 @@ def test_respond_returns_model_reply() -> None:
     llm = _FakeLLM("最终答复")
     out = _sync(make_respond_node(llm))(_respond_state(), None)
     assert out["messages"][0].content == "最终答复"
+
+
+def test_respond_returns_grounding_evidence_increment() -> None:
+    """答复里的引用计数作为状态增量返回，供 runtime 写指标。"""
+    llm = _FakeLLM("见 src/missing.py:12 与 app/a.py:3")
+    out = _sync(make_respond_node(llm))(_respond_state(), None)
+
+    assert out["grounding_evidence"] == {"total": 2, "unverified": 2}
 
 
 def test_respond_passes_through_single_step_qa_without_llm() -> None:
@@ -1302,9 +1336,24 @@ def test_respond_warns_when_a_multistep_run_made_no_changes() -> None:
 def test_respond_does_not_warn_no_changes_when_something_was_written() -> None:
     llm = _FakeLLM()
     _sync(make_respond_node(llm))(
-        _respond_state(plan=["探索", "实现"], run_dirty=True), None
+        _respond_state(plan=["探索", "实现"], run_dirty=True, file_dirty=True),
+        None,
     )
     assert NO_CHANGES_NOTE not in llm.seen[0].content
+
+
+def test_respond_warns_when_only_shell_changed_the_workspace() -> None:
+    """pytest/清缓存也会让 run_dirty 变真，但源码一行没改 —— 仍要提示。"""
+    llm = _FakeLLM()
+    out = _sync(make_respond_node(llm))(
+        _respond_state(plan=["探索", "实现"], run_dirty=True, file_dirty=False),
+        None,
+    )
+    assert NO_CHANGES_NOTE in llm.seen[0].content
+    # shell 改动仍需要验证提示；两个护栏不互斥。
+    assert VERIFICATION_MISSING_NOTE in llm.seen[0].content
+    # 即使用户看到的模型答复声称完成，末尾也要有确定性反证。
+    assert NO_CHANGES_SUFFIX in out["messages"][0].content
 
 
 def test_respond_warns_when_dirty_without_any_verification() -> None:

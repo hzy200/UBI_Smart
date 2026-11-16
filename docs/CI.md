@@ -185,9 +185,14 @@ GITHUB_TOKEN=... python scripts/check_sandbox_gate.py \
 | 复杂度文档未过期 | `python scripts/measure_complexity.py --check docs/COMPLEXITY.md` |
 | 文档—代码漂移 | `python scripts/check_drift.py` |
 
-一致性检查包含七项：契约漂移、断链（含 anchor）、每份文档必须有 owner、
+一致性检查包含九项：契约漂移、断链（含 anchor）、每份文档必须有 owner、
 过期标记（超 90 天）、文档里不许出现裸 `pytest`、验收标准引用的测试文件与
-用例必须存在、常驻上下文（`AGENTS.md` / `llms.txt` / 模块 AGENTS）不得超长。
+用例必须存在、常驻上下文（`AGENTS.md` / `llms.txt` / 模块 AGENTS）不得超长、
+`ARCHITECTURE` 第 6 节不变量编号连续且别处声称的「N 条不变量」一致、
+活文档手写的「N 个领域事件」与 `docs/contracts/events.json` 一致。
+`docs/contracts/` 生成产物由契约漂移检查负责，也不参与文档体量软警告
+（生成文件随配置项增长，不该由人去拆分）；`docs/archive/` 是时间点快照、
+保留当时的数字。两者都豁免事件数量比对。
 
 `check_drift.py` 补的是链接检查覆盖不到的一类漂移：代码注释/docstring 里引用的
 `docs/...`、以及文档里反引号标注的 `src/` `tests/` `scripts/` 路径必须存在。
@@ -202,7 +207,8 @@ GITHUB_TOKEN=... python scripts/check_sandbox_gate.py \
 比较需要 PyYAML，CI 在这一步临时安装。
 
 每次运行还会生成 `docs-metrics.json` 并作为 artifact 上传（文档数、断链、
-无 owner、过期、契约漂移、验收锚点、模块 AGENTS 覆盖率、最大文档）。
+无 owner、过期、契约漂移、验收锚点、模块 AGENTS 覆盖率、不变量与事件数量
+一致性、最大文档）。
 它是趋势指标，不是门禁；门禁仍是上一步的 `--strict`。
 
 **为什么单独一个 workflow**：文档检查失败不该和代码测试混在一起判断，

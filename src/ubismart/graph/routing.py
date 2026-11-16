@@ -8,6 +8,7 @@ from langchain_core.messages import ToolMessage
 
 from ubismart.graph.plan import (
     EXPLORE,
+    IMPLEMENT,
     current_step_kind,
 )
 from ubismart.graph.plan import (
@@ -25,6 +26,7 @@ REPAIR = "repair"
 ADVANCE = "advance"
 REPLAN = "replan"
 RESPOND = "respond"
+ENSURE_WRITE = "ensure_write"
 
 # Phase 3D：steering 消费点与编排节点名
 STEERING_PLAN = "steering_plan"
@@ -67,6 +69,49 @@ def route_after_planner(state: AgentState) -> str:
 def route_after_replan(state: AgentState) -> str:
     """重规划之后去哪。"""
     return ACT if has_current_step(state) else RESPOND
+
+
+def make_route_after_steering_final(
+    *, allow_write: bool
+) -> Callable[[AgentState], str]:
+    """收尾前检查：计划含 implement 但整轮没有文件工具改动。
+
+    只读探索/测试可能把计划跑完，但主 agent 一次 file_write/file_edit 都没调用；
+    旧路径会直接进 respond，模型容易把“诊断完”说成“做完了”。这里给它一次
+    确定性的补实现机会（`ensure_write`），并且只用 `file_dirty` 判定，
+    不会被 pytest/清缓存产生的 `run_dirty` 骗过去。
+    """
+
+    def route_after_steering_final(state: AgentState) -> str:
+        if not allow_write:
+            return RESPOND
+        if state.get("steering_cancelled") or state.get("plan_only"):
+            return RESPOND
+        if (
+            state.get("budget_exhausted")
+            or state.get("loop_abort")
+            or state.get("write_gate_nudged")
+        ):
+            return RESPOND
+        # 契约待澄清/计划评审失败时先问用户，不能趁机写代码。
+        if state.get("contract_unknowns") or state.get("plan_review_failed"):
+            return RESPOND
+        file_dirty = state.get("file_dirty")
+        if file_dirty is None:
+            # 旧 checkpoint 没有该键时沿用旧的保守判定。
+            file_dirty = state.get("run_dirty", False)
+        if file_dirty:
+            return RESPOND
+        kinds = state.get("plan_kinds") or []
+        # replan 可能把剩余 implement 步删掉；write_expected 记住“任务本来要写代码”，
+        # 不能只看当前 plan_kinds，否则护栏会被一次重规划绕过。
+        if not state.get("write_expected") and IMPLEMENT not in kinds:
+            return RESPOND
+        if not (state.get("plan") or []):
+            return RESPOND
+        return ENSURE_WRITE
+
+    return route_after_steering_final
 
 
 # --------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 没有这一步，分层做得再好也会腐烂：契约会漂移、链接会断、
 文档会变成没有 owner 的孤儿、数字会各说各话。
 
-八项检查：
+九项检查：
     1. 契约漂移 —— docs/contracts/ 是否与源码一致（委托给 gen_contracts.py --check）
     2. 断链     —— .md / .txt 里的相对链接与 anchor 是否存在
     3. owner    —— 每份文档必须有 owner（无主文档等于无文档）
@@ -12,6 +12,7 @@
     6. 验收锚点 —— acceptance-criteria.yaml 引用的测试文件与用例必须存在
     7. 体量预算 —— 常驻上下文（AGENTS/llms）与模块 AGENTS 不得无限增长
     8. 不变量计数 —— ARCHITECTURE 第 6 节的条数与文档中的「N 条不变量」一致
+    9. 事件数量 —— 活文档手写的「N 个领域事件」必须与生成的事件契约一致
 
 只用标准库，不依赖项目自身可导入 —— 这样 Linux runner 上无需安装依赖也能跑。
 
@@ -129,6 +130,8 @@ def check_contracts() -> list[str]:
         [sys.executable, str(gen), "--check"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=ROOT,
     )
     if proc.returncode == 0:
@@ -348,6 +351,67 @@ def check_invariants() -> tuple[list[str], int]:
     return errors, count
 
 
+# --------------------------------------------------------------------------
+# 9. 事件数量：手抄的「N 个领域事件」必须与生成的契约一致
+# --------------------------------------------------------------------------
+
+EVENT_CLAIM = re.compile(r"(\d+)\s*个(?:领域)?\s*事件(?:类型)?")
+# 生成产物由 check_contracts() 负责；archive/ 是时间点快照，保留当时的数字。
+EVENT_CLAIM_EXEMPT = ("docs/contracts/", "docs/archive/")
+
+
+def is_event_claim_exempt(key: str) -> bool:
+    return key.startswith(EVENT_CLAIM_EXEMPT)
+
+
+def event_claim_errors(text: str, key: str, count: int) -> list[str]:
+    """纯函数：把单份文档里手写的事件数量与契约实际条数对齐。
+
+    正则在「个领域」与「事件」之间允许空白，覆盖被排版折行的写法 ——
+    手抄副本常因折行被逐行扫描漏掉它。
+    """
+    errors: list[str] = []
+    for match in EVENT_CLAIM.finditer(text):
+        claimed = int(match.group(1))
+        if claimed == count:
+            continue
+        line = text.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{key}:{line} 声称 {claimed} 个领域事件，但事件契约有 {count} 个；"
+            "改成指向 contracts/events.md 的指针，不要手抄数量"
+        )
+    return errors
+
+
+def check_event_claims(files: list[Path]) -> tuple[list[str], int]:
+    """手写副本必然过期：事件清单的事实源是 docs/contracts/events.json。
+
+    ARCHITECTURE 曾写「28 个领域事件」而实际已有 34 个 —— 文档自己反复强调
+    「不要手抄契约」，却还是抄了一个数字。这里把这条规则变成门禁：活文档
+    要么不写数量（改成指针），要么与生成的契约一致。
+    """
+    contract = DOCS / "contracts" / "events.json"
+    if not contract.exists():
+        return [f"缺少 {rel(contract)}（先跑 gen_contracts.py）"], 0
+    try:
+        payload = json.loads(contract.read_text(encoding="utf-8"))
+        count = len(payload.get("events") or [])
+    except (OSError, ValueError) as exc:
+        return [f"无法读取 {rel(contract)}：{exc}"], 0
+    if not count:
+        return [f"{rel(contract)} 里没有事件"], 0
+
+    errors: list[str] = []
+    for path in files:
+        key = rel(path)
+        if path.suffix not in {".md", ".txt"} or is_event_claim_exempt(key):
+            continue
+        errors.extend(
+            event_claim_errors(path.read_text(encoding="utf-8"), key, count)
+        )
+    return errors, count
+
+
 def check_budgets(files: list[Path]) -> tuple[list[str], list[str]]:
     """返回 (硬超限, 软警告)。硬超限直接失败，软警告在 --strict 下失败。"""
     errors: list[str] = []
@@ -364,7 +428,12 @@ def check_budgets(files: list[Path]) -> tuple[list[str], list[str]]:
                     f"常驻上下文超预算：{key} {size} > {limit} 字符"
                     "（把低频知识移到模块文档或改成指针）"
                 )
-        elif key.startswith("docs/") and size > DOC_SOFT_LIMIT:
+        elif (
+            key.startswith("docs/")
+            # 生成产物由契约漂移检查负责；它随配置项增长，不该由人去拆分。
+            and not key.startswith("docs/contracts/")
+            and size > DOC_SOFT_LIMIT
+        ):
             warnings.append(
                 f"文档过长：{key} {size} > {DOC_SOFT_LIMIT} 字符（考虑拆分或改指针）"
             )
@@ -384,6 +453,7 @@ def main() -> int:
     acceptance_errors = check_acceptance_tests()
     budget_errors, budget_warnings = check_budgets(files)
     invariant_errors, invariant_count = check_invariants()
+    event_claim_errors_found, event_count = check_event_claims(files)
     missing, stale = check_owners(files)
     stale += budget_warnings
     command_errors = check_commands(files)
@@ -394,6 +464,7 @@ def main() -> int:
         + acceptance_errors
         + budget_errors
         + invariant_errors
+        + event_claim_errors_found
         + missing
         + command_errors
     )
@@ -442,6 +513,10 @@ def main() -> int:
             },
             "budget": {"errors": len(budget_errors), "warnings": len(budget_warnings)},
             "invariants": {"count": invariant_count, "consistent": not invariant_errors},
+            "event_claims": {
+                "count": event_count,
+                "consistent": not event_claim_errors_found,
+            },
             "command_hygiene": len(command_errors),
             "largest_document": {"path": largest_path, "chars": largest_chars},
             "errors": errors,

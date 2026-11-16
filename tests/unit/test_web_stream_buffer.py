@@ -180,6 +180,29 @@ def test_buffer_evicts_old_events_by_size(settings, monkeypatch) -> None:
     assert replay[-1][1]["type"] == "run_finished"
 
 
+def test_replay_reports_a_buffer_gap(settings, monkeypatch) -> None:
+    """重连起点早于缓冲头部时不能静默跳过，必须明确报错。"""
+
+    class BigRuntime(FakeRuntime):
+        async def run(self, prompt: str, *, thread_id: str):
+            yield RunStarted(thread_id=thread_id)
+            yield AssistantToken(node="act", text="x" * 300)
+            yield AssistantToken(node="act", text="y" * 300)
+            yield RunFinished(thread_id=thread_id, answer="done")
+
+    from ubismart.web import streaming
+
+    monkeypatch.setattr(streaming, "STREAM_BUFFER_MAX_CHARS", 500)
+    monkeypatch.setattr(local_runtime, "AgentRuntime", lambda *a, **k: BigRuntime())
+    client = TestClient(web.create_app(settings, stream_buffer=True))
+    client.post("/api/run", json={"prompt": "hi", "thread_id": "t"})
+
+    # 缓冲已裁掉最旧事件；after=1 的起点早于缓冲头部。
+    frames = _frames(client.get("/api/stream/t?after=1").text)
+    assert frames[-1][1]["type"] == "run_failed"
+    assert "缓冲已裁剪" in frames[-1][1]["message"]
+
+
 def test_events_after_only_scans_from_the_tail() -> None:
     from ubismart.events import AssistantToken
     from ubismart.web.sse import StreamEntry
@@ -305,6 +328,24 @@ def _stream_manager(drops: list) -> StreamManager:
         lookup_runtime=lambda *_args: None,
         drop_runtime=drop,
     )
+
+
+def test_full_subscriber_queue_is_counted_not_silent() -> None:
+    """订阅者落后时丢帧必须可计数；客户端可用 Last-Event-ID 重放。"""
+    from ubismart.platform import observability
+
+    manager = _stream_manager([])
+    entry = StreamEntry(key=("u", "t"), public_thread="t", runtime=object())
+    queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+    entry.subscribers.append(queue)
+
+    before = observability.snapshot().get("agent_silent_failures_total", 0)
+    manager.append_event(entry, AssistantToken(node="act", text="a"))
+    manager.append_event(entry, AssistantToken(node="act", text="b"))
+    after = observability.snapshot().get("agent_silent_failures_total", 0)
+
+    assert after == before + 1
+    assert queue.qsize() == 1
 
 
 def test_reserve_rejects_a_second_launch() -> None:

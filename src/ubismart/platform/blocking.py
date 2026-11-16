@@ -49,3 +49,17 @@ async def run_blocking(
         ctx.run,
         functools.partial(fn, *args, **kwargs),
     )
+
+
+def shutdown_host_executor(*, wait: bool = False) -> None:
+    """关闭进程级宿主 IO 池。
+
+    退出阶段调用：`wait=False` 不等待仍在阻塞的 WSL 调用，避免
+    `concurrent.futures` 的 atexit 把进程退出拖到命令超时。
+    """
+    global _executor
+    with _lock:
+        executor = _executor
+        _executor = None
+    if executor is not None:
+        executor.shutdown(wait=wait, cancel_futures=True)

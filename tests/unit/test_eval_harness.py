@@ -24,6 +24,7 @@ if str(EVAL_DIR) not in sys.path:
 
 from harness import (  # noqa: E402
     _NO_TESTS_RE,
+    _WRITE_TOOLS,
     BASIC,
     CATEGORIES,
     CROSS_FILE,
@@ -1028,6 +1029,11 @@ def test_aggregate_merges_every_per_task_number_not_just_the_verdict() -> None:
     assert row["writes"] == 4
     assert row["verifications"] == {"failed": 3, "ok": 1}
     assert row["input_tokens"] == 150
+
+
+def test_file_edit_many_counts_as_a_write() -> None:
+    """一次 file_edit_many 可能改很多文件，不能因为它不是 file_write 就记 0。"""
+    assert "file_edit_many" in _WRITE_TOOLS
 
 
 def test_writes_distinguishes_did_nothing_from_did_it_wrong() -> None:

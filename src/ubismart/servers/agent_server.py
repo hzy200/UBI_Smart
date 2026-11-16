@@ -49,6 +49,8 @@ from ubismart.host_broker.transport import (
     ServerTlsConfig,
     certificate_fingerprint,
 )
+from ubismart.platform.blocking import shutdown_host_executor
+from ubismart.platform.observability import note_silent_failure
 from ubismart.platform.paths import (
     PathGuardError,
     ensure_inside,
@@ -170,6 +172,20 @@ async def _buffered_stream(
     state: RunState, after: int
 ) -> AsyncIterator[str]:
     last = max(0, int(after))
+    # 重连起点早于缓冲头部：不能静默从尾部继续，否则前端缺一段状态。
+    if last > 0 and state.seq > 0 and (
+        not state.events or last + 1 < state.events[0][0]
+    ):
+        yield _sse_with_id(
+            RunFailed(
+                message=(
+                    "事件缓冲已裁剪，重连起点过早；"
+                    "请重新加载会话以恢复完整状态。"
+                )
+            ),
+            state.seq,
+        )
+        return
     queue: asyncio.Queue = asyncio.Queue(maxsize=2_000)
     state.subscribers.append(queue)
     try:
@@ -301,13 +317,15 @@ class _AgentAppHandlers:
                 raise HTTPException(
                     status_code=400, detail="workspace 必须是绝对路径"
                 )
-        # host 工作区没有 WSL 路径，真实根在 A2L 的 root_handle 里；
-        # 用 WSL 的 AGENT_WORKSPACE_ROOT 校验空 workspace 会把所有 host
-        # 会话挡成 403（"/ 不在 ... 内"）。
+        # host 的真实根在 A2L 的 root_handle 里，A3 只做词法根校验；
+        # 注册表开启时 host 与 sandbox 走同一条 ensure_inside 判定，
+        # 整类跳过 host 等于注册表开着却不校验（不变量 6/9）。
+        # 空 workspace 表示尚未选定目录或历史会话：ensure_host_workspace
+        # 已放行，这里同样放行，否则空值归一化成 / 后会被误判成越界。
         if (
             require_workspace_root
             and self.settings.workspace_registry
-            and context.workspace_kind != "host"
+            and str(context.workspace or "").strip()
         ):
             allowed = str(self.settings.workspace_root or "").strip()
             if not allowed:
@@ -371,7 +389,8 @@ class _AgentAppHandlers:
             try:
                 queue.put_nowait((state.seq, event))
             except asyncio.QueueFull:
-                pass
+                # 慢订阅者不能静默丢帧；客户端可用 Last-Event-ID 重放。
+                note_silent_failure("a3_stream_subscriber_queue_full")
         return state.seq
 
     async def publish_event(
@@ -467,6 +486,15 @@ class _AgentAppHandlers:
                     )
                 except Exception:  # noqa: BLE001
                     return
+                if last > 0 and rows and last + 1 < rows[0][0]:
+                    failed = RunFailed(
+                        message=(
+                            "事件传输已裁剪，重连起点过早；"
+                            "请重新加载会话以恢复完整状态。"
+                        )
+                    )
+                    yield f"data: {failed.model_dump_json()}\n\n"
+                    return
                 for seq, payload in rows:
                     if seq <= last:
                         continue
@@ -549,6 +577,19 @@ class _AgentAppHandlers:
         )
 
 
+async def _flush_runtime_audits(app: FastAPI) -> None:
+    """退出前尽力排空每个 runtime 的审计队列；失败不阻断退出。"""
+    runs = getattr(app.state, "runs", {}) or {}
+    for runtime in list(runs.values()):
+        flush = getattr(getattr(runtime, "audit", None), "flush", None)
+        if not callable(flush):
+            continue
+        try:
+            await asyncio.to_thread(flush)
+        except Exception:  # noqa: BLE001 - 退出阶段不再抛错
+            pass
+
+
 def _make_lifespan(acceptor: Any):
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -562,6 +603,9 @@ def _make_lifespan(acceptor: Any):
         finally:
             if acceptor is not None:
                 acceptor.stop()
+            # 审计是事实源，退出前排空；线程池里的 WSL 调用不再等。
+            await _flush_runtime_audits(_app)
+            shutdown_host_executor(wait=False)
 
     return _lifespan
 

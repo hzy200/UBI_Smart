@@ -211,12 +211,13 @@ scenarios:
       - 检查 MySQL 服务与连接串（mysqladmin ping / 账号权限）
       - 修复后重启控制面（systemctl restart coding-agent-control，或重开桌面）
     verify: /healthz 返回 db_state=ok，新建会话不再 503
-    last_drilled: 2026-10-29
+    last_drilled: 2026-11-14
     note: |
       降级期间已有会话的 run/SSE 不受影响；会话列表回退到本地文件，
       新建/重命名/删除/切模型被拒绝，数据库恢复需重启控制面。
       2026-10-29 演练：`python scripts/phase_d_smoke.py --timeout 60`
       7/7 通过，覆盖 DB 降级（POST 503 / GET 200）。
+      2026-11-14 复跑：默认参数 7/7 通过，降级仍为 POST 503 / GET 200。
 
   - id: RB-017
     symptom: 需要迁移或恢复控制面数据库
@@ -226,11 +227,13 @@ scenarios:
       - 'alembic -c src/ubismart/control/alembic.ini upgrade head'
       - 'python scripts/restore_control_db.py --source D:/backups/control-xxxx.sql'
     verify: 备份输出 ok=true；迁移后 /healthz db_state=ok；恢复后会话标题一致
-    last_drilled: 2026-10-29
+    last_drilled: 2026-11-14
     note: |
       备份只包含 A2 业务库，不含 checkpoint、工作区文件或 API Key。
       2026-10-29 演练：`python scripts/phase_f_drill.py` 在 SQLite 上完成
       upgrade → 备份 → downgrade → 再 upgrade → 恢复，revision 停在 0014；
+      2026-11-14 复跑：同一脚本通过，revision 已到 0021_session_transcripts，
+      备份 536576 B，恢复后标题回到 before；
       `pytest -m mysql` 与跨版本迁移用例继续覆盖 MySQL/历史版本。
 
   - id: RB-018
@@ -242,10 +245,11 @@ scenarios:
       - 检查 A3 进程与 AGENT_INTERNAL_URL
       - 版本不一致时升级/回滚到同一 API 版本后重启
     verify: /healthz agent_state=ok，/readyz 返回 ready
-    last_drilled: 2026-10-29
+    last_drilled: 2026-11-14
     note: |
       2026-10-29 演练：`scripts/phase_d_smoke.py` 覆盖 A3 崩溃→恢复
       （unavailable → ok）、版本不匹配（incompatible）与 A2 重启后会话保留。
+      2026-11-14 复跑：同一脚本 7/7 通过，以上场景仍覆盖。
 
   - id: RB-019
     symptom: PR / push 的 run 摘要出现「⚠️ 沙箱层门禁未执行」，或根本没有 `Sandbox / wsl` job

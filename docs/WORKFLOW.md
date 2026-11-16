@@ -4,7 +4,7 @@ doc_id: workflow
 title: 工作流设计
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-04
+last_reviewed: 2026-11-14
 review_cadence: 拓扑或状态生命周期变动时
 ---
 
@@ -112,6 +112,7 @@ assistant 标成「最终回答」，真正的答案反而被降级成过程消�
 | `repo_profile` / `delegation_allowed` / `delegation_budget` | 仓库画像与委派预算 | runtime 注入 |
 | `session_brief` | 从 checkpoint 抽取的有界会话约束摘要（独立子图不复制 messages） | runtime 每轮注入；`AGENT_SESSION_BRIEF_CHARS=0` 关闭 |
 | `transient_retries` | 节点内瞬时错误重试次数 | runtime 每轮归零；节点写入，runtime 累加进审计 |
+| `grounding_evidence` | 最终答复的引用/无证据引用计数 | respond 写入；runtime 每轮归零（不跨轮保留） |
 | `run_status` | `running` / `finished`，用于识别上一轮是否异常中断 | runtime 每轮置 `running`；`respond` 置 `finished` |
 | `run_deadline_at` | 本次运行总时限（wall-clock epoch，0=不限） | runtime 每轮写入；跨进程 resume 换算为 monotonic deadline |
 | `recovery_notice` | 上一轮中断时给模型的恢复提示 | runtime 每轮根据 prior checkpoint 生成 |
@@ -138,6 +139,10 @@ assistant 标成「最终回答」，真正的答案反而被降级成过程消�
 **未验证的确定性提示**：`run_dirty` 为真但整轮没有 `last_verification` 时，
 `respond` 会在答复末尾追加“有改动但未执行自动验证”，不依赖模型自觉。
 
+**零源码改动提示**：`file_dirty` 为假且计划多于一步时，`respond` 追加
+“没有通过文件工具产生任何文件改动”。`file_dirty` 只由文件内容工具或已合并
+补丁置真；`pytest`/清缓存等 shell 操作只会置 `run_dirty`，不能拿来证明源码已改。
+
 **跨进程 resume**：实例级 `_progress` 丢失时，runtime 从 checkpoint 恢复
 `plan`/`plan_kinds`/`step_idx`/`last_verification`；存在未应答 `tool_calls`
 时补 `step_open`，并用 `run_deadline_at` 把总时限换算到新进程。旧 checkpoint
@@ -147,6 +152,12 @@ assistant 标成「最终回答」，真正的答案反而被降级成过程消�
 探索与验证步允许零改动直接步进；实现步没有实际改动时先 nudge 一次，仍不落笔
 就如实收尾，而不是静默进入下一步。这是「委派探索做完读、主 agent 却声称实现完成」
 的直接修复。
+
+整轮收尾前还有一道 `ensure_write`：`write_expected` 为真（计划曾经包含
+implement）但 `file_dirty` 仍为假（一次 file_write/file_edit 都没发生）时，
+补一个明确的实现步回到 act；只补一次（`write_gate_nudged`），补完仍无文件改动
+才进入 respond。`write_expected` 跨 replan 保留 —— 否则一次 replan 删掉剩余
+implement 步，就能绕过整轮护栏。
 
 ### 2.3 路由决策（全部条件边）
 
@@ -161,6 +172,7 @@ assistant 标成「最终回答」，真正的答案反而被降级成过程消�
 | `route_after_review` | `kind in (explore, verify)` → **advance/respond** | 这两类步骤本来就不产生改动 |
 | | `kind=implement` 且 `not dirty` 且未 nudge → **nudge** | 给一次真正落笔的机会 |
 | | `kind=implement` 且 nudge 过仍 `not dirty` → **respond** | 不能把"只读了"当成实现完成（不变量 29） |
+| `route_after_steering_final` | `allow_write` + (`write_expected` 或计划含 implement) + `file_dirty=False` + 未补过 → **ensure_write** | 整轮没有文件工具改动，补一次实现步；cancel/budget/契约待澄清 → **respond** |
 
 路由是**纯函数、无 I/O、无副作用**，因此可单独测（`tests/unit/test_routing.py` 覆盖每个分支）。
 
