@@ -182,7 +182,7 @@ python scripts/demo.py --only 1
 | 覆盖率 | **83.34%**（CI 子集，门槛 76）；P3 模块目标见 [COVERAGE.md](COVERAGE.md) |
 | lint | 干净（`ruff check src tests`） |
 | 全量含 WSL | 本轮未重跑；旧 1561 passed / 87.5% 不再作为当前结论 |
-| 能力评测 | 常规短任务套件已饱和：`default` 29/29 ×2、`hard` 14/14 ×2、`real` 5/5 ×2、`real_advanced` 14/14 ×2、`blind` 5/5 ×3、LangSmith 158/158（均为历史实测，未在本轮重跑）。唯一未饱和档是 `long`：历史 2/5（当时 5 个任务，现 6 个，spread 20pp）。详见 [tests/eval/README](../tests/eval/README.md) |
+| 能力评测 | 常规短任务套件已饱和：`default` 29/29 ×2、`hard` 14/14 ×2、`real` 5/5 ×2、`real_advanced` 14/14 ×2、`blind` 5/5 ×3、LangSmith 158/158（均为历史实测，未在本轮重跑）。唯一未饱和档是 `long`：**2026-11-16 基线 5/6 = 83.3%**（两轮 6/6、4/6，spread 33.3pp，comparable=true，commit `8c8961f`）；历史 2/5（5 任务）不再作为当前结论。详见 [tests/eval/README](../tests/eval/README.md) |
 | LangSmith | **158/158（2026-10-25，L3 审批修复后）**：`coding-agent-full-v3`，139 capability + 2 agent + 17 mechanism；实验 `coding-agent-full-v3-fixed-7a6830ab`，commit `9a6995b`。详见 [LANGSMITH_REPORT_V3.md](archive/eval/LANGSMITH_REPORT_V3.md) |
 | 难度套件（hard） | **14/14 ×2（100%，spread 0，comparable=true，commit `f062a78`）**：14 个并发/spec/多层/排障/性能任务；修正任务定义后已饱和，需继续加难度。详见 [HARD_SUITE_REPORT.md](archive/eval/HARD_SUITE_REPORT.md) |
 | 真实代码套件（real） | **5/5 ×2（100%，spread 0，comparable=true，commit `3f34a2b`）**：5 个完整标准库模块回归；可见失败测试使定位空间过窄，已饱和。详见 [REAL_SUITE_REPORT.md](archive/eval/REAL_SUITE_REPORT.md) |
@@ -199,8 +199,8 @@ python scripts/demo.py --only 1
 >
 > **常规短任务套件已饱和**：default/hard/real/real_advanced/blind 与 LangSmith 全量
 > 都是 100%、`spread=0`。这不是「智能体完美」，而是这些尺子对当前模型没有区分度；
-> 继续用它们比较改动只会得到 0pp。唯一未饱和档是 `long`（历史 2/5，任务少、
-> `spread` 20pp），结论必须超出噪声带。口径与下一把尺子的要求见
+> 继续用它们比较改动只会得到 0pp。唯一未饱和档是 `long`（2026-11-16 基线
+> 5/6 = 83.3%，两轮 6/6 与 4/6，`spread` 33.3pp），结论必须超出噪声带。口径与下一把尺子的要求见
 > [tests/eval/README](../tests/eval/README.md)。
 
 > **口径提醒**：全量一律写 `pytest -m "not llm"`。裸 `pytest` 会把那 3 条 `llm` 用例一起跑、

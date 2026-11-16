@@ -27,7 +27,7 @@
 | `real` | 5 | 饱和（5/5 ×2，spread 0） | 回归基线 |
 | `real_advanced` | 14 | 饱和（14/14 ×2，spread 0） | 回归基线 |
 | `blind` | 5 | 通过率饱和（5/5 ×3，spread 0），effort 显著上升 | 成本/失败验证观测 |
-| `long` | 6 | **未饱和**；历史 2/5（当时 5 个任务），spread 20pp | 唯一还在量长程自主性的档 |
+| `long` | 6 | **未饱和**；2026-11-16 基线 **5/6 = 83.3%**（两轮 6/6、4/6，spread 33.3pp，翻转 2 个；comparable=true，commit `8c8961f`） | 唯一还在量长程自主性的档 |
 | LangSmith `full-v3` | 158 | 饱和（158/158） | 全回路覆盖，不是能力区分器 |
 
 使用规则：
@@ -736,8 +736,8 @@ python tests/eval/runner.py --suite long --repeat 2       # 拿到噪声后再�
 
 - **短任务套件整体饱和**：default/hard/real/real_advanced/blind 均为 100%、spread 0，
   无法再区分改动优劣；能力结论改用 `long` 或「下一把尺子」设计的新任务集。
-- **long 仍不够稳**：6 个任务、单任务成本高，历史基线 2/5 = 30%、spread 20pp；
-  继续调优至少 `--repeat 2`，且结论必须超出 spread。
+- **long 仍不够稳**：2026-11-16 基线 5/6 = 83.3%，两轮 6/6 与 4/6，
+  spread 33.3pp；单任务成本仍高，继续调优至少 `--repeat 2`，且结论必须超出 spread。
 - **编排/并发收益尚未量化**：需要让两臂只差 `AGENT_ORCHESTRATOR_ENABLED`，
   用 `compare.py` 检查 Δ 是否超过噪声带。
 - 具体后续项见 [HARNESS.md §14](../../docs/HARNESS.md) 与
