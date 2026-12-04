@@ -421,7 +421,7 @@ class StaticTransport:
 
     async def close(self) -> None:
         """关闭是 no-op。"""
-        return None
+        return
 
     def is_encrypted(self) -> bool:
         """测试传输恒为未加密。"""

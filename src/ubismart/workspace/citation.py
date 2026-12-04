@@ -63,6 +63,50 @@ def _evidence_tokens(snippet: str) -> set[str]:
     return tokens
 
 
+_FileFacts = tuple[bool, int, set[int], set[str]]
+
+
+def _facts_from_text(text: str) -> _FileFacts:
+    """把正文压成“大文件标记 / 行数 / 非空行 / 代码词元”。"""
+    lines = text.splitlines()
+    nonblank = {
+        index + 1 for index, item in enumerate(lines) if item.strip()
+    }
+    return False, len(lines), nonblank, _text_tokens(text)
+
+
+def _load_facts(
+    fs: Any,
+    lexical: str,
+    info: Any,
+    cache: dict[str, _FileFacts],
+) -> _FileFacts | None:
+    """读取或复用缓存的文件校验事实；读取失败返回 None。"""
+    cached = cache.get(lexical)
+    if cached is not None:
+        return cached
+    if int(getattr(info, "size", 0) or 0) > MAX_CITE_BYTES:
+        facts: _FileFacts = (True, 0, set(), set())
+        cache[lexical] = facts
+        return facts
+    try:
+        text = fs.read_text(lexical, max_bytes=MAX_CITE_BYTES)
+    except SandboxFsTooLarge:
+        facts = (True, 0, set(), set())
+        cache[lexical] = facts
+        return facts
+    except (SandboxFsError, SandboxPathError):
+        return None
+    facts = _facts_from_text(text)
+    # 大文件只缓存压缩后的行号/词元，过大的正文干脆不缓存，避免校验本身
+    # 把几十 MB 文本留在内存里。
+    if len(text) <= _CACHE_TEXT_BYTES:
+        if len(cache) >= _CACHE_LIMIT:
+            cache.clear()
+        cache[lexical] = facts
+    return facts
+
+
 def make_citation_validator(fs: Any) -> CitationValidator:
     """基于只读文件系统构造引用校验器。
 
@@ -73,7 +117,7 @@ def make_citation_validator(fs: Any) -> CitationValidator:
     返回:
         `(path, line, snippet="") -> bool`；任何探测/读取失败都按无效引用处理。
     """
-    cache: dict[str, tuple[str | None, bool]] = {}
+    cache: dict[str, _FileFacts] = {}
 
     def validate(path: str, line: int, snippet: str = "") -> bool:
         """校验一条引用是否可信；`snippet` 为 note 或结论原文。"""
@@ -90,47 +134,16 @@ def make_citation_validator(fs: Any) -> CitationValidator:
         if number < 1:
             # line=0 表示“未定位”，只能算路径级线索，不能算已验证的行引用。
             return False
-        if lexical in cache:
-            too_large, line_count, nonblank, file_tokens = cache[lexical]
-        elif int(getattr(info, "size", 0) or 0) > MAX_CITE_BYTES:
-            too_large, line_count, nonblank, file_tokens = (
-                True, 0, set(), set()
-            )
-            cache[lexical] = (too_large, line_count, nonblank, file_tokens)
-        else:
-            try:
-                text = fs.read_text(lexical, max_bytes=MAX_CITE_BYTES)
-            except SandboxFsTooLarge:
-                too_large, line_count, nonblank, file_tokens = (
-                    True, 0, set(), set()
-                )
-                cache[lexical] = (too_large, line_count, nonblank, file_tokens)
-            except (SandboxFsError, SandboxPathError):
-                return False
-            else:
-                too_large = False
-                lines = text.splitlines()
-                line_count = len(lines)
-                nonblank = {
-                    index + 1 for index, item in enumerate(lines) if item.strip()
-                }
-                file_tokens = _text_tokens(text)
-                # 大文件只缓存压缩后的行号/词元，且过大的正文干脆不缓存，
-                # 避免校验本身把几十 MB 文本留在内存里。
-                if len(text) <= _CACHE_TEXT_BYTES:
-                    if len(cache) >= _CACHE_LIMIT:
-                        cache.clear()
-                    cache[lexical] = (
-                        too_large, line_count, nonblank, file_tokens
-                    )
+        facts = _load_facts(fs, lexical, info, cache)
+        if facts is None:
+            return False
+        too_large, line_count, nonblank, file_tokens = facts
         if too_large:
             # 大文件不整读；行号范围无法廉价验证，只保留“非负”这一层。
             return True
         if number > line_count or number not in nonblank:
             return False
         evidence = _evidence_tokens(snippet)
-        if evidence and not (evidence & file_tokens):
-            return False
-        return True
+        return not evidence or bool(evidence & file_tokens)
 
     return validate

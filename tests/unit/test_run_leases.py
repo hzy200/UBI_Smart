@@ -195,12 +195,16 @@ def test_lease_heartbeat_renews_independently() -> None:
     fake = _CountingRenew()
 
     async def scenario() -> tuple[int, int]:
-        """启动心跳、等待若干周期后停止，返回运行中与停止后的续租次数。"""
+        """启动心跳、等到至少两次续租后停止，返回运行中与停止后的次数。"""
         heartbeat = LeaseHeartbeat(
             fake, "alice:t1", "lease-1", ttl_s=3, interval_s=0.02
         )
         await heartbeat.start()
-        await asyncio.sleep(0.2)
+        # 固定 sleep 在满载 CI 上可能竞争不过事件循环；轮询到至少两次续租。
+        for _ in range(100):
+            if fake.calls >= 2:
+                break
+            await asyncio.sleep(0.01)
         await heartbeat.stop()
         calls = fake.calls
         await asyncio.sleep(0.05)

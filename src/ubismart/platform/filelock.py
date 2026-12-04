@@ -133,7 +133,7 @@ class NullLock(AbstractContextManager["NullLock"]):
 
     def __exit__(self, *exc_info: Any) -> None:
         """无锁占位：不做任何清理。"""
-        return None
+        return
 
 
 def lock_path_for(path: str | Path) -> Path:

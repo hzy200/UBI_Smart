@@ -738,5 +738,5 @@ class HttpAgentClient:
         )
 
     async def aclose(self) -> None:
-        """无持久连接可关，保持接口一致性；恒返回 `None`。"""
-        return None
+        """无持久连接可关，保持接口一致性。"""
+        return

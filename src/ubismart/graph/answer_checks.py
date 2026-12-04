@@ -45,25 +45,23 @@ def _request_text(state: dict[str, Any]) -> str:
     return last_human_text(state.get("messages") or [])
 
 
-def evidence_excerpt(state: dict[str, Any], limit: int = 6_000) -> str:
-    """抽取核对用的上下文：用户请求 + 当前计划 + 工具/交接证据。
-
-    用户请求与计划**始终保留**（核对需要判断相关性），只对工具证据做尾部
-    截断；总长度受 `limit` 限制，避免再付一次长上下文。只用于核对，不进入
-    用户可见答复。
-    """
-    header_parts: list[str] = []
+def _evidence_header(state: dict[str, Any]) -> str:
+    """用户请求 + 当前计划；核对时始终保留。"""
+    parts: list[str] = []
     request = _request_text(state).strip()
     if request:
-        header_parts.append("用户请求：\n" + request[:1_500])
+        parts.append("用户请求：\n" + request[:1_500])
     plan = [str(step) for step in (state.get("plan") or []) if str(step).strip()]
     if plan:
         listed = "\n".join(
             f"{index + 1}. {step}" for index, step in enumerate(plan)
         )
-        header_parts.append("当前计划：\n" + listed[:1_500])
-    header = "\n\n".join(header_parts)
+        parts.append("当前计划：\n" + listed[:1_500])
+    return "\n\n".join(parts)
 
+
+def _evidence_body(state: dict[str, Any]) -> str:
+    """工具结果、handoff 与 worker 摘要，按出现顺序拼接。"""
     chunks: list[str] = []
     for message in state.get("messages") or []:
         if getattr(message, "type", "") != "tool":
@@ -77,8 +75,18 @@ def evidence_excerpt(state: dict[str, Any], limit: int = 6_000) -> str:
     worker_brief = str(state.get("worker_brief") or "").strip()
     if worker_brief:
         chunks.append(worker_brief)
-    body = "\n\n".join(chunks).strip()
+    return "\n\n".join(chunks).strip()
 
+
+def evidence_excerpt(state: dict[str, Any], limit: int = 6_000) -> str:
+    """抽取核对用的上下文：用户请求 + 当前计划 + 工具/交接证据。
+
+    用户请求与计划**始终保留**（核对需要判断相关性），只对工具证据做尾部
+    截断；总长度受 `limit` 限制，避免再付一次长上下文。只用于核对，不进入
+    用户可见答复。
+    """
+    header = _evidence_header(state)
+    body = _evidence_body(state)
     if not header:
         return body[-limit:] if len(body) > limit else body
     if len(header) >= limit:
