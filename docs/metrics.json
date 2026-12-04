@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "tests": 3964,
+  "tests": 4077,
   "coverage": {
-    "statements": 51973,
-    "missing": 8285,
-    "percent": 84.06,
+    "statements": 53182,
+    "missing": 8412,
+    "percent": 84.18,
     "modules": {
       "control/accounts.py": 87.25,
       "control/approvals.py": 98.25,
       "control/credentials.py": 95.83,
-      "control/mfa.py": 92.93,
+      "control/mfa.py": 92.96,
       "control/oidc.py": 99.18,
       "control/store/__init__.py": 100.0,
       "control/store/audit.py": 81.13,
@@ -24,7 +24,7 @@
       "control/store/usage_reserve.py": 90.52,
       "execution/service.py": 92.01,
       "graph/nodes/approve.py": 100.0,
-      "host_broker/consent.py": 96.89,
+      "host_broker/consent.py": 96.91,
       "orchestrator/scheduler_budget.py": 92.96,
       "orchestrator/scheduler_dispatch.py": 89.8,
       "orchestrator/scheduler_exec.py": 83.93,
@@ -33,8 +33,8 @@
       "sandbox/fs.py": 95.4,
       "sandbox/fs_scripts.py": 95.83,
       "sandbox/pathguard.py": 100.0,
-      "sandbox/policy.py": 92.71,
-      "sandbox/snapshots.py": 76.43,
+      "sandbox/policy.py": 92.73,
+      "sandbox/snapshots.py": 76.79,
       "servers/agent_server_routes/workspace_import.py": 88.71,
       "tools/code_intel.py": 98.86,
       "tools/files.py": 88.91,
@@ -59,7 +59,7 @@
       "floor": 94.8
     },
     "control/mfa.py": {
-      "actual": 92.93,
+      "actual": 92.96,
       "floor": 91.8
     },
     "control/oidc.py": {
@@ -119,7 +119,7 @@
       "floor": 99.0
     },
     "host_broker/consent.py": {
-      "actual": 96.89,
+      "actual": 96.91,
       "floor": 95.9
     },
     "orchestrator/scheduler_budget.py": {
@@ -155,11 +155,11 @@
       "floor": 99.0
     },
     "sandbox/policy.py": {
-      "actual": 92.71,
+      "actual": 92.73,
       "floor": 91.0
     },
     "sandbox/snapshots.py": {
-      "actual": 76.43,
+      "actual": 76.79,
       "floor": 75.8
     },
     "servers/agent_server_routes/workspace_import.py": {

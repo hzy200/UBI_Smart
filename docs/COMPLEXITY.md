@@ -27,7 +27,7 @@ note: |
 | 源文件 | **414** |
 | 源码行数 | **128,605** |
 | 函数/方法 | **4,566** |
-| 测试文件 / 行数 | **395 / 102,341** |
+| 测试文件 / 行数 | **395 / 102,360** |
 | 测试:源码 | **0.8 : 1** |
 | 快反馈用例 | 见 [METRICS.md](METRICS.md)（`pytest -m "not wsl and not wsl_env and not llm"`） |
 | 覆盖率 | 见 [COVERAGE.md](COVERAGE.md)（CI 生成快照） |

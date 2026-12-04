@@ -123,8 +123,13 @@ def test_persistent_session_is_retried_after_cooldown(monkeypatch) -> None:
     assert first.stdout == "oneshot"
     assert sandbox._session_disabled is True
 
-    time.sleep(0.06)
-    second = sandbox.run("true")
+    # 固定 sleep 在满载 CI 上可能还没跨过冷却点；轮询到会话恢复。
+    second = first
+    for _ in range(20):
+        second = sandbox.run("true")
+        if second.stdout == "session":
+            break
+        time.sleep(0.02)
 
     assert second.stdout == "session"
     assert sandbox._session_disabled is False

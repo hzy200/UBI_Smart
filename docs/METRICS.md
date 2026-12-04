@@ -20,10 +20,10 @@ review_cadence: 由 CI 覆盖率任务生成；不要手改
 
 | 指标 | 值 |
 | --- | --- |
-| 快反馈用例 | **3,964** |
-| 覆盖率 | **84.06%** |
-| 总语句 | **51,973** |
-| 未覆盖 | **8,285** |
+| 快反馈用例 | **4,077** |
+| 覆盖率 | **84.18%** |
+| 总语句 | **53,182** |
+| 未覆盖 | **8,412** |
 | 承重模块目标 | **85%** |
 
 ## 承重模块
@@ -33,7 +33,7 @@ review_cadence: 由 CI 覆盖率任务生成；不要手改
 | `control/accounts.py` | 87.2% | 87.1% | 85% |
 | `control/approvals.py` | 98.2% | 96.8% | 85% |
 | `control/credentials.py` | 95.8% | 94.8% | 85% |
-| `control/mfa.py` | 92.9% | 91.8% | 85% |
+| `control/mfa.py` | 93.0% | 91.8% | 85% |
 | `control/oidc.py` | 99.2% | 98.2% | 85% |
 | `control/store/__init__.py` | 100.0% | 99.0% | 85% |
 | `control/store/audit.py` | 81.1% | 80.0% | 85% |
@@ -58,7 +58,7 @@ review_cadence: 由 CI 覆盖率任务生成；不要手改
 | `sandbox/fs_scripts.py` | 95.8% | 94.8% | 85% |
 | `sandbox/pathguard.py` | 100.0% | 99.0% | 85% |
 | `sandbox/policy.py` | 92.7% | 91.0% | 85% |
-| `sandbox/snapshots.py` | 76.4% | 75.8% | 85% |
+| `sandbox/snapshots.py` | 76.8% | 75.8% | 85% |
 | `servers/agent_server_routes/workspace_import.py` | 88.7% | 87.1% | 85% |
 | `tools/code_intel.py` | 98.9% | 97.9% | 85% |
 | `tools/files.py` | 88.9% | 88.3% | 85% |

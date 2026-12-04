@@ -493,7 +493,13 @@ def test_pdf_javascript_is_not_executed(tmp_path: Path) -> None:
     path = tmp_path / "js.pdf"
     writer = PdfWriter()
     writer.add_blank_page(width=200, height=200)
-    writer.add_js("app.alert('should not run');")
+    # pypdf 7 移除了 add_js；6.15 还没有 add_open_action，按能力分支。
+    if hasattr(writer, "add_open_action"):
+        from pypdf.actions import JavaScript
+
+        writer.add_open_action(JavaScript("app.alert('should not run');"))
+    else:
+        writer.add_js("app.alert('should not run');")
     with path.open("wb") as handle:
         writer.write(handle)
     model = parse_document(str(path), path.read_bytes(), limits=DocumentLimits())

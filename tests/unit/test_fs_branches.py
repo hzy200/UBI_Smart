@@ -204,6 +204,7 @@ def _local_write_many(root: str):
 
 def test_write_many_rolls_back_replaced_files_when_later_replace_fails(
     tmp_path,
+    monkeypatch,
 ) -> None:
     """第二个目标提交失败时，第一个目标必须恢复原文，不能留下半批。"""
     first = tmp_path / "a.txt"
@@ -211,6 +212,13 @@ def test_write_many_rolls_back_replaced_files_when_later_replace_fails(
     blocked = tmp_path / "blocked"
     blocked.mkdir()
 
+    # 本用例在本机解释器里执行内嵌脚本；路径归一化会把 Windows 路径转成
+    # /mnt/<drive>，与脚本的 root 不一致。测试目标是回滚语义，不是路径转换，
+    # 因此这里保持原生路径，跨平台一致。
+    monkeypatch.setattr(
+        "ubismart.sandbox.fs.ensure_inside",
+        lambda path, root, cwd="/": str(path),
+    )
     fs = SandboxFs(  # type: ignore[arg-type]
         _FakeSandbox(_local_write_many(str(tmp_path))), str(tmp_path)
     )
