@@ -4,7 +4,7 @@ doc_id: data-safety
 title: 数据保留与删除禁令
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-07
+last_reviewed: 2026-11-20
 review_cadence: 任何删除/清理/迁移/备份策略变动时
 ---
 
@@ -33,10 +33,16 @@ review_cadence: 任何删除/清理/迁移/备份策略变动时
 都必须先向用户明确说明影响并获得确认。包括但不限于：
 
 - 控制面：`control_sessions`、`control_runs`、`control_audit_index`、
-  用量/配额、通知、分享、工作区与 revision 元数据、API token、Webhook；
-- 执行面：工作区文件、Git 对象、上传附件、快照；
+  用量/配额、通知、分享、工作区与 revision 元数据、API token、Webhook、
+  技能包版本与审批记录（`control_skills` / `control_skill_versions`）；
+- 执行面：工作区文件、Git 对象、上传附件、快照、`AGENT_SKILLS_REPO`
+  下的不可变技能版本目录；
 - 记忆与资料库：`memory/`、`library/` 下的正文、chunk、向量；
 - 审计：`.agent/audit/`、JSONL 哈希链。
+
+技能包只做 tombstone：`control_skills.status=deleted` 且从 `index.json`
+移除，但版本目录、哈希与审批记录保留。物理清理仅允许维护工具
+dry-run + `--confirm`，且必须同时备份 MySQL 元数据与该仓库卷。
 
 **没有任何用户提示时，不得执行删除。** 测试与自动化任务同样适用。
 

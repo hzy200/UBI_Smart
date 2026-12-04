@@ -11,11 +11,14 @@ from ubismart.knowledge.polyglot import extract_symbols
 
 
 class _FakeFs:
+    """模拟 SandboxFs 的计数与源码收集并记录调用。"""
     def __init__(self, sandbox: Any, root: str) -> None:
+        """初始化调用记录与各语言文件计数。"""
         self.calls: list[dict[str, Any]] = []
         self.counts = {"python": 8, "web": 4, "go": 2}
 
     def count_files(self, groups, *, exclude_dirs=()):  # noqa: ANN001
+        """返回预设的语言文件计数。"""
         return dict(self.counts)
 
     def collect_sources(
@@ -27,6 +30,7 @@ class _FakeFs:
         max_file_bytes=1_000_000,
         max_total_bytes=32_000_000,
     ):  # noqa: ANN001
+        """记录后缀与上限，并返回一份伪源码。"""
         self.calls.append(
             {"suffixes": tuple(suffixes), "max_files": max_files}
         )
@@ -35,6 +39,7 @@ class _FakeFs:
 
 
 def test_collect_arch_sources_allocates_per_language(monkeypatch) -> None:
+    """按语言分配采样预算且不超过总上限，并统计语言计数。"""
     fake = _FakeFs(object(), "/ws")
     monkeypatch.setattr(polyglot, "SandboxFs", lambda s, r: fake)
     settings = Settings(
@@ -55,6 +60,7 @@ def test_collect_arch_sources_allocates_per_language(monkeypatch) -> None:
 
 
 def test_extract_symbols_per_language() -> None:
+    """TS、Go、Rust、Java 的轻量符号提取结果正确。"""
     assert "def hello" in extract_symbols(
         "a.ts", "export async function hello() {}"
     )
@@ -71,6 +77,7 @@ def test_extract_symbols_per_language() -> None:
 
 
 def test_build_arch_index_includes_non_python_symbols_and_languages() -> None:
+    """架构索引包含非 Python 符号与语言统计。"""
     arch = build_arch_index(
         {
             "pkg/core.py": "def run():\n    return 1\n",

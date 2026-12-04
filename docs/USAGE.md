@@ -23,7 +23,7 @@ conda create -n agent python=3.11 -y
 conda activate agent
 pip install -e ".[dev,ui,web]"
 cp .env.example .env          # 填入 DEEPSEEK_API_KEY
-agent doctor                  # 期望全部通过，不需要 API Key
+agent doctor                  # 期望全部通过；缺 API Key 只记 WARN
 agent sandbox-init
 agent run -C <任意目录> "这个项目是做什么的？只做分析，不要改任何文件。"
 ```
@@ -88,15 +88,17 @@ agent --help
 ### 首次运行
 
 ```bash
-agent init                        # 或 cp .env.example .env
-agent doctor                      # 环境自检（不需要 API Key）
+agent init                        # 或 cp .env.example .env；--dry-run 只预览
+agent doctor                      # 环境自检（缺 API Key 只是 WARN）
 agent sandbox-init                # 创建沙箱工作区
 agent repl                        # 带工具的交互式多轮会话
 agent --install-completion        # shell 补全
 ```
 
-`doctor` 检查：Python、依赖、API Key、WSL 发行版、沙箱用户是否非 root、
-工作区、检索后端（ripgrep/grep）、shell 隔离后端（off/bwrap）。
+`doctor` 检查：Python、依赖、API Key（缺失记为 WARN，不影响退出码）、
+WSL 发行版、沙箱用户是否非 root、工作区、检索后端（ripgrep/grep）、
+shell 隔离后端（off/bwrap）。非 `local` profile 若没有落到 bwrap + 禁网
+会直接 FAIL。
 
 前置条件、依赖版本快照与复现见 [ENVIRONMENT.md](ENVIRONMENT.md)。
 
@@ -333,11 +335,11 @@ L2/L3 默认停下来问；非交互环境（管道、CI）一律按拒绝处理
 
 | 命令 | 作用 |
 |---|---|
-| `agent init` | 从 `.env.example` 创建 `.env`；`--force` 覆盖 |
+| `agent init` | 从 `.env.example` 创建 `.env`；`--force` 覆盖，`--dry-run` 只预览 |
 | `agent doctor` | 环境自检 |
 | `agent sandbox-init` | 创建并校验沙箱工作区 |
 | `agent chat` | 纯流式对话（无工具） |
-| `agent run <指令>` | 跑一轮任务；`-C`、`--write`、`-y`、`--thread-id`、`--plan-only` |
+| `agent run <指令>` | 跑一轮任务；`-C`、`--write`、`-y`、`--thread-id`、`--plan-only`、`--scenario`、`--workflow` |
 | `agent repl` | 带工具的交互式多轮会话 |
 | `agent resume --thread-id <id>` | 恢复审批/steering 挂起 |
 | `agent steer --thread-id <id> <action>` | 注入 `pause/cancel/abort/rollback/add/replan/patch` |
@@ -399,6 +401,23 @@ agent gui --workspace D:\proj
 ```bash
 agent run -C "D:\proj" "这个项目的命令安全策略分几级？每一级怎么判定？"
 agent run "解释 orchestrator 的调度流程" --plan-only
+agent run --scenario enterprise --workflow orchestrated "把两个服务的接口迁移做完"
+agent run --scenario script "写个脚本转换 CSV"   # 强制轻量路径
+```
+
+网络实验必须显式配置，且只放行指定 CIDR：
+
+```bash
+AGENT_NET_PROFILE=lab AGENT_NET_ALLOW_CIDRS=10.0.0.0/24 \
+AGENT_NET_ALLOW_PORTS=53,80,443 \
+agent run --scenario network_lab --write "在 10.0.0.5 上做连通性实验"
+```
+
+最终答复的可选语义核对（默认关闭）：
+
+```bash
+AGENT_ANSWER_JUDGE_ENABLED=true agent run "..."
+AGENT_ANSWER_STRICT_GROUNDING=true agent run "..."   # 无证据引用时重写一次
 ```
 
 ### 改代码并验证

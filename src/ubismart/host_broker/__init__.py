@@ -2,6 +2,14 @@
 
 Phase 1 只包含可直接测试的基础件；协议、生命周期与能力分发在后续迭代加入。
 本包不导入 `tools/`、`sandbox/`、`graph/` 或 `runtime.py`。
+
+A2L 是客户端执行域（架构分层里的 A2L，不是命令分级 L4）：绑定客户端生命
+周期，只主动外连 A3、不开入站端口，持有 host 工作区、本地 grant/ZX 与
+本地审计。安全口径以 `docs/THREAT_MODEL.md` 的 T4 与 `docs/HOST_BROKER.md`
+为准——它**不是** T2，Windows host 后端与 bwrap 不等价。
+
+`__all__` 汇总了对外公开的协议帧、客户端/接入端、生命周期、同意、
+op_journal、typed ops 与设备台账等入口，便于上层按需引用。
 """
 
 from ubismart.host_broker.acceptor import (

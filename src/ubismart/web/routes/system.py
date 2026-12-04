@@ -1,4 +1,8 @@
-"""系统/能力路由：healthz、health、workspace、capabilities。"""
+"""系统/能力路由：healthz、readyz、metrics、health、workspace、capabilities。
+
+分工：`/healthz` 说“进程活着”，`/readyz` 说“能干活”，`/api/health` 是认证
+后的配置自检。探针与指标都不得回显提示词、路径、线程 id、密钥或连接串。
+"""
 
 from __future__ import annotations
 
@@ -35,6 +39,13 @@ _LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class SystemDeps:
+    """系统路由依赖。
+
+    `tenants`/`tenant` 解析租户，`tenant_store`/`provider_rows` 用于诊断
+    Provider 配置（只报 `has_key`，不返回明文）。`csp_rate_limit` 对匿名
+    CSP 上报按来源 IP 限流。
+    """
+
     settings: Settings
     tenants: Any
     tenant: Callable[[AuthUser], WebTenant]
@@ -49,7 +60,12 @@ class SystemDeps:
 
 
 def _readyz(app: FastAPI) -> Any:
-    """`/readyz` 的实现：库真的能查才算就绪。"""
+    """`/readyz` 的实现：库真的能查才算就绪。
+
+    就绪条件：控制面库 `ok`/`disabled`，且 A3 状态 `ok`/`in_process`/`unknown`。
+    多实例时额外报 `event_transport`/`rate_limit`/`credentials`/`shared_state`，
+    只报后端类型，不暴露连接串或密钥。
+    """
     db_state = str(
         getattr(app.state, "control_db_status", {"state": "disabled"}).get(
             "state", "disabled"
@@ -80,6 +96,14 @@ def _readyz(app: FastAPI) -> Any:
                     else str(value)
                 )
 
+    reconciliation = getattr(app.state, "control_reconciliation", None)
+    if isinstance(reconciliation, dict) and reconciliation:
+        # 启动对账的清理量与仍卡在 running 的幂等键数；便于值班直接看到。
+        checks["reconcile"] = ",".join(
+            f"{key}={value}"
+            for key, value in sorted(reconciliation.items())
+        )
+
     store = getattr(app.state, "control_store", None)
     if store is not None:
         # 握手只在启动时做一次；探针再问一次库，才能发现"启动后挂了"。
@@ -103,7 +127,11 @@ def _readyz(app: FastAPI) -> Any:
 
 
 def _metrics(deps: SystemDeps, request: Request) -> PlainTextResponse:
-    """`/metrics` 的实现：先认证，再刷新需要现算的 gauge。"""
+    """`/metrics` 的实现：先认证，再刷新需要现算的 gauge。
+
+    配置 `metrics_token` 时用独立 Bearer token（`hmac.compare_digest` 常量
+    时间比较），否则复用普通 Web 认证；指标刷新失败不阻断抓取。
+    """
     from ubismart.platform.observability import render, set_gauge
 
     token = str(deps.settings.metrics_token or "")
@@ -138,6 +166,7 @@ def _metrics(deps: SystemDeps, request: Request) -> PlainTextResponse:
 
 
 def _clip(value: Any, limit: int) -> str:
+    """把任意值转字符串并截断，避免上报字段无界。"""
     return str(value or "")[:limit]
 
 
@@ -154,6 +183,7 @@ def _safe_url(value: Any) -> str:
 
 
 def _csp_body(body: Any) -> dict[str, Any] | None:
+    """从两种 CSP 上报格式（csp-report 与 report-to 的 csp-violation）取正文。"""
     if isinstance(body, dict) and isinstance(body.get("csp-report"), dict):
         return body["csp-report"]
     if isinstance(body, dict) and body.get("type") == "csp-violation":
@@ -172,6 +202,7 @@ def _csp_body(body: Any) -> dict[str, Any] | None:
 
 
 def _csp_record(report: dict[str, Any]) -> dict[str, Any]:
+    """把浏览器 CSP 报告整理成有界记录；URL 去掉 query/fragment 再落盘。"""
     directive = _clip(
         report.get("effective-directive")
         or report.get("violated-directive"),
@@ -209,6 +240,8 @@ def _csp_record(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _register_client_errors(app: FastAPI, deps: SystemDeps) -> None:
+    """注册 `/api/client-errors` 前端错误/CSP 上报端点。"""
+
     @app.post("/api/client-errors")
     async def client_errors(request: Request) -> dict:
         """前端错误摘要 + 浏览器 CSP 违规上报。
@@ -270,6 +303,8 @@ def _register_client_errors(app: FastAPI, deps: SystemDeps) -> None:
         return {"ok": True}
 
 def _register_healthz(app: FastAPI, deps: SystemDeps) -> None:
+    """注册公开存活探针 `/healthz`。"""
+
     @app.get("/healthz")
     async def healthz() -> dict:
         """公开存活探针：不暴露模型、Key、工作区等配置。"""
@@ -289,6 +324,8 @@ def _register_healthz(app: FastAPI, deps: SystemDeps) -> None:
         }
 
 def _register_readyz(app: FastAPI, deps: SystemDeps) -> None:
+    """注册就绪探针 `/readyz`。"""
+
     @app.get("/readyz")
     async def readyz() -> Any:
         """就绪探针：控制面库或 A3 不可用时返回 503。
@@ -299,6 +336,8 @@ def _register_readyz(app: FastAPI, deps: SystemDeps) -> None:
         return _readyz(app)
 
 def _register_metrics(app: FastAPI, deps: SystemDeps) -> None:
+    """注册 Prometheus `/metrics` 端点。"""
+
     @app.get("/metrics")
     async def metrics(request: Request) -> PlainTextResponse:
         """Prometheus 文本导出。
@@ -309,6 +348,8 @@ def _register_metrics(app: FastAPI, deps: SystemDeps) -> None:
         return _metrics(deps, request)
 
 def _register_health(app: FastAPI, deps: SystemDeps) -> None:
+    """注册认证后的 `/api/health` 配置自检端点。"""
+
     @app.get("/api/health")
     async def health(user: UserDep) -> dict:
         """认证后的联通测试：不调用模型，只报配置是否齐备。"""
@@ -353,17 +394,23 @@ def _register_health(app: FastAPI, deps: SystemDeps) -> None:
         return payload
 
 def _register_workspace(app: FastAPI, deps: SystemDeps) -> None:
+    """注册 `/api/workspace` 当前用户默认工作区端点。"""
+
     @app.get("/api/workspace")
     async def workspace(user: UserDep) -> dict:
+        """返回当前认证用户的默认工作区路径（租户隔离后的视图）。"""
         tenant = deps.tenant(user)
         return {"user": user.name, "workspace": tenant.workspace}
 
 def _register_capabilities(app: FastAPI, deps: SystemDeps) -> None:
+    """注册 `/api/capabilities` 能力握手端点。"""
+
     @app.get("/api/capabilities")
     async def capabilities(
         user: UserDep,
         thread_id: str = "",
     ) -> dict:
+        """返回前端的运行时能力与开关；传 `thread_id` 时按会话细化。"""
         tenant = deps.tenant(user)
         config = None
         if thread_id:
@@ -394,6 +441,7 @@ def _register_capabilities(app: FastAPI, deps: SystemDeps) -> None:
 
 
 def register_system_routes(app: FastAPI, deps: SystemDeps) -> None:
+    """注册全部系统/能力/探针路由。"""
     _register_client_errors(app, deps)
     _register_healthz(app, deps)
     _register_readyz(app, deps)

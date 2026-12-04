@@ -17,16 +17,21 @@ from ubismart.llm.context import ContextBudget
 
 
 class _LLM:
+    """按给定顺序回放响应并计数调用次数的假模型。"""
+
     def __init__(self, responses: list[AIMessage]) -> None:
+        """保存待回放响应并初始化调用计数。"""
         self.responses = list(responses)
         self.calls = 0
 
     async def ainvoke(self, messages: Any, config: Any = None) -> AIMessage:
+        """按顺序弹出一条响应并递增调用计数。"""
         self.calls += 1
         return self.responses.pop(0)
 
 
 def _tool_call(index: int) -> AIMessage:
+    """构造一次 file_read 工具调用的 AI 消息。"""
     return AIMessage(
         content="",
         tool_calls=[
@@ -40,6 +45,7 @@ def _tool_call(index: int) -> AIMessage:
 
 
 def test_tool_loop_trimming_preserves_messages_and_pairing() -> None:
+    """上下文预算紧张时只截断内容，仍保留全部消息与 tool_call 配对。"""
     llm = _LLM(
         [
             _tool_call(1),
@@ -60,6 +66,7 @@ def test_tool_loop_trimming_preserves_messages_and_pairing() -> None:
         round_index: int,
         index: int,
     ) -> ToolOutcome:
+        """返回超长成功结果，触发上下文裁剪。"""
         return ToolOutcome(content="x" * 5_000, ok=True, duration_ms=1)
 
     result = asyncio.run(

@@ -10,7 +10,11 @@ import difflib
 
 
 def unified_diff(old: str, new: str, display_path: str, context: int = 3) -> str:
-    """生成 unified diff；内容相同返回空串。"""
+    """生成 unified diff；内容相同返回空串。
+
+    路径前缀用 ``a/``、``b/`` 与 git 保持一致，``context`` 控制上下文行数。
+    文件工具、快照回滚与前端共用这一份实现，避免换行处理与统计口径分叉。
+    """
     if old == new:
         return ""
     return "".join(

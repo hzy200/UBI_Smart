@@ -13,6 +13,13 @@ from ubismart.config import Settings
 
 @dataclass(frozen=True)
 class IdentityStores:
+    """RFC-0004 身份/审批后端集合；未启用的项为 None。
+
+    所有字段都可为 None，路由层据此判断对应功能是否可用（例如 OIDC 关闭时
+    `oidc_client` 为 None，登录页不显示 OIDC 入口）。启用却缺前置条件会在
+    `build_identity_stores` 中直接失败，而不是留 None 静默不生效。
+    """
+
     oidc_client: Any = None
     oidc_states: Any = None
     mfa_store: Any = None

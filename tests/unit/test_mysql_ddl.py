@@ -19,6 +19,7 @@ from ubismart.control.migrate import alembic_config  # noqa: E402
 
 
 def _mysql_sql() -> str:
+    """以 MySQL 方言离线生成到 head 的迁移 SQL，供方言断言检查。"""
     config = alembic_config(
         "mysql+pymysql://user:pass@127.0.0.1:3306/coding_agent_test"
     )
@@ -29,6 +30,7 @@ def _mysql_sql() -> str:
 
 
 def test_mysql_ddl_contains_all_tables() -> None:
+    """离线升级脚本应建出全部控制面表，且避开 MySQL 不支持的方言。"""
     sql = _mysql_sql().upper()
     for table in (
         "CONTROL_SESSIONS",
@@ -55,5 +57,6 @@ def test_mysql_ddl_contains_all_tables() -> None:
 
 
 def test_mysql_ddl_has_incremental_columns() -> None:
+    """增量迁移以 ALTER TABLE 形式补列，旧库可直接升级。"""
     sql = _mysql_sql().upper()
     assert "ALTER TABLE CONTROL_SESSIONS ADD COLUMN WORKSPACE_ID" in sql

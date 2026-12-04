@@ -14,8 +14,9 @@
 
 ## 禁区
 
-- 子智能体**只绑定 `EXPLORE_TOOL_NAMES`**（`file_read` / `search_code` / `find_files`）；
-  构造时与运行时各校验一次，绝不接受白名单外的工具名。
+- 子智能体**只绑定 `EXPLORE_TOOL_NAMES`**（`file_read` / `search_code` /
+  `find_files` / `skill_read` 等只读工具）；构造时与运行时各校验一次，
+  绝不接受白名单外的工具名。
 - 工具输出**不进入主 `messages`**，只回灌压缩摘要；不要把 transcript 顺手写回主历史。
 - 委派预算由 `delegation_policy` 决定（小仓库 0 次，大仓库按规模 2/4/6）；
   只有 `kind=explore` 的步骤允许委派，实现/验证步自己完成。

@@ -32,17 +32,23 @@ from ubismart.tools.artifacts import (
 
 
 class _FakeTool:
+    """可调用的假工具：记录每次入参，返回带 CallArtifact 的打包文本。"""
+
     def __init__(self, name: str, *, reply: str = "ok") -> None:
+        """保存工具名与回复内容并初始化调用记录。"""
         self.name = name
         self.reply = reply
         self.calls: list[dict[str, Any]] = []
 
     def invoke(self, args: dict[str, Any], config: Any = None) -> str:
+        """记录入参并返回带 CallArtifact 的打包文本。"""
         self.calls.append(dict(args))
         return pack(f"[{self.name}] {self.reply}", CallArtifact(tool=self.name, ok=True))
 
 
 class _Structured:
+    """假的结构化输出调用：返回带 usage 的原始消息与预置 parsed 报告。"""
+
     def __init__(
         self,
         report: ExploreReport | None = None,
@@ -51,6 +57,7 @@ class _Structured:
         input_tokens: int = 10,
         output_tokens: int = 5,
     ) -> None:
+        """保存预置报告、错误与 token 用量。"""
         self.report = report
         self.error = error
         self.input_tokens = input_tokens
@@ -58,9 +65,11 @@ class _Structured:
         self.calls = 0
 
     def with_retry(self, **_kwargs: Any) -> _Structured:
+        """返回自身以支持链式调用。"""
         return self
 
     async def ainvoke(self, messages: Any, config: Any = None) -> dict[str, Any]:
+        """返回带 usage 的原始消息与预置解析结果。"""
         self.calls += 1
         if self.error is not None:
             raise self.error
@@ -89,6 +98,7 @@ class _ScriptedLLM:
         report_error: Exception | None = None,
         usage: tuple[int, int] = (100, 20),
     ) -> None:
+        """保存响应队列、报告与用量并构建结构化桩。"""
         self.responses = list(responses)
         self.report = report or ExploreReport(summary="完成")
         self.report_error = report_error
@@ -98,14 +108,17 @@ class _ScriptedLLM:
         self.structured = _Structured(self.report, error=report_error)
 
     def bind_tools(self, tools: list[Any]) -> _ScriptedLLM:
+        """记录绑定工具并返回自身。"""
         self.bound = list(tools)
         return self
 
     def with_structured_output(self, schema: Any, **_kwargs: Any) -> _Structured:
+        """保存 schema 并返回结构化输出桩。"""
         self.schema = schema
         return self.structured
 
     async def ainvoke(self, messages: Any, config: Any = None) -> AIMessage:
+        """按队列返回下一条响应或抛出预置错误。"""
         self.seen.append(list(messages))
         if not self.responses:
             return AIMessage(content="收尾")
@@ -118,6 +131,7 @@ class _ScriptedLLM:
 
     @staticmethod
     def tool_call(name: str, args: dict[str, Any], call_id: str = "c1") -> AIMessage:
+        """构造带 usage 的单个工具调用消息。"""
         return AIMessage(
             content="",
             tool_calls=[{"name": name, "args": args, "id": call_id}],
@@ -130,16 +144,19 @@ class _ScriptedLLM:
 
 
 def _settings(**overrides: Any) -> Settings:
+    """构造测试用配置，默认开启 explore 并忽略 .env。"""
     return Settings(_env_file=None, **overrides)
 
 
 def _runner(llm: _ScriptedLLM, tools: list[Any], **overrides: Any):
+    """用脚本化 LLM 与给定工具构造 explore runner。"""
     return make_explore_runner(
         llm=llm, tools=tools, settings=_settings(explore_enabled=True, **overrides)
     )
 
 
 def _run(runner, **kwargs: Any):
+    """在事件循环里跑一次 runner，补齐默认的调用参数。"""
     return asyncio.run(
         runner(
             args=kwargs.pop("args"),
@@ -151,6 +168,7 @@ def _run(runner, **kwargs: Any):
 
 
 def test_returns_a_structured_report() -> None:
+    """正常路径产出 success 报告，聚合工具调用、发现与两轮 token。"""
     llm = _ScriptedLLM(
         [
             _ScriptedLLM.tool_call("file_read", {"path": "a.py", "reason": "看"}),
@@ -188,6 +206,7 @@ def test_returns_a_structured_report() -> None:
 
 
 def test_task_token_budget_stops_the_loop_and_skips_report_call() -> None:
+    """任务级 token 预算耗尽时立即收尾，且不再为空结果花一次报告调用。"""
     llm = _ScriptedLLM(
         [_ScriptedLLM.tool_call("file_read", {"path": "a.py", "reason": "看"})]
     )
@@ -204,6 +223,7 @@ def test_task_token_budget_stops_the_loop_and_skips_report_call() -> None:
 
 
 def test_repo_map_is_included_in_the_task_context() -> None:
+    """传入的 repo_map 会拼进子智能体的任务描述里。"""
     llm = _ScriptedLLM([AIMessage(content="完成")])
 
     _run(
@@ -216,6 +236,7 @@ def test_repo_map_is_included_in_the_task_context() -> None:
 
 
 def test_child_context_is_isolated() -> None:
+    """子智能体只收到系统提示与本次任务，不带父对话历史。"""
     llm = _ScriptedLLM([AIMessage(content="完成")])
     _run(_runner(llm, [_FakeTool("file_read")]), args={"goal": "看结构"})
 
@@ -230,6 +251,7 @@ def test_child_context_is_isolated() -> None:
 
 
 def test_non_whitelisted_tool_call_is_refused() -> None:
+    """子智能体侧没有写工具，越权调用被记成失败，整体降为 partial。"""
     llm = _ScriptedLLM(
         [
             _ScriptedLLM.tool_call("file_write", {"path": "a.py", "reason": "写"}),
@@ -246,6 +268,7 @@ def test_non_whitelisted_tool_call_is_refused() -> None:
 
 
 def test_stops_at_max_rounds_and_marks_partial() -> None:
+    """达到轮次上限即停止，不再要下一轮，结果标记为 partial。"""
     call = _ScriptedLLM.tool_call("file_read", {"path": "a.py", "reason": "看"})
     llm = _ScriptedLLM([call, call, call])
     artifact = _run(
@@ -259,7 +282,9 @@ def test_stops_at_max_rounds_and_marks_partial() -> None:
 
 
 def test_timeout_returns_a_failed_artifact() -> None:
+    """超时返回 failed 工件，标记 timed_out 且没有工具调用记录。"""
     async def _slow() -> AIMessage:
+        """故意拖延超过超时阈值的响应。"""
         await asyncio.sleep(2)
         return AIMessage(content="太慢了")
 
@@ -276,6 +301,7 @@ def test_timeout_returns_a_failed_artifact() -> None:
 
 
 def test_report_failure_falls_back_to_the_last_assistant_text() -> None:
+    """结构化报告失败时降级为 partial，摘要用最后一条助手文本兜底。"""
     llm = _ScriptedLLM(
         [AIMessage(content="兜底结论")],
         report_error=RuntimeError("report boom"),
@@ -288,6 +314,7 @@ def test_report_failure_falls_back_to_the_last_assistant_text() -> None:
 
 
 def test_review_runner_uses_the_review_prompt_and_role() -> None:
+    """审查 runner 用 review 提示与角色，且审查清单包含「所有读取方」检查项。"""
     llm = _ScriptedLLM(
         [AIMessage(content="审查完成")],
         report=ExploreReport(
@@ -316,6 +343,7 @@ def test_review_runner_uses_the_review_prompt_and_role() -> None:
 
 
 def test_runner_refuses_non_readonly_tools_at_construction() -> None:
+    """构造 runner 时就拒绝非只读工具，避免写能力混进子智能体。"""
     llm = _ScriptedLLM([])
     with pytest.raises(ValueError, match="只读白名单"):
         make_explore_runner(
@@ -326,6 +354,7 @@ def test_runner_refuses_non_readonly_tools_at_construction() -> None:
 
 
 def test_report_proposals_are_carried_to_the_artifact_with_a_cap() -> None:
+    """报告里的 proposed_tasks 转入工件，但数量截断在上限（此处 2 条）。"""
     llm = _ScriptedLLM(
         [],
         report=ExploreReport(
@@ -364,6 +393,7 @@ def test_cancelled_explore_skips_the_report_call() -> None:
 
 
 def test_citations_are_validated_and_invalid_ones_dropped() -> None:
+    """引用交给 validator 校验，无效引用被剔除并在 findings 留下提示。"""
     llm = _ScriptedLLM(
         [AIMessage(content="看完了")],
         report=ExploreReport(
@@ -376,8 +406,9 @@ def test_citations_are_validated_and_invalid_ones_dropped() -> None:
         ),
     )
 
-    def validator(path: str, line: int) -> bool:
-        return path == "a.py" and line >= 0
+    def validator(path: str, line: int, snippet: str = "") -> bool:
+        """只认可 a.py 且行号为正的引用。"""
+        return path == "a.py" and line >= 1
 
     runner = make_explore_runner(
         llm=llm,
@@ -392,12 +423,14 @@ def test_citations_are_validated_and_invalid_ones_dropped() -> None:
     assert any("引用校验未通过" in item for item in artifact.findings)
 
 
-def test_citation_backed_by_successful_read_skips_validator() -> None:
+def test_citation_with_line_is_validated_even_if_path_was_read() -> None:
+    """带行号的引用即使路径读过也要过 validator：读过不等于行号正确。"""
     probed: list[str] = []
 
-    def validator(path: str, line: int) -> bool:
+    def validator(path: str, line: int, snippet: str = "") -> bool:
+        """记录被探测的路径，只认可 a.py 的行号引用。"""
         probed.append(path)
-        return False
+        return path == "a.py" and line >= 1
 
     llm = _ScriptedLLM(
         [
@@ -423,13 +456,49 @@ def test_citation_backed_by_successful_read_skips_validator() -> None:
 
     artifact = _run(runner, args={"goal": "找入口"})
 
-    # a.py 有成功读取记录，不必探测；b.py 未知且校验失败被剔除。
-    assert probed == ["b.py"]
+    # a.py 虽然读过，但行号仍要校验；b.py 校验失败被剔除。
+    assert probed == ["a.py", "b.py"]
     assert [item["path"] for item in artifact.citations] == ["a.py"]
     assert artifact.status == "partial"
 
 
+def test_zero_line_citation_is_not_verified_even_if_path_was_read() -> None:
+    """line=0 表示未定位，即使路径读过也不能算“已验证”引用。"""
+    probed: list[str] = []
+
+    def validator(path: str, line: int, snippet: str = "") -> bool:
+        """理论上不会被调用；记录一下便于断言。"""
+        probed.append(path)
+        return True
+
+    llm = _ScriptedLLM(
+        [
+            _ScriptedLLM.tool_call(
+                "file_read", {"path": "a.py", "reason": "看"}
+            ),
+            AIMessage(content="看完了"),
+        ],
+        report=ExploreReport(
+            summary="完成",
+            citations=[Citation(path="a.py", line=0, note="没定位到行")],
+        ),
+    )
+    runner = make_explore_runner(
+        llm=llm,
+        tools=[_FakeTool("file_read")],
+        settings=_settings(explore_enabled=True),
+        citation_validator=validator,
+    )
+
+    artifact = _run(runner, args={"goal": "找入口"})
+
+    assert probed == []
+    assert artifact.citations == []
+    assert artifact.status == "partial"
+
+
 def test_citations_are_capped_at_twenty() -> None:
+    """引用数量上限为 20，超出的直接截断。"""
     citations = [
         Citation(path=f"f{index}.py", line=1, note="x") for index in range(30)
     ]
@@ -445,6 +514,7 @@ def test_citations_are_capped_at_twenty() -> None:
 
 
 def test_task_text_includes_acceptance_criteria() -> None:
+    """验收标准会拼进任务描述，让子智能体知道「做对」的判据。"""
     llm = _ScriptedLLM(
         [AIMessage(content="收尾")],
         report=ExploreReport(summary="完成"),
@@ -465,6 +535,7 @@ def test_task_text_includes_acceptance_criteria() -> None:
 
 
 def test_findings_without_evidence_are_downgraded() -> None:
+    """没有证据支撑的发现被标注为「待核实」，不能当作已验证结论。"""
     llm = _ScriptedLLM(
         [AIMessage(content="看完了")],
         report=ExploreReport(
@@ -479,6 +550,7 @@ def test_findings_without_evidence_are_downgraded() -> None:
 
 
 def test_subagent_result_marks_summary_only_without_citations() -> None:
+    """无引用的子智能体结果渲染时标注「仅摘要，需核对」。"""
     artifact = SubAgentArtifact(
         agent_id="explore:c1",
         parent_call_id="c1",
@@ -492,6 +564,7 @@ def test_subagent_result_marks_summary_only_without_citations() -> None:
 
 
 def test_subagent_result_marks_verified_with_citations() -> None:
+    """带引用时渲染「已验证」并显示引用条数。"""
     artifact = SubAgentArtifact(
         agent_id="explore:c1",
         parent_call_id="c1",
@@ -506,6 +579,7 @@ def test_subagent_result_marks_verified_with_citations() -> None:
 
 
 def test_repeated_reads_without_new_evidence_stop_early() -> None:
+    """连续两轮重复读取同一路径无新增证据时提前收尾。"""
     llm = _ScriptedLLM(
         [
             _ScriptedLLM.tool_call("file_read", {"path": "a.py"}, "c1"),
@@ -525,6 +599,7 @@ def test_repeated_reads_without_new_evidence_stop_early() -> None:
 
 
 def test_json_final_message_skips_the_second_report_call() -> None:
+    """最后一条助手消息本身就是合法 JSON 报告时，不再多花一次结构化调用。"""
     payload = (
         '{"summary":"入口在 main.py","relevant_files":["main.py"],'
         '"findings":["main 负责启动"],"open_questions":[],'
@@ -548,11 +623,13 @@ class _BarrierTool:
     """两个只读调用必须同时在跑，否则 barrier 超时。"""
 
     def __init__(self, name: str, barrier: threading.Barrier) -> None:
+        """保存工具名与并发屏障并初始化调用记录。"""
         self.name = name
         self.barrier = barrier
         self.calls: list[dict[str, Any]] = []
 
     def invoke(self, args: dict[str, Any], config: Any = None) -> str:
+        """记录入参并在屏障处等待另一并发调用。"""
         self.calls.append(dict(args))
         self.barrier.wait(timeout=2.0)
         return pack(
@@ -562,6 +639,7 @@ class _BarrierTool:
 
 
 def test_tool_calls_in_one_round_run_concurrently_and_keep_order() -> None:
+    """同一轮的多个只读调用并发执行，但结果仍按调用顺序记录。"""
     barrier = threading.Barrier(2)
     read = _BarrierTool("file_read", barrier)
     search = _BarrierTool("search_code", barrier)

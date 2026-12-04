@@ -39,7 +39,11 @@ _ENV_KEYS = (
     "AGENT_INTERNAL_TOKEN",
     "AGENT_CONTROL_DB_URL",
     "AGENT_CONTROL_DB_AUTO_CREATE",
+    "AGENT_CONTROL_DB_MIGRATE_URL",
     "AGENT_CONTROL_BACKUP_DIR",
+    "AGENT_WEB_ACCOUNTS_ENABLED",
+    "AGENT_WEB_ACCOUNTS_REQUIRE_MYSQL",
+    "AGENT_SECURITY_PROFILE",
     "AGENT_WEB_AUTH_TOKENS",
     "AGENT_WEB_AUTH_TOKENS_FILE",
     "AGENT_AUDIT_DIR",
@@ -52,15 +56,24 @@ _ENV_KEYS = (
 
 
 def _clean_env() -> dict[str, str]:
+    """复制环境并剥离宿主 DB/账号等变量，避免 .env 泄漏进演练子进程。"""
     env = os.environ.copy()
     for key in _ENV_KEYS:
         env.pop(key, None)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    # 子进程必须导入本仓库的源码，而不是 site-packages 里的旧安装：
+    # 否则演练通过与否取决于宿主装的是哪一版。
+    src = str(Path(__file__).resolve().parent.parent / "src")
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{src}{os.pathsep}{existing}" if existing else src
+    )
     return env
 
 
 def _free_ports(count: int) -> list[int]:
+    """向内核申请若干空闲 loopback 端口（先占后放，可能被复用）。"""
     sockets: list[socket.socket] = []
     ports: list[int] = []
     try:
@@ -83,6 +96,7 @@ def _http(
     token: str = "",
     body: dict | None = None,
 ) -> tuple[int, dict]:
+    """发一次 JSON 请求，返回 `(状态码, 响应体)`；HTTP 错误也返回而非抛出。"""
     data = (
         json.dumps(body, ensure_ascii=False).encode("utf-8")
         if body is not None
@@ -109,6 +123,7 @@ def _http(
 
 
 def _health(base: str) -> dict:
+    """读取 /healthz；非 200 抛 RuntimeError（供 `_wait` 重试）。"""
     status, data = _http(base, "GET", "/healthz")
     if status != 200:
         raise RuntimeError(f"healthz {status}: {data}")
@@ -116,6 +131,7 @@ def _health(base: str) -> dict:
 
 
 def _wait(check, timeout: float, label: str):
+    """轮询 `check()` 直到真值；超时抛 RuntimeError 并带上最后异常。"""
     deadline = time.monotonic() + timeout
     last: Exception | None = None
     while time.monotonic() < deadline:
@@ -138,6 +154,7 @@ def _start(
     *,
     cwd: Path | None = None,
 ) -> subprocess.Popen:
+    """启动子进程，经 stdin 传入 token，stdout/stderr 合并写入日志。"""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     handle = log_path.open("a", encoding="utf-8")
     flags = (
@@ -164,6 +181,7 @@ def _start(
 
 
 def _stop(proc: subprocess.Popen | None) -> None:
+    """优雅终止子进程，超时再强杀；已退出则无操作。"""
     if proc is None or proc.poll() is not None:
         return
     proc.terminate()
@@ -175,6 +193,7 @@ def _stop(proc: subprocess.Popen | None) -> None:
 
 
 def _tail(path: Path, lines: int = 15) -> str:
+    """读取日志末尾若干行用于失败诊断；读不到返回空串。"""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -183,7 +202,10 @@ def _tail(path: Path, lines: int = 15) -> str:
 
 
 class _FakeMetaHandler(BaseHTTPRequestHandler):
+    """假 A3 元数据服务：故意返回过高的 api_version 触发不兼容分支。"""
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+        """响应 /v1/meta（api_version=999）与 /healthz。"""
         if self.path == "/v1/meta":
             payload = {
                 "service": "agent-server",
@@ -199,6 +221,7 @@ class _FakeMetaHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def _send(self, payload: dict) -> None:
+        """返回 JSON 响应并写入正文。"""
         body = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -207,17 +230,22 @@ class _FakeMetaHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, *args) -> None:
+        """静默访问日志，避免演练输出刷屏。"""
         return
 
 
 def _fake_meta_server() -> ThreadingHTTPServer:
+    """在后台线程启动假元数据服务，返回 server 供调用方关闭。"""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeMetaHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
 
 class Smoke:
+    """Phase D 演练状态机：管理临时目录、子进程与七个场景的执行。"""
+
     def __init__(self, args: argparse.Namespace) -> None:
+        """初始化临时目录、端口、token 与子进程/结果容器。"""
         self.args = args
         self.tmp = Path(tempfile.mkdtemp(prefix="phase-d-smoke-"))
         self.python = args.python
@@ -235,6 +263,7 @@ class Smoke:
     # ---------- 进程 ----------
 
     def _a3_env(self) -> dict[str, str]:
+        """构造 A3 子进程环境：临时审计/数据/检查点/指导目录。"""
         env = _clean_env()
         env.update(
             {
@@ -256,6 +285,7 @@ class Smoke:
         agent_token: str = "",
         audit_name: str = "a2-audit",
     ) -> dict[str, str]:
+        """构造 A2 子进程环境：控制面 DB、审计目录与可选 A3 地址。"""
         env = _clean_env()
         env.update(
             {
@@ -273,6 +303,7 @@ class Smoke:
         return env
 
     def start_a3(self) -> subprocess.Popen:
+        """启动 A3 子进程并登记，返回进程句柄。"""
         proc = _start(
             [
                 self.python,
@@ -304,6 +335,7 @@ class Smoke:
         port: int | None = None,
         log_name: str = "a2.log",
     ) -> tuple[subprocess.Popen, str]:
+        """启动 A2 子进程并登记，返回进程句柄与 base URL。"""
         chosen = port or self.a2_port
         base = f"http://127.0.0.1:{chosen}"
         proc = _start(
@@ -336,6 +368,7 @@ class Smoke:
     # ---------- 场景 ----------
 
     def check(self, name: str, fn) -> None:
+        """执行单个场景并记录结果；失败继续跑后续场景而非中断。"""
         try:
             detail = fn() or ""
         except Exception as exc:  # noqa: BLE001 - 场景失败要继续跑后续
@@ -346,6 +379,7 @@ class Smoke:
             print(f"[PASS] {name} {detail}")
 
     def scenario_start_and_handshake(self) -> str:
+        """启动 A3/A2，等待 A2 握手成功并返回状态摘要。"""
         self.a3 = self.start_a3()
         _wait(
             lambda: _health(self.a3_base).get("status") == "ok",
@@ -369,6 +403,7 @@ class Smoke:
         return f"agent_state={health['agent_state']} db_state={health['db_state']}"
 
     def _threads(self) -> set[str]:
+        """读取当前会话 thread_id 集合；非 200 抛 RuntimeError。"""
         status, data = _http(
             self.a2_base, "GET", "/api/sessions", token=self.a2_token
         )
@@ -377,6 +412,7 @@ class Smoke:
         return {row["thread_id"] for row in data.get("sessions", [])}
 
     def scenario_sessions(self) -> str:
+        """验证会话创建/列表/删除；删除应是 tombstone 而非物理消失。"""
         status, data = _http(
             self.a2_base,
             "POST",
@@ -411,6 +447,7 @@ class Smoke:
         return "创建/列表/删除通过"
 
     def scenario_a3_crash(self) -> str:
+        """杀死 A3，确认 A2 降级为 unavailable；重启 A3 后恢复 ok。"""
         _stop(self.a3)
         _wait(
             lambda: (
@@ -428,6 +465,7 @@ class Smoke:
         return "unavailable → ok"
 
     def scenario_a2_restart(self) -> str:
+        """重启 A2，确认 SQLite 持久化的会话仍然存在。"""
         _stop(self.a2)
         self.a2, self.a2_base = self.start_a2(
             db_url=f"sqlite:///{(self.tmp / 'control.db').as_posix()}",
@@ -444,6 +482,7 @@ class Smoke:
         return "smoke-keep 仍在"
 
     def scenario_mysql_degraded(self) -> str:
+        """控制面库不可达时：health 报 degraded，GET 200、写操作 503。"""
         port = _free_ports(1)[0]
         proc, base = self.start_a2(
             db_url=(
@@ -482,6 +521,7 @@ class Smoke:
             _stop(proc)
 
     def scenario_version_mismatch(self) -> str:
+        """连接返回超高 api_version 的假 A3，确认进入 incompatible 状态。"""
         self.fake = _fake_meta_server()
         port = int(self.fake.server_address[1])
         fake_base = f"http://127.0.0.1:{port}"
@@ -512,6 +552,7 @@ class Smoke:
             self.fake = None
 
     def scenario_migration_failure(self) -> str:
+        """让 --migrate-only 因数据库不可建而失败，确认非零退出与失败事件。"""
         env = _clean_env()
         env.update(
             {
@@ -549,6 +590,7 @@ class Smoke:
     # ---------- 主流程 ----------
 
     def run(self) -> int:
+        """顺序跑全部场景并清理资源；有失败返回 1，否则 0。"""
         scenarios = [
             ("1. A3/A2 启动与握手", self.scenario_start_and_handshake),
             ("2. 会话 CRUD", self.scenario_sessions),
@@ -585,6 +627,7 @@ class Smoke:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：解释器不存在返回 2；演练失败返回 1；成功返回 0。"""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")

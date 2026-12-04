@@ -24,7 +24,10 @@ from ubismart.host_broker.toolchain import ToolchainRegistry
 
 
 class Caller:
+    """把 A4 适配器的同步调用转成 A2L 的 frame 请求，模拟真实宿主通道。"""
+
     def __init__(self, ops: HostReadOnlyOps, grant_id: str) -> None:
+        """保存只读宿主操作与默认授权 id。"""
         self.ops = ops
         self.grant_id = grant_id
 
@@ -36,6 +39,7 @@ class Caller:
         payload: dict[str, Any],
         grant_id: str = "",
     ) -> dict[str, Any]:
+        """把操作与载荷封装成 frame 请求并走真实宿主通道执行。"""
         frame = make_request(
             kind,
             op_id=f"test-{kind}-{id(payload)}",
@@ -51,6 +55,7 @@ class Caller:
 
 
 def _setup(tmp_path):
+    """搭建带授权的 host 工作区，返回根目录与各层适配器。"""
     root = tmp_path / "project"
     root.mkdir()
     grants = GrantStore()
@@ -78,6 +83,7 @@ def _setup(tmp_path):
 
 
 def test_host_fs_write_and_snapshot_restore(tmp_path) -> None:
+    """写入会先留快照；恢复后文件回到写前状态（原本不存在的则被删除）。"""
     root, _, access, fs, snapshots = _setup(tmp_path)
     target = fs.lexical("src/a.py")
     relative, info, original = fs.read_for_update(target, max_bytes=1000)
@@ -98,6 +104,7 @@ def test_host_fs_write_and_snapshot_restore(tmp_path) -> None:
 
 
 def test_host_list_dir_and_find(tmp_path) -> None:
+    """列目录区分文件/目录类型，find 支持 glob 并返回相对路径。"""
     root, _, access, _, _ = _setup(tmp_path)
     (root / "a.txt").write_text("a", encoding="utf-8")
     (root / "sub").mkdir()
@@ -109,6 +116,7 @@ def test_host_list_dir_and_find(tmp_path) -> None:
 
 
 def test_host_chunked_read_over_frame_limit(tmp_path) -> None:
+    """超过单帧上限的大文件按块拼接读取，结果与原文一致。"""
     root, _, access, _, _ = _setup(tmp_path)
     payload = "x" * (600 * 1024)
     (root / "big.txt").write_text(payload, encoding="utf-8")
@@ -116,6 +124,7 @@ def test_host_chunked_read_over_frame_limit(tmp_path) -> None:
 
 
 def test_host_snapshot_write_many(tmp_path) -> None:
+    """批量写入逐个建立快照并返回 (路径 -> 快照 id) 映射。"""
     root, _, _, fs, snapshots = _setup(tmp_path)
     entries = [
         (fs.lexical("a.txt"), "A", "", False),
@@ -128,6 +137,7 @@ def test_host_snapshot_write_many(tmp_path) -> None:
 
 
 def test_host_backend_write_snapshot_and_exec_denied(tmp_path) -> None:
+    """后端写/读/快照恢复可用；宿主执行被拒，安装请求只登记不执行。"""
     _, caller, _, _, _ = _setup(tmp_path)
     backend = HostExecutionBackend(
         caller, workspace_id="ws-1", root_handle="h-1"

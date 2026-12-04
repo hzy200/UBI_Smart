@@ -12,10 +12,12 @@ pytestmark = pytest.mark.wsl
 
 
 def test_home_is_absolute(require_wsl: WslSandbox) -> None:
+    """沙箱探测到的家目录是绝对路径。"""
     assert require_wsl.home().startswith("/")
 
 
 def test_resolve_workspace_prefers_explicit_config(require_wsl: WslSandbox) -> None:
+    """显式配置的工作区优先于默认的家目录下 agent-ws。"""
     settings = require_wsl.settings
     assert resolve_workspace(settings, require_wsl) == f"{require_wsl.home()}/agent-ws"
 
@@ -24,30 +26,35 @@ def test_resolve_workspace_prefers_explicit_config(require_wsl: WslSandbox) -> N
 
 
 def test_echo_roundtrip(require_wsl: WslSandbox) -> None:
+    """普通命令能执行并把 stdout 原样带回。"""
     result = require_wsl.run("echo hello-sandbox")
     assert result.ok
     assert "hello-sandbox" in result.stdout
 
 
 def test_exit_code_propagates(require_wsl: WslSandbox) -> None:
+    """非零退出码原样回传，且 ok 为假。"""
     result = require_wsl.run("exit 3")
     assert not result.ok
     assert result.exit_code == 3
 
 
 def test_stderr_is_captured(require_wsl: WslSandbox) -> None:
+    """stderr 与退出码分别捕获，不混入 stdout。"""
     result = require_wsl.run("echo boom >&2; exit 1")
     assert result.exit_code == 1
     assert "boom" in result.stderr
 
 
 def test_cwd_is_applied(require_wsl: WslSandbox) -> None:
+    """指定的 cwd 被正确应用，命令在其中执行。"""
     result = require_wsl.run("pwd", cwd="/tmp")
     assert result.ok
     assert result.stdout.strip() == "/tmp"
 
 
 def test_timeout_kills_command(require_wsl: WslSandbox) -> None:
+    """超时会终止长命令，并标记 timed_out。"""
     # 先预热，避免发行版冷启动耗时被算进超时
     require_wsl.run("true", timeout=60)
     result = require_wsl.run("sleep 30", timeout=2)
@@ -75,6 +82,7 @@ def test_sixteen_concurrent_commands_all_complete(require_wsl: WslSandbox) -> No
     require_wsl.run("true", timeout=60)  # 预热发行版
 
     def one(index: int):
+        """发起一条带编号的短命令，用于并发正确性检查。"""
         return require_wsl.run(
             f"sleep 0.05; printf 'soak-{index}'",
             timeout=30,

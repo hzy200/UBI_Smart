@@ -3,6 +3,16 @@
 Revision ID: 0010_accounts_usage_quota
 Revises: 0009_audit_hash_index
 Create Date: 2026-10-28
+
+引入企业账号与计量骨架：
+- `control_users`：账号、角色、scrypt 密码哈希与状态；
+- `control_auth_sessions`：只存 session token 的 sha256 与 CSRF secret；
+- `control_auth_events`：登录/登出/限流等认证事件；
+- `control_provider_keys`：AES-GCM 密文与后四位，绝不存明文 Key；
+- `control_user_quotas` / `control_user_usage_daily`：配额与按用户/天用量；
+- `control_quota_reservations`：运行期预留，支持多实例；
+- `control_usage_events` / `control_usage_cursor`：以 run_end 审计为事实源
+  的幂等快照与 resume 差值游标。
 """
 
 from __future__ import annotations
@@ -17,6 +27,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    """创建账号/认证/Key/配额/用量相关表与索引，版本号置 10。"""
     op.create_table(
         "control_users",
         sa.Column("id", sa.String(36), primary_key=True),
@@ -29,6 +40,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.String(32), nullable=False, server_default=""),
         sa.Column("updated_at", sa.String(32), nullable=False, server_default=""),
         sa.Column("last_login_at", sa.String(32), nullable=False, server_default=""),
+        # 登录名在租户内唯一；跨租户可同名。
         sa.UniqueConstraint("tenant", "username", name="uq_control_user_tenant_name"),
     )
     op.create_index("ix_control_users_tenant", "control_users", ["tenant"])
@@ -36,6 +48,7 @@ def upgrade() -> None:
         "ix_control_users_status", "control_users", ["tenant", "status"]
     )
 
+    # token_hash 作主键：库里只有 token 的 sha256，明文令牌只在 Cookie 中。
     op.create_table(
         "control_auth_sessions",
         sa.Column("token_hash", sa.String(64), primary_key=True),
@@ -73,6 +86,8 @@ def upgrade() -> None:
         ["tenant", "username", "ts"],
     )
 
+    # 主键 (tenant, user, provider)：每个用户对每个 Provider 只存一份 Key。
+    # ciphertext/nonce 为 AES-256-GCM 密文，last4 仅供展示，明文绝不入库。
     op.create_table(
         "control_provider_keys",
         sa.Column("tenant", sa.String(128), primary_key=True),
@@ -146,6 +161,8 @@ def upgrade() -> None:
         ["expires_at"],
     )
 
+    # 主键 (tenant, record_hash)：以 run_end 审计记录哈希做幂等，重复写入被忽略。
+    # 这是增长最快的表，保留策略见 DATABASE.md；run_epoch 用于区分 resume。
     op.create_table(
         "control_usage_events",
         sa.Column("tenant", sa.String(128), primary_key=True),
@@ -172,6 +189,7 @@ def upgrade() -> None:
         ["tenant", "ts"],
     )
 
+    # 游标记录同一 tenant/user/thread/run_epoch 的上次累计值，用于 resume 差值。
     op.create_table(
         "control_usage_cursor",
         sa.Column("tenant", sa.String(128), primary_key=True),
@@ -204,6 +222,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """按依赖倒序删除本迁移创建的表与索引，版本号回到 9。"""
     op.drop_table("control_usage_cursor")
     op.drop_index(
         "ix_control_quota_reservations_expires",

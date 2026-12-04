@@ -26,6 +26,7 @@ _REAL_EXEC = WslSandbox._exec
 
 @pytest.fixture
 def real_exec(monkeypatch):
+    """把 WslSandbox._exec 换回真身，供本文件的超时清理用例。"""
     monkeypatch.setattr(WslSandbox, "_exec", _REAL_EXEC)
 
 
@@ -40,6 +41,7 @@ class _FakeProc:
         hang: bool = False,
         timeout_first: bool = True,
     ) -> None:
+        """初始化管道/标志/等待记录，模拟 Popen 状态。"""
         self.stdin = io.BytesIO()
         self.stdout = io.BytesIO(stdout)
         self.stderr = io.BytesIO(stderr)
@@ -50,9 +52,11 @@ class _FakeProc:
         self.returncode = 0
 
     def kill(self) -> None:
+        """标记已 kill，供后续 wait 判断是否超时。"""
         self.killed = True
 
     def wait(self, timeout: float | None = None) -> int:
+        """首次按配置抛超时，之后按 kill 状态返回退出码。"""
         self.waits.append(timeout)
         if self.hang or (self.timeout_first and not self.killed):
             raise subprocess.TimeoutExpired("wsl.exe", timeout or 1)
@@ -66,6 +70,7 @@ def _sandbox(
     *,
     max_capture_bytes: int = 1_000_000,
 ) -> WslSandbox:
+    """用假 Popen 构造沙箱，并替换 subprocess.Popen 返回该假进程。"""
     sandbox = WslSandbox(
         Settings(_env_file=None, max_capture_bytes=max_capture_bytes)
     )
@@ -104,6 +109,7 @@ def test_cleanup_gives_up_instead_of_hanging_forever(monkeypatch, real_exec) -> 
 
 
 def test_normal_run_is_not_marked_as_timed_out(monkeypatch, real_exec) -> None:
+    """正常结束的运行不能被误判为超时，也不应触发 kill。"""
     proc = _FakeProc(stdout=b"done", timeout_first=False)
     sandbox = _sandbox(monkeypatch, proc)
 
@@ -115,6 +121,7 @@ def test_normal_run_is_not_marked_as_timed_out(monkeypatch, real_exec) -> None:
 
 
 def test_capture_is_bounded_before_it_reaches_the_host(monkeypatch, real_exec) -> None:
+    """输出在送回宿主前就按上限截断，避免一次性灌入巨量文本。"""
     proc = _FakeProc(stdout=b"x" * 10_000, timeout_first=False)
     sandbox = _sandbox(monkeypatch, proc, max_capture_bytes=100)
 

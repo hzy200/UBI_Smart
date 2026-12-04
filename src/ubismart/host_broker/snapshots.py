@@ -25,12 +25,15 @@ from ubismart.sandbox.snapshots import (
     SnapshotEntry,
 )
 
+# 快照 id 必须是安全的目录名；同时用作路径段，防止注入。
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Za-z-]{8,80}$")
 MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
 _SEQ = 0
 
 
 def _new_snapshot_id() -> str:
+    """生成按时间排序、带进程内序号与随机后缀的快照 id。"""
+
     global _SEQ
     _SEQ += 1
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
@@ -38,15 +41,21 @@ def _new_snapshot_id() -> str:
 
 
 def _workspace_key(root: str) -> str:
+    """按规范化根路径派生工作区隔离键，避免不同工作区快照混放。"""
+
     normalized = os.path.normcase(os.path.normpath(str(root)))
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 def _sha256(data: bytes) -> str:
+    """计算内容 sha256（hex），用于完整性校验。"""
+
     return hashlib.sha256(data).hexdigest()
 
 
 def default_snapshot_root() -> Path:
+    """默认快照根：`AGENT_HOST_SNAPSHOT_DIR` 或用户本地目录，位于工作区之外。"""
+
     override = os.environ.get("AGENT_HOST_SNAPSHOT_DIR", "").strip()
     if override:
         return Path(override)
@@ -55,11 +64,16 @@ def default_snapshot_root() -> Path:
 
 
 class HostSnapshotError(RuntimeError):
-    pass
+    """快照读写/校验失败；调用方应把恢复视为失败，不能静默继续。"""
 
 
 class HostSnapshotStore:
-    """按工作区隔离的宿主快照；内容与清单都在工作区之外。"""
+    """按工作区隔离的宿主快照；内容与清单都在工作区之外。
+
+    相比工作区内的 `.agent/backups`，这里的留底 agent 无法通过文件工具
+    删除；恢复前校验 sha256，防止被篡改后回灌。路径落盘/恢复都先过
+    `HostPathPolicy`，保证不逃出工作区。
+    """
 
     def __init__(
         self,
@@ -67,6 +81,7 @@ class HostSnapshotStore:
         *,
         path_policy: HostPathPolicy | None = None,
     ) -> None:
+        """保存快照根目录与路径策略，并创建基目录。"""
         self.base_dir = Path(base_dir or default_snapshot_root())
         self.path_policy = path_policy or HostPathPolicy()
         self._lock = threading.Lock()
@@ -76,14 +91,20 @@ class HostSnapshotStore:
     # 路径
     # ------------------------------------------------------------------
     def _snapshot_dir(self, root: str, snapshot_id: str) -> Path:
+        """定位某工作区下某快照的目录；id 非法直接拒绝（防路径注入）。"""
+
         if not _SNAPSHOT_ID_RE.fullmatch(str(snapshot_id or "")):
             raise HostSnapshotError(f"非法 snapshot_id：{snapshot_id!r}")
         return self.base_dir / _workspace_key(root) / snapshot_id
 
     def _relpath(self, root: str, path: str) -> str:
+        """把工作区内绝对路径转成相对路径；越界抛 `HostPathError`。"""
+
         return self.path_policy.relative_to_root(root, path)
 
     def _manifest(self, root: str, snapshot_id: str) -> dict | None:
+        """读取 manifest；缺失/损坏返回 None，由调用方按“快照不存在”处理。"""
+
         directory = self._snapshot_dir(root, snapshot_id)
         try:
             data = json.loads(
@@ -104,6 +125,11 @@ class HostSnapshotStore:
         *,
         existed: bool,
     ) -> str:
+        """按给定字节写入一个新快照，并返回 snapshot_id。
+
+        `existed=False` 记录“快照时文件不存在”，内容写空；恢复时据此删除。
+        """
+
         relpath = self._relpath(root, path)
         snapshot_id = _new_snapshot_id()
         directory = self._snapshot_dir(root, snapshot_id)
@@ -152,6 +178,8 @@ class HostSnapshotStore:
     # 查询
     # ------------------------------------------------------------------
     def list(self, root: str, *, limit: int = 0) -> list[SnapshotEntry]:
+        """列出工作区快照（按 id 倒序，即新到旧）；`limit<=0` 表示不限。"""
+
         workspace = self.base_dir / _workspace_key(root)
         try:
             directories = [
@@ -177,6 +205,8 @@ class HostSnapshotStore:
     def find(
         self, root: str, snapshot_id: str, path: str | None = None
     ) -> SnapshotEntry | None:
+        """按 id 查快照；给了 `path` 时还要求相对路径一致。"""
+
         manifest = self._manifest(root, snapshot_id)
         if not manifest or not manifest.get("path"):
             return None
@@ -186,6 +216,8 @@ class HostSnapshotStore:
         return SnapshotEntry(snapshot_id=str(snapshot_id), path=relpath)
 
     def latest_for(self, root: str, path: str) -> SnapshotEntry | None:
+        """返回某文件最近一次快照；没有则 None。"""
+
         relpath = self._relpath(root, path)
         for entry in self.list(root):
             if entry.path == relpath:
@@ -193,10 +225,14 @@ class HostSnapshotStore:
         return None
 
     def was_absent(self, root: str, entry: SnapshotEntry) -> bool:
+        """快照时文件是否本来就不存在（恢复语义为“删除当前文件”）。"""
+
         manifest = self._manifest(root, entry.snapshot_id)
         return bool(manifest and manifest.get("absent"))
 
     def read(self, root: str, entry: SnapshotEntry) -> bytes:
+        """读取快照内容并校验 sha256；路径不符或校验失败都抛错。"""
+
         manifest = self._manifest(root, entry.snapshot_id)
         if not manifest or not manifest.get("path"):
             raise HostSnapshotError(f"快照不存在：{entry.snapshot_id}")
@@ -220,6 +256,12 @@ class HostSnapshotStore:
     def restore(
         self, root: str, snapshot_id: str, path: str | None = None
     ) -> RestoreResult:
+        """把快照内容恢复到工作区，成功前先为当前内容再留一份 undo 快照。
+
+        恢复前先读当前文件并 `save_bytes`，失败可再次回滚；恢复采用原子写，
+        避免半写文件。所有异常都转成 `ok=False` 的结果，不抛给上层。
+        """
+
         entry = self.find(root, snapshot_id, path)
         if entry is None:
             return RestoreResult(
@@ -325,6 +367,8 @@ class HostSnapshotStore:
 
 
 def atomic_write(path: str, data: bytes) -> None:
+    """同目录临时文件 + fsync + `os.replace` 原子替换，失败清理临时文件。"""
+
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     temp = os.path.join(

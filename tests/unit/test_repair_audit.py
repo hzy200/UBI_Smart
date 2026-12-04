@@ -21,6 +21,7 @@ BAD = b'_ms":362,"steps":[],"detail":"","path":"","action":""\n'
 
 
 def _chain(directory: Path) -> Path:
+    """写入一对正常审计记录并返回当天文件路径，作为待修复的干净链。"""
     logger = AuditLogger(directory)
     for kind in ("run_start", "run_end"):
         logger.write(
@@ -34,6 +35,7 @@ def _chain(directory: Path) -> Path:
 
 
 def test_dry_run_does_not_modify(tmp_path: Path) -> None:
+    """默认只报告坏行、不落盘：dry-run 必须逐字节保持文件原样。"""
     path = _chain(tmp_path)
     before = path.read_bytes() + BAD
     path.write_bytes(before)
@@ -46,6 +48,7 @@ def test_dry_run_does_not_modify(tmp_path: Path) -> None:
 
 
 def test_write_quarantines_and_restores_chain(tmp_path: Path) -> None:
+    """--write 时坏行移入 .corrupt 隔离文件，原链重新通过哈希校验。"""
     path = _chain(tmp_path)
     before = path.read_bytes() + BAD
     path.write_bytes(before)
@@ -63,6 +66,7 @@ def test_write_quarantines_and_restores_chain(tmp_path: Path) -> None:
 
 
 def test_clean_file_is_untouched(tmp_path: Path) -> None:
+    """没有坏行时不重写文件，避免无谓改动破坏已有的哈希链。"""
     path = _chain(tmp_path)
     before = path.read_bytes()
 
@@ -74,6 +78,7 @@ def test_clean_file_is_untouched(tmp_path: Path) -> None:
 
 
 def test_cli_dry_run_fails_on_bad_lines(tmp_path: Path) -> None:
+    """CLI 默认模式发现坏行时退出码为 1，便于 CI/脚本据此阻断。"""
     path = _chain(tmp_path)
     path.write_bytes(path.read_bytes() + BAD)
 
@@ -81,6 +86,7 @@ def test_cli_dry_run_fails_on_bad_lines(tmp_path: Path) -> None:
 
 
 def test_cli_write_repairs(tmp_path: Path) -> None:
+    """CLI --write 修复后退出码为 0，且文件重新可验证。"""
     path = _chain(tmp_path)
     path.write_bytes(path.read_bytes() + BAD)
 

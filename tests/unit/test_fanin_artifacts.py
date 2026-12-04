@@ -17,16 +17,21 @@ from ubismart.orchestrator.nodes import make_synthesize_node
 
 
 class _FakeFs:
+    """记录写入的假文件系统，用来验证 artifact 落盘路径与批量写次数。"""
+
     def __init__(self, sandbox: Any, root: str) -> None:
+        """保存根目录并初始化写入记录与批量写计数。"""
         self.root = root
         self.writes: dict[str, str] = {}
         self.write_many_calls = 0
 
     def write_text(self, path: str, content: str) -> int:
+        """写入内存文件并返回长度。"""
         self.writes[path] = content
         return len(content)
 
     def write_many(self, files: dict[str, str]) -> int:
+        """批量写入并统计总长度。"""
         self.write_many_calls += 1
         total = 0
         for path, content in files.items():
@@ -36,6 +41,7 @@ class _FakeFs:
 
 
 def _settings(**overrides: Any) -> Settings:
+    """构造带小上下文预算的测试配置。"""
     base = {"orchestrator_context_chars": 500}
     base.update(overrides)
     return Settings(_env_file=None, **base)
@@ -50,6 +56,7 @@ def _result(
     depth: int = 0,
     attempt: int = 1,
 ) -> dict[str, Any]:
+    """构造一个 explore worker 的结果记录，字段贴合真实 worker 输出。"""
     return {
         "task_id": task_id,
         "role": "explore",
@@ -66,6 +73,7 @@ def _result(
 
 
 def test_failed_tasks_are_placed_before_successes() -> None:
+    """worker_context 里失败任务排在成功之前，让 planner 先看到问题。"""
     node = make_synthesize_node(_settings())
     out = asyncio.run(node(
         {
@@ -83,6 +91,7 @@ def test_failed_tasks_are_placed_before_successes() -> None:
 
 
 def test_head_warns_against_re_exploration() -> None:
+    """汇总上下文开头提醒「不要重复探索」，避免主 agent 再跑一遍已做的调查。"""
     node = make_synthesize_node(_settings())
     out = asyncio.run(node(
         {
@@ -99,6 +108,7 @@ def test_head_warns_against_re_exploration() -> None:
 
 
 def test_per_task_budget_truncates_but_keeps_every_task() -> None:
+    """预算紧张时截断单个摘要，但每个任务仍在上下文里出现一次。"""
     node = make_synthesize_node(_settings(orchestrator_context_chars=600))
     results = [
         _result(f"t{i}", status="success", summary="x" * 1_000)
@@ -119,6 +129,7 @@ def test_per_task_budget_truncates_but_keeps_every_task() -> None:
 def test_context_references_the_artifact_and_handoff_is_structured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """有 artifact 时上下文只引用路径，handoff 里保留结构化任务与计数。"""
     fake = _FakeFs(object(), "/ws")
     monkeypatch.setattr(
         artifacts_module, "SandboxFs", lambda sandbox, root: fake
@@ -150,6 +161,7 @@ def test_context_references_the_artifact_and_handoff_is_structured(
 
 
 def test_fan_in_truncates_a_very_long_multiline_summary() -> None:
+    """超长多行摘要会被折叠截断，并标注「已省略」。"""
     node = make_synthesize_node(_settings())
     result = _result(
         "t1",
@@ -172,6 +184,7 @@ def test_fan_in_truncates_a_very_long_multiline_summary() -> None:
 
 
 def test_worker_context_marks_verified_and_summary_only() -> None:
+    """有引用的结果标「已验证」，无引用的标「仅摘要」并提示引用前需核对。"""
     node = make_synthesize_node(_settings())
     verified = {
         **_result("t1", status="success", summary="有证据"),
@@ -200,6 +213,7 @@ def test_worker_context_marks_verified_and_summary_only() -> None:
 
 
 def test_handoff_lists_unfinished_tasks_and_overlaps() -> None:
+    """handoff 汇总未完成任务、按文件聚合的重叠与各状态计数。"""
     node = make_synthesize_node(_settings())
 
     out = asyncio.run(node(
@@ -236,6 +250,7 @@ def test_handoff_lists_unfinished_tasks_and_overlaps() -> None:
 
 
 def test_artifact_store_writes_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单个结果落成 .agent/artifacts/ 下的 JSON，路径含 task/attempt 且内容可解析。"""
     fake = _FakeFs(object(), "/ws")
     monkeypatch.setattr(
         artifacts_module, "SandboxFs", lambda sandbox, root: fake
@@ -254,6 +269,7 @@ def test_artifact_store_writes_json(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_artifact_store_writes_many_in_one_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """批量保存只调用一次 write_many，但为每个结果各写一份。"""
     fake = _FakeFs(object(), "/ws")
     monkeypatch.setattr(
         artifacts_module, "SandboxFs", lambda sandbox, root: fake
@@ -276,6 +292,7 @@ def test_artifact_store_writes_many_in_one_call(
 def test_artifact_store_truncation_keeps_valid_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """超过 MAX_ARTIFACT_CHARS 时截断正文，但保留合法 JSON 与 truncated 标记。"""
     fake = _FakeFs(object(), "/ws")
     monkeypatch.setattr(
         artifacts_module, "SandboxFs", lambda sandbox, root: fake
@@ -300,12 +317,16 @@ def test_artifact_store_truncation_keeps_valid_json(
 
 
 class _FakeReducer:
+    """假归并模型：返回固定文本或按需抛错，用来验证 reducer 开关与回退。"""
+
     def __init__(self, *, text: str = "压缩结果", error: Exception | None = None):
+        """保存压缩文本或异常并初始化调用计数。"""
         self.text = text
         self.error = error
         self.calls = 0
 
     async def ainvoke(self, messages: Any, config: Any = None) -> AIMessage:
+        """计数后返回压缩文本或抛出预设异常。"""
         self.calls += 1
         if self.error is not None:
             raise self.error
@@ -313,6 +334,7 @@ class _FakeReducer:
 
 
 def _failed_state() -> dict[str, Any]:
+    """构造两个失败任务的聚合状态。"""
     return {
         "tasks": [
             {"id": "t1", "depends_on": []},
@@ -327,6 +349,7 @@ def _failed_state() -> dict[str, Any]:
 
 
 def test_fan_in_reducer_is_used_when_there_are_failures() -> None:
+    """存在失败时启用模型归并：worker_context/worker_brief 取归并文本。"""
     reducer = _FakeReducer()
     node = make_fan_in_node(
         _settings(
@@ -345,6 +368,7 @@ def test_fan_in_reducer_is_used_when_there_are_failures() -> None:
 
 
 def test_fan_in_reducer_failure_falls_back_to_deterministic_output() -> None:
+    """归并模型报错时回退到确定性输出，保证 fan-in 仍能产出上下文。"""
     reducer = _FakeReducer(error=RuntimeError("boom"))
     node = make_fan_in_node(
         _settings(

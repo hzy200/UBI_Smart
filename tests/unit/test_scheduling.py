@@ -21,6 +21,7 @@ from ubismart.orchestrator.scheduling import (
 
 
 def test_rate_limit_state_backs_off_and_recovers() -> None:
+    """遇到 429 指数退避、并发减半（下限 1）；一次成功即恢复并发并清冷却。"""
     state = RateLimitState(max_limit=3, backoff_base=0.5)
     limited = {"status": "failed", "summary": "429 Too Many Requests"}
 
@@ -43,6 +44,7 @@ def test_rate_limit_state_backs_off_and_recovers() -> None:
 
 
 def test_global_wait_extends_the_cooldown() -> None:
+    """全局等待会把 not_before 推迟到该时刻，之前不可启动。"""
     state = RateLimitState(max_limit=2, backoff_base=0.1)
 
     state.note_global_wait(2.0, now=10.0)
@@ -68,6 +70,7 @@ def test_rate_limit_state_survives_a_checkpoint_boundary() -> None:
 
 
 def test_rate_limit_restore_clamps_bad_values() -> None:
+    """恢复快照时对越界/非法字段做钳制，避免坏数据把限流器带崩。"""
     state = RateLimitState(max_limit=3, backoff_base=0.5)
 
     state.restore({"current_limit": 99, "streak": -1, "not_before_wall": "bad"})
@@ -78,6 +81,7 @@ def test_rate_limit_restore_clamps_bad_values() -> None:
 
 
 def test_token_budget_reserves_then_settles_actual_usage() -> None:
+    """预扣占位、结算按实际用量回填；超出上限的预扣被拒绝。"""
     budget = TokenBudget(100, [{"input_tokens": 40, "output_tokens": 0}])
 
     assert budget.spent == 40
@@ -93,6 +97,7 @@ def test_token_budget_reserves_then_settles_actual_usage() -> None:
 
 
 def test_unlimited_token_budget_still_tracks_spending() -> None:
+    """上限为 0 表示不限制，但仍然累计实际花费用于统计。"""
     budget = TokenBudget(0)
 
     assert budget.reserve("t1", 999_999) is True
@@ -102,6 +107,7 @@ def test_unlimited_token_budget_still_tracks_spending() -> None:
 
 
 def test_aging_raises_priority_but_does_not_beat_implement() -> None:
+    """等待越久优先级越高（封顶 +20），但仍不越过 implement 的基础优先级。"""
     assert aged_priority(10, 0) == 10
     assert aged_priority(10, 25) == 12
     assert aged_priority(10, 1000) == 30  # 封顶 +20
@@ -110,6 +116,7 @@ def test_aging_raises_priority_but_does_not_beat_implement() -> None:
 
 
 def test_task_priority_and_reserve_can_be_overridden() -> None:
+    """任务级 priority/max_tokens 覆盖角色默认；非法值回退到默认。"""
     assert task_priority({"role": "implement"}) == 30
     assert task_priority({"role": "implement", "priority": 99}) == 99
     assert task_priority({"role": "implement", "priority": "bad"}) == 30
@@ -118,6 +125,7 @@ def test_task_priority_and_reserve_can_be_overridden() -> None:
 
 
 def test_ewma_usage_weights_recent_results_and_filters_role() -> None:
+    """EWMA 对最近结果加权，并只统计指定角色；无该角色返回 0。"""
     results = [
         {
             "role": "explore",
@@ -145,6 +153,7 @@ def test_ewma_usage_weights_recent_results_and_filters_role() -> None:
 
 
 def test_ewma_ignores_failed_and_stale_attempts() -> None:
+    """失败样本与过时的旧 attempt 不参与 EWMA，只取每个任务最新成功结果。"""
     results = [
         {
             "task_id": "a",
@@ -178,6 +187,7 @@ def test_ewma_ignores_failed_and_stale_attempts() -> None:
 
 
 def test_is_retryable_separates_deterministic_failures() -> None:
+    """瞬时异常可重试；缺少 write_scope、工作区脏等确定性失败不应重试。"""
     assert is_retryable(
         {"status": "failed", "summary": "worker 异常：TimeoutError"}
     )
@@ -196,6 +206,7 @@ def test_is_retryable_separates_deterministic_failures() -> None:
 
 
 def test_merge_queue_discard_reports_cancelled() -> None:
+    """丢弃合并队列时，待合并项以 cancelled、未合并的状态回执。"""
     queue = MergeQueue()
     finalized: list[dict[str, Any]] = []
     queue.add({"task_id": "t1", "status": "success"})
@@ -208,6 +219,7 @@ def test_merge_queue_discard_reports_cancelled() -> None:
 
 
 def test_merge_queue_only_waits_for_in_flight_implement_workers() -> None:
+    """只有真正在飞的 implement worker 才阻塞 flush，待启动/待合并都不算。"""
     queue = MergeQueue()
     by_id = {"i1": {"role": "implement"}, "i2": {"role": "implement"}}
     status = {"i1": "success", "i2": "pending"}
@@ -223,6 +235,7 @@ def test_merge_queue_only_waits_for_in_flight_implement_workers() -> None:
 
 
 def test_take_mergeable_selects_disjoint_components() -> None:
+    """按路径连通分量选取可合并任务：共享文件的整组取出，与在飞冲突的留下。"""
     queue = MergeQueue()
     for task_id in ("i1", "i2", "i3"):
         queue.add({"task_id": task_id, "status": "success"})
@@ -242,6 +255,7 @@ def test_take_mergeable_selects_disjoint_components() -> None:
 
 
 def test_take_next_mergeable_group_returns_one_component_at_a_time() -> None:
+    """每轮只取一个可合并分量，剩下的留到下一次。"""
     queue = MergeQueue()
     for task_id in ("i1", "i2", "i3"):
         queue.add({"task_id": task_id, "status": "success"})
@@ -262,6 +276,7 @@ def test_take_next_mergeable_group_returns_one_component_at_a_time() -> None:
 
 
 def test_take_mergeable_falls_back_when_paths_are_unknown() -> None:
+    """有任务路径未知时不做冒险选择，本轮不取、全部留待下轮。"""
     queue = MergeQueue()
     queue.add({"task_id": "i1", "status": "success"})
     queue.add({"task_id": "i2", "status": "success"})
@@ -276,6 +291,7 @@ def test_take_mergeable_falls_back_when_paths_are_unknown() -> None:
 
 
 def test_take_mergeable_ignores_stale_cache_entries() -> None:
+    """路径缓存里已合并任务的残留项不参与分量计算。"""
     queue = MergeQueue()
     queue.add({"task_id": "i1", "status": "success"})
 
@@ -292,6 +308,7 @@ def test_take_mergeable_ignores_stale_cache_entries() -> None:
 
 
 def test_take_mergeable_treats_directory_scope_as_conflict() -> None:
+    """在飞的目录级改动与子文件改动视为冲突，不能并行合并。"""
     queue = MergeQueue()
     queue.add({"task_id": "i1", "status": "success"})
 
@@ -307,7 +324,10 @@ def test_take_mergeable_treats_directory_scope_as_conflict() -> None:
 def test_merge_queue_flush_marks_merged_results(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """flush 调用原子合并，并把每个任务标记为已合并、带上快照 id。"""
+
     async def fake_merge(sandbox, root, records, *, allow_overlap=False):  # noqa: ANN001
+        """返回所有记录合并成功。"""
         return {
             record["task_id"]: (True, "", ["snap-1"]) for record in records
         }

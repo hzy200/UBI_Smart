@@ -39,6 +39,7 @@ MAX_SECOND_PASS_FACTOR = 2.0
 
 
 def _make_pdf(pages: int, label: str) -> bytes:
+    """用 reportlab 生成指定页数的 PDF 字节，仅用于基准（内容无意义）。"""
     from reportlab.pdfgen import canvas
 
     buffer = io.BytesIO()
@@ -52,6 +53,7 @@ def _make_pdf(pages: int, label: str) -> bytes:
 
 
 def _timed(label: str, fn) -> dict:
+    """执行 ``fn`` 并返回 ``{label, seconds, value}``，耗时取墙钟秒数。"""
     started = time.perf_counter()
     value = fn()
     return {
@@ -62,6 +64,11 @@ def _timed(label: str, fn) -> dict:
 
 
 def build_report(pages: int, docs: int) -> dict[str, Any]:
+    """跑完整基准并返回各项耗时、峰值内存与页/块/字符统计。
+
+    覆盖：单份大 PDF 解析、多份 PDF 并发解析、二次解析耗时；``tracemalloc``
+    用于记录峰值内存。结果为纯数据，``evaluate`` 据此判阈值。
+    """
     limits = DocumentLimits(pdf_tables=True, pdf_text_only=True)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -162,6 +169,7 @@ def evaluate(report: dict[str, Any], factor: float = 1.0) -> dict[str, str]:
 
 
 def main() -> int:
+    """CLI 入口：打印 JSON 报告；``--check`` 且有超阈项时返回 1，否则 0。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--pages", type=int, default=200)
     parser.add_argument("--docs", type=int, default=8)

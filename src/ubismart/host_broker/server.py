@@ -46,6 +46,7 @@ from ubismart.host_broker.protocol import (
 )
 from ubismart.host_broker.transport import Transport
 
+# Phase 1 只读 op 白名单；不在其中的请求一律 OP_NOT_ENABLED（fail closed）。
 PHASE1_REQUEST_OPS = frozenset(
     {
         "host.health",
@@ -110,6 +111,7 @@ GRANT_FRAME_TYPES = frozenset(
     }
 )
 
+# 请求处理器：输入请求帧，返回响应帧；权限判定应在处理器内再做一次。
 Handler = Callable[[Frame], Awaitable[Frame]]
 
 
@@ -117,6 +119,17 @@ HandlerError = BrokerOpError
 
 
 class HostBrokerServer:
+    """A2L 协议状态机：握手、分发、取消、暂停与 op_journal 记账。
+
+    本类不直接读写宿主文件，也不做最终授权；真正的 grant/ZX 判定由注入的
+    handler/policy 完成。安全不变量：
+    - 未握手拒绝一切 request；
+    - hello nonce 一次性且绑定 a2l_id/证书指纹，防重放与身份冒充；
+    - 授权帧只能由本地同意 UI 产生，服务端主动推送 `grant.*` 一律拒绝；
+    - 写/执行/安装的同一 op_id 不重放，结果未知时回 `OP_UNCERTAIN`；
+    - 断线/暂停即清空本地 grant。
+    """
+
     def __init__(
         self,
         transport: Transport,
@@ -138,6 +151,7 @@ class HostBrokerServer:
         allowed_ops: frozenset[str] | None = None,
         device_identity: Any | None = None,
     ) -> None:
+        """保存传输、协议参数、处理器与本地授权/日志依赖。"""
         self.transport = transport
         self.broker_id = str(broker_id or "")
         self.security_tier = str(security_tier or "lowpriv")
@@ -164,6 +178,12 @@ class HostBrokerServer:
         self._pending_grants: set[str] = set()
 
     async def run(self) -> None:
+        """接收循环：解码→分发，直到传输关闭或主动停止。
+
+        畸形帧没有可信 id，无法安全回错误，直接断开（fail closed）；
+        退出时取消在途任务并清空 grant，避免旧授权跨会话存活。
+        """
+
         self._running = True
         try:
             while self._running:
@@ -184,6 +204,8 @@ class HostBrokerServer:
                 self.grants.clear()
 
     async def shutdown(self) -> None:
+        """优雅停止：停接收、取消在途任务、清 grant、关闭传输。"""
+
         self._running = False
         await self._stop_tasks()
         if self.grants is not None:
@@ -194,25 +216,35 @@ class HostBrokerServer:
             pass
 
     def pause(self) -> None:
+        """暂停服务并撤销全部 grant；后续请求回 `A2L_PAUSED`。"""
+
         if self.grants is not None:
             self.grants.clear()
         if self.lifecycle is not None:
             self.lifecycle.pause()
 
     def resume(self) -> None:
+        """从暂停恢复；恢复不 resurrect 旧 grant，必须重新授权。"""
+
         if self.lifecycle is not None:
             self.lifecycle.resume()
 
     async def _reject_hello(self, frame: Frame, reason: str) -> None:
+        """拒绝握手并保持未认证状态，回 `UNAUTHENTICATED`。"""
+
         self._authenticated = False
         await self._send(make_error(frame, UNAUTHENTICATED, reason))
 
     def _prune_nonces(self, now: float) -> None:
+        """清理过期 nonce 记录，避免握手历史无界增长。"""
+
         for nonce, expires in list(self._seen_nonces.items()):
             if expires <= now:
                 self._seen_nonces.pop(nonce, None)
 
     async def _dispatch(self, frame: Frame) -> None:
+        """按帧类型分发；握手是唯一不需要预先认证的入口。"""
+
         if frame.type == "hello":
             meta = dict(frame.meta or {})
             if int(frame.v or 0) != PROTOCOL_VERSION:
@@ -231,6 +263,7 @@ class HostBrokerServer:
             if a2l_id and a2l_id != self.broker_id:
                 await self._reject_hello(frame, "a2l_id 与目标 broker 不匹配")
                 return
+            # 要求加密时，未走 TLS 的连接在握手阶段就拒绝，不进入业务帧。
             encrypted = bool(getattr(self.transport, "is_encrypted", lambda: False)())
             if self.require_encrypted and not encrypted:
                 await self._reject_hello(frame, "要求加密通道")
@@ -239,6 +272,7 @@ class HostBrokerServer:
                 getattr(self.transport, "peer_cert_fingerprint", lambda: "")()
             )
             claimed_server_fp = str(meta.get("server_fingerprint") or "")
+            # 客户端声明的服务端指纹必须与证书实际指纹一致，防冒充服务端。
             if claimed_server_fp and peer_fp and claimed_server_fp != peer_fp:
                 await self._reject_hello(frame, "服务端证书指纹不匹配")
                 return
@@ -246,6 +280,7 @@ class HostBrokerServer:
                 await self._reject_hello(frame, "缺少对端证书指纹")
                 return
             attestation: dict[str, str] = {}
+            # 设备证明失败必须拒绝握手（fail closed），不能降级为无证明。
             if self.device_identity is not None:
                 try:
                     evidence = self.device_identity.attest(
@@ -281,6 +316,7 @@ class HostBrokerServer:
             if not self._authenticated:
                 await self._send(make_error(frame, UNAUTHENTICATED, "未握手"))
                 return
+            # 每个请求独立 task，便于按 op_id 取消；完成即从表里移除。
             task = asyncio.create_task(self._handle_request(frame))
             self._tasks[frame.op_id] = task
             task.add_done_callback(lambda _: self._tasks.pop(frame.op_id, None))
@@ -294,6 +330,7 @@ class HostBrokerServer:
             await self._handle_grant_request(frame)
             return
         if frame.type in GRANT_FRAME_TYPES:
+            # 红队 R6：服务端主动推 grant.* 不能当作授权，必须本地 UI 批准。
             await self._send(
                 make_error(
                     frame,
@@ -307,6 +344,12 @@ class HostBrokerServer:
         await self._send(make_error(frame, OP_UNKNOWN, f"未知帧：{frame.type}"))
 
     async def _handle_grant_request(self, frame: Frame) -> None:
+        """处理本地授权请求：限流→本地同意→签发 grant。
+
+        同时挂起数与频率都受限，避免服务端刷弹窗骚扰用户；exec/install
+        强制 one-shot，不能靠宽 scope 复用。未配置本地同意 UI 时拒绝。
+        """
+
         if self.grants is None or self.consent is None:
             await self._send(
                 make_error(
@@ -375,6 +418,12 @@ class HostBrokerServer:
             self._pending_grants.discard(frame.id)
 
     async def _handle_request(self, frame: Frame) -> None:
+        """执行一次 typed op：暂停检查→白名单→one-shot 占用→journal→handler。
+
+        写/执行/安装先落 journal 再执行；handler 抛错时按“是否可能已产生
+        副作用”记 finished 或丢弃日志，确保恢复时不盲目重放。
+        """
+
         if self.lifecycle is not None and not self.lifecycle.can_serve():
             await self._send(
                 make_error(frame, A2L_PAUSED, "A2L 已暂停/离线")
@@ -389,6 +438,7 @@ class HostBrokerServer:
                 )
             )
             return
+        # one-shot grant 在真正执行前原子占用，重复使用回 GRANT_USED。
         if self.grants is not None and frame.grant_id:
             grant = self.grants.get(frame.grant_id)
             if grant is not None and grant.one_shot:
@@ -487,6 +537,8 @@ class HostBrokerServer:
                 )
 
     async def _default_handler(self, frame: Frame) -> Frame:
+        """内置只读 handler：仅 `host.health`，其余 op 一律“未开放”。"""
+
         if frame.kind == "host.health":
             return make_response(
                 frame,
@@ -502,12 +554,16 @@ class HostBrokerServer:
         )
 
     async def _send(self, frame: Frame) -> None:
+        """发送帧；发送失败视为链路已断，停止接收循环。"""
+
         try:
             await self.transport.send(encode_frame(frame))
         except Exception:
             self._running = False
 
     async def _stop_tasks(self) -> None:
+        """取消并等待全部在途请求任务；吞掉取消/异常以完成清理。"""
+
         tasks = list(self._tasks.values())
         self._tasks.clear()
         for task in tasks:

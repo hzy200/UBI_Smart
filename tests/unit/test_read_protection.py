@@ -12,11 +12,14 @@ from ubismart.tools.shell import build_shell_tool
 
 
 class _NoExecSandbox:
+    """断言任何沙箱命令都不应被触发的假沙箱。"""
     def run(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        """直接抛错，证明受保护路径在 I/O 前就被拦截。"""
         raise AssertionError("受保护路径不应触发任何沙箱命令")
 
 
 def test_file_read_rejects_secret_files_before_io() -> None:
+    """读取 .env 时应在任何 I/O 之前被拒绝。"""
     settings = Settings(_env_file=None, wsl_workspace="/ws")
     tools = build_file_tools(
         settings, _NoExecSandbox(), allow_write=False  # type: ignore[arg-type]
@@ -99,7 +102,9 @@ def test_file_read_refuses_when_the_real_path_is_unknown(monkeypatch) -> None:
 
 
 class _SearchSandbox:
+    """模拟 rg 缺失时回退 grep，并伪造包含秘密路径的输出。"""
     def run(self, command, *, cwd=None, timeout=None, capture_limit=None):  # noqa: ANN001
+        """rg 探测失败，实际检索返回含 .env 的混合结果。"""
         if command.startswith("command -v rg"):
             return ExecResult(
                 command=command, exit_code=1, stdout="", stderr="", duration_ms=1
@@ -114,6 +119,7 @@ class _SearchSandbox:
 
 
 def test_search_filters_secret_paths_from_output() -> None:
+    """检索结果中的秘密路径行必须被过滤掉。"""
     settings = Settings(_env_file=None, wsl_workspace="/ws")
     tools = build_search_tools(
         settings, _SearchSandbox()  # type: ignore[arg-type]
@@ -163,7 +169,9 @@ def test_file_read_redacts_content_level_secrets(monkeypatch) -> None:
 
 
 class _SecretOutputSandbox:
+    """返回含数据库连接串的 shell 输出桩。"""
     def run(self, command, *, cwd=None, timeout=None, capture_limit=None):  # noqa: ANN001
+        """固定返回带明文秘密的 stdout。"""
         return ExecResult(
             command=command,
             exit_code=0,
@@ -174,6 +182,7 @@ class _SecretOutputSandbox:
 
 
 def test_shell_output_is_redacted_before_the_model_sees_it() -> None:
+    """shell 输出应在进入模型前脱敏为 db_url。"""
     settings = Settings(_env_file=None, wsl_workspace="/ws")
     tool = build_shell_tool(
         settings, _SecretOutputSandbox()  # type: ignore[arg-type]
@@ -188,7 +197,9 @@ def test_shell_output_is_redacted_before_the_model_sees_it() -> None:
 
 
 class _SecretSearchSandbox:
+    """返回含明文密码的检索输出桩。"""
     def run(self, command, *, cwd=None, timeout=None, capture_limit=None):  # noqa: ANN001
+        """rg 不可用并以含密码的行作为检索结果。"""
         if command.startswith("command -v rg"):
             return ExecResult(
                 command=command, exit_code=1, stdout="", stderr="", duration_ms=1
@@ -203,6 +214,7 @@ class _SecretSearchSandbox:
 
 
 def test_search_output_is_redacted_before_the_model_sees_it() -> None:
+    """检索输出应在进入模型前脱敏为 assigned_secret。"""
     settings = Settings(_env_file=None, wsl_workspace="/ws")
     tools = build_search_tools(
         settings, _SecretSearchSandbox()  # type: ignore[arg-type]

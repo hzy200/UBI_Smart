@@ -33,6 +33,7 @@ from judge_dataset_builder import (  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
+    """构造 CLI 参数解析器（``--target/--input/--out/--split-dir/--require-human``）。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=int, default=1_000)
     parser.add_argument("--input", default="", help="已标注 JSONL")
@@ -45,6 +46,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    """生成或导入标注集，去重校验后导出并可选切分。
+
+    输入为 ``--input`` 时导入既有 JSONL，否则按 ``--target`` 合成；
+    ``--require-human`` 只接受人工标注。校验有错时返回 2，成功返回 0。
+    """
     args = _parser().parse_args()
     cases = (
         import_jsonl(args.input) if args.input else build_cases(args.target)

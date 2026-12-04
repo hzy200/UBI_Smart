@@ -29,7 +29,15 @@ def build_session_brief(
     *,
     limit: int,
 ) -> str:
-    """从历史消息生成会话约束摘要；`limit <= 0` 时关闭。"""
+    """从历史消息生成有界的会话约束摘要。
+
+    只取用户/助手文本（跳过工具调用与工具结果这类过程噪声），每条截断到
+    `_MAX_ITEM_CHARS`，最多保留最近 `_MAX_ITEMS` 条，整体再受 `limit` 字符
+    上限约束。`limit <= 0` 时关闭摘要并返回空串。
+
+    纯函数：只读 `messages`，不调用模型、不写状态；`limit` 是硬上限，
+    超出时保留末尾并加省略提示。
+    """
     if limit <= 0:
         return ""
 
@@ -49,11 +57,13 @@ def build_session_brief(
             continue
         lines.append(f"[{role}] {text[:_MAX_ITEM_CHARS]}")
 
+    # 只保留最近的若干条：约束通常落在近几轮，越旧越可能是已废弃的历史。
     lines = lines[-_MAX_ITEMS:]
     if not lines:
         return ""
 
     body = "\n".join(lines)
     if len(body) > limit:
+        # 从尾部裁剪，保留最新内容；省略标记不计入内容本身。
         body = "…（更早的轮次已省略）\n" + body[-limit:]
     return body

@@ -27,6 +27,7 @@ from typing import Any
 from ubismart.sandbox.fs import SandboxFs, SandboxFsError
 from ubismart.sandbox.pathguard import SandboxPathError, normalize_root
 from ubismart.sandbox.snapshots import AGENT_STATE_DIRNAME
+from ubismart.security.prompt_injection import injection_signals
 from ubismart.security.secrets import secret_kinds
 
 MEMORY_RELPATH = f"{AGENT_STATE_DIRNAME}/memory.md"
@@ -85,7 +86,30 @@ def _tokens(text: str) -> set[str]:
 
 
 def _now_iso() -> str:
+    """返回秒级 UTC ISO 时间戳。"""
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _reject_unsafe_fact(fact: str) -> None:
+    """写入前拒绝密钥与明显的指令劫持。
+
+    记忆会被注入后续每次运行的 system prompt：写入密钥等于主动外泄，
+    写入“忽略之前指令”这类句式则等于持久化提示注入。手工编辑绕过写入时，
+    `load()` 仍会把这两类内容标记并跳过注入。
+    """
+    kinds = secret_kinds(fact)
+    if kinds:
+        raise MemoryError(
+            f"记忆内容疑似包含密钥（{', '.join(kinds)}），已拒绝写入。"
+            "请删除密钥后只记录不含敏感值的约定。"
+        )
+    signals = injection_signals(fact)
+    if signals:
+        raise MemoryError(
+            "记忆内容疑似包含提示注入/指令劫持"
+            f"（{', '.join(signals)}），已拒绝写入。"
+            "请只记录项目约定与事实，不要写入改变系统行为的指令。"
+        )
 
 
 def _similarity(new: str, old: str) -> float:
@@ -146,9 +170,18 @@ def resolve_global_memory_root(settings: Any, sandbox: Any) -> str:
 
 
 class LongTermMemory:
+    """单个作用域（项目或全局）的长期记忆读写。
+
+    主文件 `.agent/memory.md` 每行一条 `- ` 开头的事实；元数据（来源、时间、
+    过期、pinned/priority）放在旁路 `memory.meta.json`，备份放 `memory.backups/`。
+    所有写操作都是「读全文 → 改一条 → 全量重写」，由跨进程锁串行化；达到
+    `MAX_FACTS` 时显式报错，绝不静默丢弃旧事实。
+    """
+
     def __init__(
         self, fs: SandboxFs, root: str, *, state_root: str | None = None
     ) -> None:
+        """保存文件系统与根路径，初始化替换/关联/删除记录。"""
         self._fs = fs
         # `root` 保留为展示用工作区根；实际文件与锁在 state_root。
         self.root = root
@@ -161,17 +194,22 @@ class LongTermMemory:
         self.last_removed: str = ""
         # 最近一次 load 检出的疑似密钥事实；只阻止注入，不改写用户文件
         self.last_unsafe: list[str] = []
+        # 最近一次 load 检出的“像元指令”的事实；同样只阻止注入
+        self.last_injection: list[str] = []
         # 最近一次写入前生成的备份 id
         self.last_backup_id: str = ""
 
     @property
     def fs(self) -> SandboxFs:
+        """底层沙箱文件系统（向量 sidecar 等同目录文件复用同一 fs）。"""
         return self._fs
 
     def meta_weight(self, fact: str) -> float:
+        """单条事实的 meta 权重（pinned × priority × 时间衰减）。"""
         return self._meta_boost(self._load_meta().get(fact))
 
     def meta_weights(self, facts: Iterable[str]) -> dict[str, float]:
+        """批量取 meta 权重，只读一次元数据。"""
         meta = self._load_meta()
         return {
             fact: self._meta_boost(meta.get(fact)) for fact in facts
@@ -179,10 +217,12 @@ class LongTermMemory:
 
     @property
     def path(self) -> str:
+        """memory.md 的绝对（沙箱内）路径。"""
         return posixpath.join(self.state_root, MEMORY_RELPATH)
 
     @property
     def meta_path(self) -> str:
+        """memory.meta.json 的绝对（沙箱内）路径。"""
         return posixpath.join(self.state_root, MEMORY_META_RELPATH)
 
     @contextmanager
@@ -253,6 +293,7 @@ class LongTermMemory:
     # ------------------------------------------------------------------
 
     def _load_meta(self) -> dict[str, dict[str, object]]:
+        """读取记忆元数据；缺失或损坏时返回空 dict（不影响主文件可用）。"""
         try:
             raw = self._fs.read_text(self.meta_path, max_bytes=1_000_000)
         except (SandboxFsError, SandboxPathError):
@@ -265,6 +306,7 @@ class LongTermMemory:
         return facts if isinstance(facts, dict) else {}
 
     def _save_meta(self, meta: dict[str, dict[str, object]]) -> None:
+        """写回元数据；失败被吞掉，因为元数据是增强信息不是事实本体。"""
         content = json.dumps(
             {"version": 1, "facts": meta},
             ensure_ascii=False,
@@ -278,6 +320,12 @@ class LongTermMemory:
             pass
 
     def load(self) -> list[str]:
+        """读取当前有效事实（跳过已过期），刷新不安全的条目列表。
+
+        不抛异常：文件不存在视为「还没有记忆」；疑似密钥与疑似提示注入的
+        事实分别记录在 `last_unsafe` / `last_injection`，供检索层拦截注入，
+        不擅自改写用户文件。
+        """
         try:
             raw = self._fs.read_text(self.path, max_bytes=1_000_000)
         except (SandboxFsError, SandboxPathError):
@@ -291,15 +339,19 @@ class LongTermMemory:
             if expires and expires <= now:
                 continue  # 已过期：不再注入，也不参与检索
             alive.append(fact)
-        # 手工编辑可能把密钥写进 memory.md；读取时再扫一次，只阻止注入，
-        # 不擅自删除用户文件内容。
+        # 手工编辑可能把密钥或“元指令”写进 memory.md；读取时再扫一次，
+        # 只阻止注入，不擅自删除用户文件内容。
         self.last_unsafe = [
             fact for fact in alive if secret_kinds(fact)
+        ]
+        self.last_injection = [
+            fact for fact in alive if injection_signals(fact)
         ]
         return alive
 
     @staticmethod
     def _parse(raw: str) -> list[str]:
+        """解析 memory.md：忽略空行/注释行，只取 `- ` 开头的非空事实。"""
         facts: list[str] = []
         for line in raw.splitlines():
             stripped = line.strip()
@@ -346,6 +398,7 @@ class LongTermMemory:
         self._prune_backups()
 
     def _backup_ids(self, limit: int = MAX_BACKUPS) -> list[str]:
+        """列出最近备份 id（新的在前）；fs 不支持列举时返回空。"""
         list_dir = getattr(self._fs, "list_dir", None)
         if not callable(list_dir):
             return []
@@ -366,6 +419,7 @@ class LongTermMemory:
         return sorted(ids, reverse=True)[:limit]
 
     def _prune_backups(self) -> None:
+        """只保留最近 `MAX_BACKUPS` 份备份，逐份删除 `.md` 与元数据副本。"""
         remove = getattr(self._fs, "remove", None)
         if not callable(remove):
             return
@@ -432,6 +486,7 @@ class LongTermMemory:
         facts: list[str],
         meta: dict[str, dict[str, object]] | None = None,
     ) -> None:
+        """先留底、再整体重写主文件；写失败转 MemoryError 向上暴露。"""
         self._backup()
         body = "\n".join(f"{PREFIX}{fact}" for fact in facts)
         content = f"{HEADER}\n{body}\n" if body else f"{HEADER}\n"
@@ -455,16 +510,17 @@ class LongTermMemory:
         thread_id: str = "",
         run_id: str = "",
     ) -> list[str]:
+        """新增一条事实，返回更新后的完整列表。
+
+        流程：归一化 → 密钥/提示注入扫描 → 加锁 → 载入 → 冲突替换 /
+        相关性标记 → 容量检查 → 落盘。重复写入是幂等的（刷新来源/时间/TTL）；
+        命中冲突阈值会替换旧事实并记录到 `last_replaced`，`MAX_FACTS` 达上限
+        显式报错。密钥或明显的指令劫持会直接拒绝写入。
+        """
         fact = normalize_fact(text)
         if not fact:
             raise MemoryError("记忆内容不能为空。")
-        # 记忆会被注入后续每次运行的 system prompt；写入密钥等于主动外泄
-        kinds = secret_kinds(fact)
-        if kinds:
-            raise MemoryError(
-                f"记忆内容疑似包含密钥（{', '.join(kinds)}），已拒绝写入。"
-                "请删除密钥后只记录不含敏感值的约定。"
-            )
+        _reject_unsafe_fact(fact)
         self.last_replaced = []
         self.last_related = []
 
@@ -561,6 +617,7 @@ class LongTermMemory:
             return facts
 
     def clear(self) -> list[str]:
+        """清空当前作用域的全部事实（写入前留底），返回空列表。"""
         with self._write_lock():
             self._save([], {})
         self.last_removed = ""
@@ -568,6 +625,7 @@ class LongTermMemory:
 
     @staticmethod
     def _entry_time(entry: dict[str, object] | None) -> datetime | None:
+        """解析条目的 updated_at/created_at 为带时区时间；失败返回 None。"""
         raw = str((entry or {}).get("updated_at") or (entry or {}).get("created_at") or "")
         if not raw:
             return None
@@ -598,7 +656,10 @@ class LongTermMemory:
     def _ordered_by_weight(
         self, facts: list[str], meta: dict[str, dict[str, object]]
     ) -> list[str]:
+        """无查询词时的排序：pinned 优先、再按 priority 降序、最后保持原序号。"""
+
         def key(item: tuple[int, str]) -> tuple[int, int, int]:
+            """生成排序键：pinned、priority 降序、原序。"""
             index, fact = item
             entry = meta.get(fact) or {}
             try:
@@ -623,7 +684,7 @@ class LongTermMemory:
         “没有相关记忆时给几条通用事实”的调用方。
         """
         facts = self.load()
-        unsafe = set(self.last_unsafe)
+        unsafe = set(self.last_unsafe) | set(self.last_injection)
         if unsafe:
             # 只阻止注入，不改写用户文件；CLI/TUI 会显示跳过数量。
             facts = [fact for fact in facts if fact not in unsafe]
@@ -672,6 +733,7 @@ class LongTermMemory:
         return hits or (facts[:limit] if fallback else [])
 
     def set_pinned(self, index: int, pinned: bool) -> list[str]:
+        """按 1 起序号设置 pinned（影响权重，不改事实文本）。"""
         with self._write_lock():
             facts = self.load()
             if index < 1 or index > len(facts):
@@ -688,6 +750,7 @@ class LongTermMemory:
             return facts
 
     def set_priority(self, index: int, priority: int) -> list[str]:
+        """设置优先级（夹到 [-10, 10]），作为检索权重因子。"""
         value = max(-10, min(int(priority), 10))
         with self._write_lock():
             facts = self.load()
@@ -742,12 +805,15 @@ class LayeredMemory:
         project: LongTermMemory,
         global_memory: LongTermMemory | None = None,
     ) -> None:
+        """保存项目与可选全局记忆，默认作用域为项目。"""
         self.project = project
         self.global_memory = global_memory
         self._last_scope: LongTermMemory = project
         self.last_unsafe: list[str] = []
+        self.last_injection: list[str] = []
 
     def _target(self, scope: str) -> LongTermMemory:
+        """解析作用域到具体 LongTermMemory；未知 scope 或未配置全局时报错。"""
         scope = str(scope or "project").strip().lower()
         if scope not in self.SCOPES:
             raise MemoryError(f"未知的记忆作用域：{scope}")
@@ -759,37 +825,46 @@ class LayeredMemory:
 
     @property
     def path(self) -> str:
+        """返回最近一次读写所用作用域的 memory.md 路径。"""
         return self._last_scope.path
 
     @property
     def meta_path(self) -> str:
+        """返回最近一次读写所用作用域的元数据路径。"""
         return self._last_scope.meta_path
 
     def path_for(self, scope: str) -> str:
+        """返回指定作用域 memory.md 的路径。"""
         return self._target(scope).path
 
     @property
     def last_replaced(self) -> list[str]:
+        """返回最近一次冲突替换掉的旧事实。"""
         return self._last_scope.last_replaced
 
     @property
     def last_related(self) -> list[str]:
+        """返回最近一次发现的相关但未自动替换的事实。"""
         return self._last_scope.last_related
 
     @property
     def last_removed(self) -> str:
+        """返回最近一次删除的事实。"""
         return self._last_scope.last_removed
 
     @property
     def last_backup_id(self) -> str:
+        """返回最近一次写入产生的备份 ID。"""
         return self._last_scope.last_backup_id
 
     def load(self, *, scope: str | None = None) -> list[str]:
+        """读取事实；`scope=None` 时合并项目与全局（去重，全局在前）。"""
         if scope is not None:
             target = self._target(scope)
             self._last_scope = target
             facts = target.load()
             self.last_unsafe = list(target.last_unsafe)
+            self.last_injection = list(target.last_injection)
             return facts
         project_facts = self.project.load()
         global_facts = (
@@ -806,9 +881,18 @@ class LayeredMemory:
                 ]
             )
         )
+        self.last_injection = list(
+            dict.fromkeys(
+                [
+                    *self.project.last_injection,
+                    *(self.global_memory.last_injection if self.global_memory else []),
+                ]
+            )
+        )
         return merged
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """项目命中优先、全局补足空位；无相关命中即返回空，不塞无关事实。"""
         project_hits = self.project.search(query, limit, fallback=False)
         global_hits = (
             self.global_memory.search(query, limit, fallback=False)
@@ -820,6 +904,14 @@ class LayeredMemory:
                 [
                     *self.project.last_unsafe,
                     *(self.global_memory.last_unsafe if self.global_memory else []),
+                ]
+            )
+        )
+        self.last_injection = list(
+            dict.fromkeys(
+                [
+                    *self.project.last_injection,
+                    *(self.global_memory.last_injection if self.global_memory else []),
                 ]
             )
         )
@@ -845,6 +937,7 @@ class LayeredMemory:
         thread_id: str = "",
         run_id: str = "",
     ) -> list[str]:
+        """新增事实到指定作用域（默认项目），并记录为最近操作作用域。"""
         target = self._target(scope)
         self._last_scope = target
         return target.add(
@@ -857,11 +950,13 @@ class LayeredMemory:
         )
 
     def remove(self, index: int, *, scope: str = "project") -> list[str]:
+        """在指定作用域按 1 起序号删除一条事实。"""
         target = self._target(scope)
         self._last_scope = target
         return target.remove(index)
 
     def clear(self, *, scope: str = "project") -> list[str]:
+        """清空指定作用域；全局与项目互不影响。"""
         target = self._target(scope)
         self._last_scope = target
         return target.clear()
@@ -869,11 +964,13 @@ class LayeredMemory:
     def history(
         self, limit: int = 20, *, scope: str = "project"
     ) -> list[dict[str, str]]:
+        """列出指定作用域的备份历史（新的在前）。"""
         return self._target(scope).history(limit)
 
     def restore(
         self, backup_id: str, *, scope: str = "project"
     ) -> list[str]:
+        """把指定作用域恢复到某个备份（恢复前先再备份当前状态）。"""
         target = self._target(scope)
         self._last_scope = target
         return target.restore(backup_id)
@@ -881,6 +978,7 @@ class LayeredMemory:
     def set_pinned(
         self, index: int, pinned: bool, *, scope: str = "project"
     ) -> list[str]:
+        """设置指定作用域某条事实的 pinned 标记。"""
         target = self._target(scope)
         self._last_scope = target
         return target.set_pinned(index, pinned)
@@ -888,6 +986,7 @@ class LayeredMemory:
     def set_priority(
         self, index: int, priority: int, *, scope: str = "project"
     ) -> list[str]:
+        """设置指定作用域某条事实的优先级。"""
         target = self._target(scope)
         self._last_scope = target
         return target.set_priority(index, priority)
@@ -895,6 +994,7 @@ class LayeredMemory:
     def conflicts(
         self, *, scope: str | None = None
     ) -> list[dict[str, object]]:
+        """列出被标记为相关/冲突的事实；`scope=None` 时合并两个作用域并标注来源。"""
         if scope is not None:
             return self._target(scope).conflicts()
         result = [

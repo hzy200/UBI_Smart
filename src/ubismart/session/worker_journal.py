@@ -64,6 +64,7 @@ _FINGERPRINT_TASK_FIELDS = (
 
 
 def _digest(payload: Any) -> str:
+    """稳定序列化后取 sha1 前 16 位；不可序列化时退回 repr。"""
     try:
         text = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, default=str
@@ -74,10 +75,12 @@ def _digest(payload: Any) -> str:
 
 
 def request_fingerprint(request: str) -> str:
+    """本轮用户请求的指纹；请求变化即视为不同，不能复用结果。"""
     return _digest({"request": str(request or "")})
 
 
 def task_fingerprint(task: dict[str, Any]) -> str:
+    """任务稳定字段的指纹；只取 `_FINGERPRINT_TASK_FIELDS` 且排除瞬时字段。"""
     payload = {
         key: task.get(key)
         for key in _FINGERPRINT_TASK_FIELDS
@@ -100,6 +103,7 @@ def workspace_fingerprint(summary: dict[str, Any]) -> str:
 
 
 def parse_roles(raw: str, *, default: tuple[str, ...]) -> set[str]:
+    """解析逗号分隔的角色串（小写去空白）；为空时回退 `default`。"""
     roles = {
         item.strip().lower()
         for item in str(raw or "").split(",")
@@ -109,6 +113,7 @@ def parse_roles(raw: str, *, default: tuple[str, ...]) -> set[str]:
 
 
 def _redact_value(value: Any) -> Any:
+    """递归对字符串脱敏；结构保持不变，保证仍可 JSON 序列化。"""
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
@@ -146,6 +151,7 @@ class WorkerJournal:
         enabled: bool = True,
         max_bytes: int = MAX_JOURNAL_BYTES,
     ) -> None:
+        """初始化；无 path 或禁用时不落盘，`max_bytes<=0` 表示不轮转。"""
         self.path = Path(path) if path else None
         self.enabled = bool(enabled and self.path)
         self.max_bytes = max(0, int(max_bytes or 0))
@@ -155,6 +161,7 @@ class WorkerJournal:
         self._cache_state: tuple[int, int] | None = None
 
     def _file_state(self) -> tuple[int, int] | None:
+        """日志文件 (mtime_ns, size) 快照；用来判断内存索引是否失效。"""
         if self.path is None:
             return None
         try:
@@ -170,6 +177,7 @@ class WorkerJournal:
         task_hash: str,
         workspace_hash: str,
     ) -> tuple[str, str, str, str]:
+        """结果复用键：四个指纹全部一致才视为可复用。"""
         return (thread_id, request_hash, task_hash, workspace_hash)
 
     def record(
@@ -184,6 +192,11 @@ class WorkerJournal:
         attempt: int,
         result: dict[str, Any],
     ) -> None:
+        """记录一次成功/部分的只读结果并落盘。
+
+        仅接受 `ALLOWED_STATUSES` 中的状态（implement 永不进入）。结果先裁剪
+        掉用量字段再脱敏，避免把上一次运行的 token 计入当前 run 的成本。
+        """
         if not self.enabled or self.path is None:
             return
         if status not in ALLOWED_STATUSES:
@@ -236,6 +249,7 @@ class WorkerJournal:
             self._cache_state = None
 
     def _load(self) -> dict[tuple[str, str, str, str], dict[str, Any]]:
+        """整文件加载为指纹键 → 记录；同一键以后写的最新一次成功为准。"""
         cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         if self.path is None or not self.path.exists():
             return cache
@@ -272,6 +286,10 @@ class WorkerJournal:
         workspace_hash: str,
         allow_statuses: set[str] | frozenset[str] = ALLOWED_STATUSES,
     ) -> dict[str, Any] | None:
+        """按四个指纹查找可复用结果；未命中、禁用或状态不允许时返回 None。
+
+        首次查找或文件变化时整文件加载一次，之后走内存索引。
+        """
         if not self.enabled:
             return None
         state = self._file_state()

@@ -135,6 +135,7 @@ REQUIRED_TOOLS = {
 
 @pytest.fixture
 def app(tmp_path):
+    """构造桌面模式 Web 应用夹具。"""
     settings = Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -146,6 +147,7 @@ def app(tmp_path):
 
 
 def test_control_routes_are_frozen(app) -> None:
+    """A1 依赖的控制面路由不得被拆分时删改；缺失即视为契约破坏。"""
     paths = {getattr(route, "path", "") for route in app.routes}
     paths.discard("")
     missing = CONTROL_ROUTES - paths
@@ -153,6 +155,7 @@ def test_control_routes_are_frozen(app) -> None:
 
 
 def test_event_contract_is_frozen() -> None:
+    """事件 type 判别集合与审批事件字段是前后端共享契约，必须稳定。"""
     types = {
         cls.model_fields["type"].default for cls in get_args(EventType)
     }
@@ -169,6 +172,7 @@ def test_event_contract_is_frozen() -> None:
 
 
 def test_sse_framing_and_suspension_are_frozen() -> None:
+    """SSE 的 `data:`/`id:` 帧格式与「哪些事件代表挂起」的判定都锁定。"""
     event = RunStarted(thread_id="t1")
     assert _sse(event).startswith("data: ")
     frame = _sse_with_id(event, 3)
@@ -183,6 +187,7 @@ def test_sse_framing_and_suspension_are_frozen() -> None:
 
 
 def test_frontend_is_built_from_ts_source() -> None:
+    """静态 app.js 必须由 esbuild 从 TS 生成，禁止手改构建产物。"""
     source = Path("src/ubismart/web/frontend/src/app.ts")
     built = Path("src/ubismart/web/static/app.js")
     assert source.is_file()
@@ -192,6 +197,7 @@ def test_frontend_is_built_from_ts_source() -> None:
 
 
 def test_native_service_packaging_assets_exist() -> None:
+    """原生服务打包所需的脚本、入口与 systemd/计划任务模板必须随仓库发布。"""
     for path in (
         "scripts/build_services.py",
         "src/ubismart/servers/control_server.py",
@@ -203,6 +209,7 @@ def test_native_service_packaging_assets_exist() -> None:
 
 
 def test_session_and_tool_contract_are_frozen() -> None:
+    """会话配置字段与工具清单同样是对外契约，A4 拆分后必须全部保留。"""
     fields = set(SessionConfig.__dataclass_fields__)
     assert {
         "thread_id",

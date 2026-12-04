@@ -17,6 +17,7 @@ from ubismart.sandbox.wsl_exec import (
 
 
 def _sandbox(**overrides: Any) -> WslSandbox:
+    """构造短冷却的 WSL 沙箱，便于测试里快速等待熔断恢复。"""
     base = {
         "persistent_shell": False,
         "shell_timeout": 5,
@@ -32,22 +33,27 @@ def _sandbox(**overrides: Any) -> WslSandbox:
 
 
 def _ok(stdout: str = "ok") -> ExecResult:
+    """构造成功执行结果。"""
     return ExecResult(command="x", exit_code=0, stdout=stdout, stderr="", duration_ms=1)
 
 
 def _failed(stderr: str = "boom") -> ExecResult:
+    """构造非零退出的执行结果。"""
     return ExecResult(command="x", exit_code=1, stdout="", stderr=stderr, duration_ms=1)
 
 
 def _raise(*_args: Any, **_kwargs: Any) -> ExecResult:
+    """模拟 wsl.exe 不可用异常。"""
     raise WslUnavailableError("wsl.exe 不可用")
 
 
 def test_transport_failures_open_the_breaker(monkeypatch) -> None:
+    """连续传输失败达阈值即熔断，之后不再启动 wsl.exe 而是直接 fail fast。"""
     sandbox = _sandbox()
     calls = 0
 
     def boom(*args: Any, **kwargs: Any) -> ExecResult:
+        """记录调用次数并抛出 WSL 不可用。"""
         nonlocal calls
         calls += 1
         raise WslUnavailableError("wsl.exe 不可用")
@@ -72,6 +78,7 @@ def test_half_open_probe_is_released_when_the_slot_times_out(
     sandbox = _sandbox()
 
     def boom(*_args: Any, **_kwargs: Any) -> ExecResult:
+        """模拟传输持续失败。"""
         raise WslUnavailableError("wsl.exe 不可用")
 
     monkeypatch.setattr(sandbox, "_exec", boom)
@@ -83,6 +90,7 @@ def test_half_open_probe_is_released_when_the_slot_times_out(
     time.sleep(0.15)
 
     def slot_timeout(*_args: Any, **_kwargs: Any) -> ExecResult:
+        """模拟本地并发槽位等待超时。"""
         raise ResourceTimeout("wsl", 10)
 
     monkeypatch.setattr(sandbox, "_exec", slot_timeout)
@@ -101,6 +109,7 @@ def test_persistent_session_is_retried_after_cooldown(monkeypatch) -> None:
     session_calls = 0
 
     def flaky_session(*_args: Any, **_kwargs: Any) -> ExecResult:
+        """首次抛会话异常，之后返回成功。"""
         nonlocal session_calls
         session_calls += 1
         if session_calls == 1:
@@ -123,6 +132,7 @@ def test_persistent_session_is_retried_after_cooldown(monkeypatch) -> None:
 
 
 def test_normal_command_failures_do_not_open_the_breaker(monkeypatch) -> None:
+    """命令非零退出是业务失败而非传输失败，不应触发熔断。"""
     sandbox = _sandbox()
     monkeypatch.setattr(sandbox, "_exec", lambda *a, **k: _failed("test failed"))
 
@@ -133,6 +143,7 @@ def test_normal_command_failures_do_not_open_the_breaker(monkeypatch) -> None:
 
 
 def test_wsl_error_output_counts_as_a_transport_failure(monkeypatch) -> None:
+    """stderr 里出现 WSL_E_* 错误码时也要按传输失败计入熔断。"""
     sandbox = _sandbox()
     monkeypatch.setattr(
         sandbox,
@@ -147,6 +158,7 @@ def test_wsl_error_output_counts_as_a_transport_failure(monkeypatch) -> None:
 
 
 def test_timeout_is_a_command_failure_not_a_transport_failure(monkeypatch) -> None:
+    """命令超时（exit 124）只算命令失败，不应把 WSL 判为不可用。"""
     sandbox = _sandbox()
     monkeypatch.setattr(
         sandbox,
@@ -168,10 +180,12 @@ def test_timeout_is_a_command_failure_not_a_transport_failure(monkeypatch) -> No
 
 
 def test_half_open_probe_closes_the_breaker(monkeypatch) -> None:
+    """冷却后的半开探测若成功，熔断器闭合、恢复正常执行。"""
     sandbox = _sandbox()
     calls = 0
 
     def flaky(*args: Any, **kwargs: Any) -> ExecResult:
+        """前三次抛 WSL 不可用，之后成功。"""
         nonlocal calls
         calls += 1
         if calls <= 3:
@@ -190,10 +204,12 @@ def test_half_open_probe_closes_the_breaker(monkeypatch) -> None:
 
 
 def test_health_is_cached_and_force_reexecutes(monkeypatch) -> None:
+    """健康检查在 TTL 内复用结果；force 时强制重探，失败返回 False。"""
     sandbox = _sandbox(wsl_health_ttl_s=60)
     calls = 0
 
     def healthy(*args: Any, **kwargs: Any) -> ExecResult:
+        """返回健康探测标记并记录调用次数。"""
         nonlocal calls
         calls += 1
         return _ok("__AGENT_HEALTH_OK__")
@@ -209,6 +225,7 @@ def test_health_is_cached_and_force_reexecutes(monkeypatch) -> None:
 
 
 def test_saturation_with_high_latency_lowers_the_limit() -> None:
+    """观测窗口内延迟持续高于目标且接近饱和时，自适应下调并发上限。"""
     settings = Settings(
         _env_file=None,
         concurrency_wsl_adaptive=True,
@@ -231,6 +248,7 @@ def test_saturation_with_high_latency_lowers_the_limit() -> None:
 
 
 def test_low_latency_recovers_toward_the_ceiling() -> None:
+    """低延迟的观测结果让并发放宽，逐步回升直至上限。"""
     settings = Settings(
         _env_file=None,
         concurrency_wsl_adaptive=True,
@@ -254,9 +272,11 @@ def test_low_latency_recovers_toward_the_ceiling() -> None:
 
 
 def test_health_disabled_never_runs_a_probe(monkeypatch) -> None:
+    """关闭健康检查时永远不探测，直接视为可用。"""
     sandbox = _sandbox(wsl_health_check_enabled=False)
 
     def boom(*args: Any, **kwargs: Any) -> ExecResult:
+        """健康检查关闭时若被探测即失败。"""
         raise AssertionError("不应该探测")
 
     monkeypatch.setattr(sandbox, "_exec", boom)

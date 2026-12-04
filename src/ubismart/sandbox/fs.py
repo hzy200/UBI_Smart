@@ -57,7 +57,18 @@ SOURCES_MARKER = "AGENT_INDEX_JSON:"
 
 
 class SandboxFs:
-    """工作区内的文件读写。"""
+    """工作区内的文件读写，所有路径都要过双重校验。
+
+    - **精确**：内容经 base64 传输，写入按原始字节落盘，不做换行/编码转换；
+    - **原子替换**：先写同目录临时文件再 `mv`，读者只会看到旧版或完整新版；
+    - **可回滚**：本层只负责原子替换；需要回滚的调用方必须在写前用
+      `SnapshotStore` 留底（文件工具的标准路径就是这样做的）；
+    - **路径硬约束**：词法归一化后，脚本内再 `realpath` 确认没被符号链接
+      带出工作区，悬空链接也算。
+
+    写操作不保证“绝对不写半截文件”之外的备份；备份是快照层的职责，
+    这样 `write_many` 等内部产物也能复用同一套写路径。
+    """
 
     def __init__(
         self,
@@ -66,6 +77,7 @@ class SandboxFs:
         *,
         cache: MutableMapping[str, bytes] | None = None,
     ) -> None:
+        """绑定执行后端、工作区根与可选的 run 级只读缓存。"""
         self._sandbox = sandbox
         self.root = root
         self._real_root: str | None = None
@@ -94,10 +106,12 @@ class SandboxFs:
         include_data: bool = False,
         max_bytes: int | None = None,
     ) -> str:
+        """生成状态/内容读取脚本；`max_bytes` 在脚本内生效。"""
         return stat_script(path, include_data=include_data, max_bytes=max_bytes)
 
     @staticmethod
     def _parse_stat(stdout: str) -> tuple[FileStat, bytes | None]:
+        """解析脚本输出为状态与可选内容。"""
         return parse_stat(stdout)
 
     def stat(self, path: str) -> FileStat:
@@ -280,7 +294,10 @@ class SandboxFs:
         return lexical, info, text
 
     def write_text(self, path: str, content: str) -> int:
-        """写入文本（覆盖或新建），自动创建父目录。返回写入字节数。"""
+        """写入文本（覆盖或新建），自动创建父目录。返回写入字节数。
+
+        文本统一按 UTF-8 编码；备份仍由调用方在写前通过快照层完成。
+        """
         return self.write_bytes(path, content.encode("utf-8"))
 
     def write_bytes(self, path: str, data: bytes) -> int:
@@ -292,6 +309,9 @@ class SandboxFs:
 
         存在性判定用 `-e || -L`：悬空符号链接的 `-e` 为假，只判 `-e` 会跳过校验，
         再顺着链接把内容写到工作区外。
+
+        本函数**不做备份**：需要可回滚的调用方在写入前调用 `SnapshotStore`。
+        `base64` 只用于传输，解码后的字节原样落盘，保证替换是精确的。
         """
         lexical = ensure_inside(path, self.root, cwd=self.root)
         if self._cache is not None:

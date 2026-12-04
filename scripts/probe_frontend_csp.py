@@ -1,4 +1,8 @@
-"""Full pywebview smoke test for the CSP build with stubbed API."""
+"""Full pywebview smoke test for the CSP build with stubbed API.
+
+用 pywebview 打开本地静态前端，API 全部用桩数据，校验 CSP 下页面渲染与
+交互（侧栏、设置、命令面板、主题、快速打开）不报错。仅本机手工冒烟。
+"""
 
 from __future__ import annotations
 
@@ -91,10 +95,14 @@ CSP = (
 
 
 class Handler(BaseHTTPRequestHandler):
+    """静态文件 + API 桩的本地 HTTP 处理器；index.html 附带 CSP 头。"""
+
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        """静默访问日志，避免冒烟输出刷屏。"""
         return
 
     def _json(self, payload: dict) -> None:
+        """返回 JSON 响应（桩 API 统一走这里）。"""
         body = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -103,6 +111,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
+        """路由：桩 API → 静态文件 → 404；未知 /api/ 一律返回空对象。"""
         path = urlparse(self.path).path
         if path in STUBS:
             self._json(STUBS[path])
@@ -141,6 +150,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    """启动本地桩服务与 pywebview 窗口，跑一组交互断言后退出。"""
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -149,6 +159,7 @@ def main() -> int:
     )
 
     def check() -> None:
+        """窗口加载后逐项驱动 UI 并打印 JSON 结果（需要真实 GUI 环境）。"""
         time.sleep(3.0)
         results = {}
         results["app_display"] = window.evaluate_js(

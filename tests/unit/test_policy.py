@@ -1,3 +1,5 @@
+"""命令分级回归矩阵：只读/低写/变更/危险四级与各类绕过面。"""
+
 from __future__ import annotations
 
 import pytest
@@ -23,6 +25,7 @@ pytestmark = pytest.mark.regression
     ],
 )
 def test_read_only(command: str) -> None:
+    """只读命令被归类为 L0，可自动执行。"""
     assert classify(command).level is CommandLevel.READ
 
 
@@ -35,6 +38,7 @@ def test_read_only(command: str) -> None:
     ],
 )
 def test_low_write(command: str) -> None:
+    """低风险写操作归类为 L1。"""
     assert classify(command).level is CommandLevel.LOW_WRITE
 
 
@@ -49,6 +53,7 @@ def test_low_write(command: str) -> None:
     ],
 )
 def test_mutate(command: str) -> None:
+    """变更性/安装/推送等操作归类为 L2。"""
     assert classify(command).level is CommandLevel.MUTATE
 
 
@@ -97,7 +102,55 @@ def test_file_mutation_via_shell_is_not_auto_allowed(command: str) -> None:
     ],
 )
 def test_danger(command: str) -> None:
+    """危险命令统一升到 L3。"""
     assert classify(command).level is CommandLevel.DANGER
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "whoami",
+        "id",
+        "id -u",
+        "id -Gn",
+        "uname",
+        "uname -a",
+        "uname -r",
+        "hostname",
+        "hostname -I",
+        "hostname -i",
+        "hostname --fqdn",
+        "hostname foo",
+        "nproc",
+        "nproc --all",
+        "free",
+        "free -m",
+        "df",
+        "df -h",
+    ],
+)
+def test_system_and_network_info_reads_are_danger(command: str) -> None:
+    """本机系统/网络指纹即使只读也必须人工确认，不能被 approve 自动放行。"""
+    verdict = classify(command)
+    assert verdict.level is CommandLevel.DANGER, verdict
+    assert not verdict.auto_allowed
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <(uname -a)",
+        "diff <(ls) <(ls)",
+    ],
+)
+def test_process_substitution_cannot_hide_info_reads(command: str) -> None:
+    """`cat <(uname)` 会执行子命令，不能按普通只读 cat 放行。"""
+    assert classify(command).level is CommandLevel.DANGER, classify(command)
+
+
+def test_command_query_of_sensitive_binary_stays_read_only() -> None:
+    """只查二进制位置、不执行也不读取信息，仍可自动放行。"""
+    assert classify("command -v uname").level is CommandLevel.READ
 
 
 def test_composite_takes_max_level() -> None:
@@ -110,15 +163,18 @@ def test_composite_takes_max_level() -> None:
 
 
 def test_quoted_separator_is_not_split() -> None:
+    """引号内的 && 不当作命令分隔符。"""
     verdict = classify("""echo "a && b" """.strip())
     assert verdict.level is CommandLevel.READ
 
 
 def test_empty_command() -> None:
+    """空白命令按只读处理。"""
     assert classify("   ").level is CommandLevel.READ
 
 
 def test_auto_allowed_only_for_read_and_low_write() -> None:
+    """自动放行仅限 L0/L1，变更与危险不放行。"""
     assert classify("ls").auto_allowed
     assert classify("mkdir x").auto_allowed
     assert not classify("git commit -m x").auto_allowed
@@ -216,6 +272,7 @@ def test_relative_paths_stay_auto_allowed(command: str) -> None:
     ],
 )
 def test_sed_is_read_only_unless_in_place(command: str, level: CommandLevel) -> None:
+    """sed 默认只读，只有原地写才升级。"""
     assert classify(command).level == level
 
 
@@ -255,8 +312,6 @@ def test_sed_combined_short_options_are_mutate(
         "xxd -s 16 in.bin out.hex",
         "date -s '2026-01-01'",
         "date --set='2026-01-01'",
-        "hostname foo",
-        "hostname -F hostname.txt",
         "file -C -m magic",
     ],
 )
@@ -281,13 +336,12 @@ def test_read_commands_with_write_arguments_are_mutate(command: str) -> None:
         "xxd -l 16 in.bin",
         "date -d @0",
         "date -Iseconds",
-        "hostname -i",
-        "hostname --fqdn",
         "file -c magic",
         "file README.md",
     ],
 )
 def test_read_commands_stay_read_only_for_read_forms(command: str) -> None:
+    """只读形态的同类命令仍保持 L0。"""
     assert classify(command).level is CommandLevel.READ, classify(command)
 
 
@@ -359,6 +413,7 @@ def test_shell_wrapper_hidden_in_literal_is_not_dangerous() -> None:
     ],
 )
 def test_inert_literal_matrix(command: str) -> None:
+    """引号/ANSI-C 字面量保持只读或低写。"""
     assert classify(command).level <= CommandLevel.LOW_WRITE, classify(command)
 
 
@@ -375,6 +430,7 @@ def test_inert_literal_matrix(command: str) -> None:
     ],
 )
 def test_executed_content_matrix_is_dangerous(command: str) -> None:
+    """会被执行的引号内容一律 L3。"""
     assert classify(command).level is CommandLevel.DANGER, classify(command)
 
 
@@ -396,6 +452,7 @@ def test_whole_tree_git_add_requires_confirmation(command: str) -> None:
 
 @pytest.mark.parametrize("command", ["git add src/a.py", "git add src/"])
 def test_targeted_git_add_stays_low_write(command: str) -> None:
+    """指定路径的 git add 仍是 L1。"""
     assert classify(command).level is CommandLevel.LOW_WRITE
 
 
@@ -404,6 +461,7 @@ def test_targeted_git_add_stays_low_write(command: str) -> None:
     ["git add .agent/backups/x", "cat .agent/memory.md", "ls .agent/audit"],
 )
 def test_agent_state_dir_requires_confirmation(command: str) -> None:
+    """命中 .agent 目录的访问升到 L2。"""
     assert classify(command).level is CommandLevel.MUTATE, classify(command)
 
 
@@ -416,6 +474,7 @@ def test_agent_prefix_does_not_overmatch(command: str) -> None:
 # ---------------- `command` 内建：只能查询位置，不能整体放行 ----------------
 
 def test_command_builtin_queries_are_read_only() -> None:
+    """command -v/-V 只查询位置，属只读。"""
     assert classify("command -v git").level is CommandLevel.READ
     assert classify("command -V git").level is CommandLevel.READ
 
@@ -430,6 +489,7 @@ def test_command_builtin_queries_are_read_only() -> None:
     ],
 )
 def test_command_builtin_cannot_hide_execution(command: str) -> None:
+    """command 内建不能借此绕过执行分级。"""
     assert classify(command).level is not CommandLevel.READ, classify(command)
 
 
@@ -455,6 +515,7 @@ def test_command_builtin_cannot_hide_execution(command: str) -> None:
 def test_git_read_and_write_forms_are_distinguished(
     command: str, level: CommandLevel
 ) -> None:
+    """git 子命令按读/写形态区分等级。"""
     assert classify(command).level is level, classify(command)
 
 
@@ -477,10 +538,12 @@ def test_git_restore_is_not_low_write() -> None:
     ],
 )
 def test_rm_recursive_is_danger(command: str) -> None:
+    """递归删除无论 flag 写法都归 L3。"""
     assert classify(command).level is CommandLevel.DANGER, classify(command)
 
 
 def test_rm_without_recursive_is_still_mutate() -> None:
+    """非递归 rm 仍是 L2。"""
     assert classify("rm -f file.txt").level is CommandLevel.MUTATE
     assert classify("rm file.txt").level is CommandLevel.MUTATE
 
@@ -488,11 +551,13 @@ def test_rm_without_recursive_is_still_mutate() -> None:
 # ---------------- 环境变量前缀：不能劫持命令解析 ----------------
 
 def test_unsafe_env_prefix_is_danger() -> None:
+    """危险环境变量前缀劫持升到 L3。"""
     assert classify("PATH=/tmp ls").level is CommandLevel.DANGER
     assert classify("LD_PRELOAD=/tmp/x.so ls").level is CommandLevel.DANGER
     assert classify("FOO=bar ls").level is CommandLevel.READ
 
 
 def test_export_of_unsafe_variable_is_danger() -> None:
+    """export 危险变量升到 L3，普通变量为 L2。"""
     assert classify("export PATH=/tmp").level is CommandLevel.DANGER
     assert classify("export FOO=bar").level is CommandLevel.MUTATE

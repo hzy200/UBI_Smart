@@ -10,7 +10,10 @@ from ubismart.servers.agent_server import create_agent_app
 
 
 class FakeCaller:
+    """broker 调用桩：断言注册参数并回传 handle 摘要。"""
+
     def call(self, kind, *, workspace, payload, grant_id=""):
+        """断言类型与空 workspace，返回注册结果（含 handle）。"""
         assert kind == "host.workspace.register"
         assert workspace == {}
         return {
@@ -22,11 +25,15 @@ class FakeCaller:
 
 
 class FakeAcceptor:
+    """acceptor 桩：仅对已知 a2l_id 返回调用器。"""
+
     def caller_for(self, a2l_id):
+        """按 a2l_id 返回 FakeCaller 或 None。"""
         return FakeCaller() if a2l_id == "a2l-1" else None
 
 
 def test_host_workspace_register_route(tmp_path) -> None:
+    """注册路由经 acceptor 调用 broker，只回传 handle 与元数据。"""
     settings = Settings(
         _env_file=None,
         AGENT_AGENT_DATA_ROOT=str(tmp_path),
@@ -56,6 +63,7 @@ def test_host_workspace_register_route(tmp_path) -> None:
 
 
 def test_host_workspace_register_route_requires_a2l(tmp_path) -> None:
+    """未配置 acceptor/host broker 时注册返回 503。"""
     settings = Settings(
         _env_file=None,
         AGENT_AGENT_DATA_ROOT=str(tmp_path),

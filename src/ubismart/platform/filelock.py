@@ -23,6 +23,11 @@ _THREAD_LOCKS_GUARD = threading.Lock()
 
 
 def _thread_lock_for(path: Path) -> threading.RLock:
+    """返回该路径对应的进程内可重入锁（按归一化路径懒创建并复用）。
+
+    同一进程内多个线程各开句柄时 OS 锁可能不互斥，所以先拿线程锁；
+    `resolve()` 失败（路径尚不可解析）时退回 `absolute()` 仍能得到稳定键。
+    """
     try:
         # Windows 路径大小写不敏感；不归一化会让同一文件拿到两把线程锁。
         key = os.path.normcase(str(path.resolve()))
@@ -40,6 +45,7 @@ class FileLock(AbstractContextManager["FileLock"]):
     """跨线程 + 跨进程排他锁；OS 锁不可用时退化为仅线程锁。"""
 
     def __init__(self, path: str | Path) -> None:
+        """保存锁路径并准备线程锁，OS 锁状态延迟判定。"""
         self.path = Path(path)
         self._file: Any = None
         self._thread_lock = _thread_lock_for(self.path)
@@ -48,6 +54,7 @@ class FileLock(AbstractContextManager["FileLock"]):
         self.degraded = False
 
     def __enter__(self) -> FileLock:
+        """先拿线程 RLock，再尝试 OS 文件锁；任何失败都置 `degraded` 而不抛。"""
         self._thread_lock.acquire()
         self._thread_locked = True
         try:
@@ -71,7 +78,11 @@ class FileLock(AbstractContextManager["FileLock"]):
                     self.degraded = True
             else:
                 try:
-                    msvcrt.locking(self._file.fileno(), msvcrt.LK_LOCK, 1)
+                    msvcrt.locking(  # type: ignore[attr-defined]
+                        self._file.fileno(),
+                        msvcrt.LK_LOCK,  # type: ignore[attr-defined]
+                        1,
+                    )
                 except OSError:
                     self.degraded = True
         except OSError:
@@ -80,6 +91,7 @@ class FileLock(AbstractContextManager["FileLock"]):
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
+        """释放 OS 锁并关闭句柄，最后无论成败都释放线程锁。"""
         try:
             if self._file is not None:
                 try:
@@ -87,8 +99,10 @@ class FileLock(AbstractContextManager["FileLock"]):
                     try:
                         import msvcrt
 
-                        msvcrt.locking(
-                            self._file.fileno(), msvcrt.LK_UNLCK, 1
+                        msvcrt.locking(  # type: ignore[attr-defined]
+                            self._file.fileno(),
+                            msvcrt.LK_UNLCK,  # type: ignore[attr-defined]
+                            1,
                         )
                     except ImportError:
                         import fcntl
@@ -114,9 +128,11 @@ class NullLock(AbstractContextManager["NullLock"]):
     degraded = False
 
     def __enter__(self) -> NullLock:
+        """无锁占位：直接返回自身，接口与 `FileLock` 对齐。"""
         return self
 
     def __exit__(self, *exc_info: Any) -> None:
+        """无锁占位：不做任何清理。"""
         return None
 
 
@@ -127,4 +143,5 @@ def lock_path_for(path: str | Path) -> Path:
 
 
 def file_lock(path: str | Path | None) -> FileLock | NullLock:
+    """按路径返回文件锁；`None` 表示无宿主路径（如纯内存/测试）用空锁。"""
     return FileLock(path) if path is not None else NullLock()

@@ -17,6 +17,10 @@ from ubismart.workspace.browse import (
 
 
 def test_list_directory_is_relative_and_hides_noise(tmp_path) -> None:
+    """目录列表用相对路径，过滤 .git/__pycache__ 等噪声，并区分文件与目录。
+
+    子目录查询返回的 path 也要拼上父级前缀（如 src/a.py），方便前端定位。
+    """
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("print(1)\n", encoding="utf-8")
     (tmp_path / ".git").mkdir()
@@ -36,6 +40,7 @@ def test_list_directory_is_relative_and_hides_noise(tmp_path) -> None:
 
 
 def test_read_file_reports_binary_and_truncation(tmp_path) -> None:
+    """文本可读；二进制被识别并拒绝按文本处理；超大文件被截断。"""
     (tmp_path / "a.txt").write_text("你好", encoding="utf-8")
     data = read_text_file(str(tmp_path), "a.txt")
     assert data["content"] == "你好"
@@ -51,6 +56,7 @@ def test_read_file_reports_binary_and_truncation(tmp_path) -> None:
 
 
 def test_read_file_embeds_small_images(tmp_path) -> None:
+    """小图片内联为 data URL；SVG 当文本处理；超过上限的图片标记过大且不内联。"""
     from ubismart.workspace.browse import MAX_IMAGE_BYTES
 
     png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -77,6 +83,7 @@ def test_read_file_embeds_small_images(tmp_path) -> None:
 
 
 def test_search_matches_paths_and_content_without_secrets(tmp_path) -> None:
+    """搜索同时命中路径与内容，但排除 .env 等敏感文件与 node_modules。"""
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "main.py").write_text(
         "def needle():\n    return 1\n", encoding="utf-8"
@@ -98,6 +105,7 @@ def test_search_matches_paths_and_content_without_secrets(tmp_path) -> None:
 
 
 def test_search_is_bounded(tmp_path) -> None:
+    """命中数达到 limit 即停止，并在结果里标记 truncated。"""
     for index in range(10):
         (tmp_path / f"hit-{index}.txt").write_text("hit\n", encoding="utf-8")
     data = search_workspace(str(tmp_path), "hit", limit=3)
@@ -106,6 +114,7 @@ def test_search_is_bounded(tmp_path) -> None:
 
 
 def test_paths_cannot_escape_workspace(tmp_path) -> None:
+    """父级穿越、绝对路径、绕行穿越都要抛 BrowseError，不能读到工作区外。"""
     for bad in ("../x", "/etc/passwd", "a/../../x"):
         with pytest.raises(BrowseError):
             list_directory(str(tmp_path), bad)
@@ -113,7 +122,9 @@ def test_paths_cannot_escape_workspace(tmp_path) -> None:
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git 不可用")
 def test_git_summary_reads_status_and_log(tmp_path) -> None:
+    """真实 git 仓库下摘要读出提交标题、变更清单与 diff（无 git 时跳过）。"""
     def git(*args: str) -> None:
+        """在临时仓库里执行 git 命令并断言成功。"""
         subprocess.run(
             ["git", "-C", str(tmp_path), *args],
             check=True,
@@ -137,5 +148,6 @@ def test_git_summary_reads_status_and_log(tmp_path) -> None:
 
 
 def test_non_repo_is_reported(tmp_path) -> None:
+    """非 git 目录返回 is_repo=False，而不是报错。"""
     data = git_summary(str(tmp_path))
     assert data["is_repo"] is False

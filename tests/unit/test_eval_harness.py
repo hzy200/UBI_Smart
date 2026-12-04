@@ -22,6 +22,7 @@ EVAL_DIR = Path(__file__).resolve().parents[1] / "eval"
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
+from answer_judge_dataset import ANSWER_JUDGE_CASES  # noqa: E402
 from harness import (  # noqa: E402
     _NO_TESTS_RE,
     _WRITE_TOOLS,
@@ -60,11 +61,13 @@ from repogen import (  # noqa: E402
 )
 from tasks import TASKS  # noqa: E402
 from tasks_long import LONG_TASKS  # noqa: E402
+from tasks_reasoning import TASKS_REASONING  # noqa: E402
 
 IDS = [task.id for task in TASKS]
 
 
 def _write(task, root: Path, files: dict[str, str]) -> None:
+    """把 {相对路径: 内容} 写到 root 下，自动创建父目录。"""
     for relpath, content in files.items():
         target = root / relpath
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -86,6 +89,7 @@ def _write_seed(task, root: Path) -> None:
 # --------------------------------------------------------------------------
 
 def test_task_ids_are_unique() -> None:
+    """任务 id 必须唯一，否则汇总与 --repeat 会把两份结果当成同一个任务。"""
     duplicates = [task_id for task_id, count in Counter(IDS).items() if count > 1]
     assert not duplicates, f"任务 id 重复：{duplicates}"
 
@@ -122,6 +126,7 @@ def test_the_baseline_is_wide_enough_to_mean_something() -> None:
 
 @pytest.mark.parametrize("task", TASKS, ids=IDS)
 def test_task_is_well_formed(task) -> None:
+    """每个任务都要有指令、测试、源码种子、合法档位，且三类路径互不重叠。"""
     assert task.prompt.strip(), "任务必须有指令"
     assert task.tests, "任务必须带测试文件，否则判定无从谈起"
     assert task.sources, "任务必须带源码种子"
@@ -283,6 +288,7 @@ def test_clean_refuses_paths_outside_the_eval_dir() -> None:
 # --------------------------------------------------------------------------
 
 def _result(task_id: str, verdict: str = "passed", **kwargs) -> TaskResult:
+    """构造一条最小的逐任务结果，便于测试汇总逻辑。"""
     return TaskResult(
         task_id=task_id, category="debug", tier=BASIC, verdict=verdict, **kwargs
     )
@@ -352,6 +358,7 @@ def test_worker_cost_and_total_tokens_include_orchestrator_workers() -> None:
 
 
 def test_worker_parallelism_and_merge_quality() -> None:
+    """worker 并行度 = worker 耗时 / 主耗时；合并成功率与冲突率按合并尝试次数算。"""
     summary = mechanism_summary([
         _result(
             "a",
@@ -378,6 +385,7 @@ def test_worker_parallelism_and_merge_quality() -> None:
 
 
 def test_context_profile_counts_injected_text() -> None:
+    """上下文画像按字段统计注入字符数：repo_map、指令、任务数、worker 摘要/发现。"""
     profile = context_profile_of(
         {
             "repo_summary": {"repo_map": "abc", "file_count": 2},
@@ -418,6 +426,7 @@ def test_context_profile_counts_injected_text() -> None:
 
 
 def test_aggregate_runs_keeps_the_worst_context_profile() -> None:
+    """跨轮聚合时上下文画像取最坏的一份（更大字符/token），而非求和或取平均。"""
     small = summarize([
         _result(
             "t",
@@ -443,6 +452,7 @@ def test_aggregate_runs_keeps_the_worst_context_profile() -> None:
 
 
 def _budget_task(tier: str = BASIC, **kwargs) -> EvalTask:
+    """构造一个最小任务对象，用于预算解析测试。"""
     return EvalTask(
         id=f"budget-{tier}",
         category=DEBUG,
@@ -455,6 +465,7 @@ def _budget_task(tier: str = BASIC, **kwargs) -> EvalTask:
 
 
 def test_token_budget_defaults_and_override() -> None:
+    """token 预算按档位取默认值，任务显式声明时优先用覆盖值。"""
     assert token_budget_for(_budget_task(BASIC)) == TOKEN_BUDGET_BY_TIER[BASIC]
     assert token_budget_for(_budget_task(DEEP)) == TOKEN_BUDGET_BY_TIER[DEEP]
     assert token_budget_for(_budget_task(LONG)) == TOKEN_BUDGET_BY_TIER[LONG]
@@ -462,6 +473,7 @@ def test_token_budget_defaults_and_override() -> None:
 
 
 def test_budget_exceeded_is_reported() -> None:
+    """预算超限的任务数要能被机制块汇总出来。"""
     summary = mechanism_summary([
         _result("a", budget_exceeded=True),
         _result("b"),
@@ -481,6 +493,7 @@ def test_harness_approvals_are_reported() -> None:
 
 
 def test_cache_hit_rate_is_reported() -> None:
+    """缓存命中率按 命中 /（命中 + 未命中）token 计算，并统计回报任务数。"""
     summary = mechanism_summary([
         _result("a", cache_hit_tokens=100, cache_miss_tokens=300),
         _result("b", cache_hit_tokens=50, cache_miss_tokens=50),
@@ -493,6 +506,7 @@ def test_cache_hit_rate_is_reported() -> None:
 
 
 def test_cache_is_none_when_nobody_reported() -> None:
+    """没人回报缓存 token 时命中率是 None，不能当成 0。"""
     summary = mechanism_summary([_result("a")])
     assert summary["cache_hit_tokens"] is None
     assert summary["cache_miss_tokens"] is None
@@ -500,6 +514,7 @@ def test_cache_is_none_when_nobody_reported() -> None:
 
 
 def test_merge_mechanisms_sums_cache() -> None:
+    """多轮合并时缓存 token 求和、命中率按合计重算。"""
     runs = [
         {
             "pass_rate": 1.0,
@@ -530,6 +545,7 @@ def test_merge_mechanisms_sums_cache() -> None:
 
 
 def test_aggregate_runs_sums_cache_tokens_across_repeats() -> None:
+    """`--repeat` 聚合时逐任务的缓存 token 也跨轮累加。"""
     run1 = summarize([
         _result("t", cache_hit_tokens=10, cache_miss_tokens=20)
     ])
@@ -570,6 +586,7 @@ def test_worker_statuses_are_broken_down_by_role() -> None:
 
 
 def test_merge_mechanisms_merges_role_statuses() -> None:
+    """跨轮合并时按角色分组的 worker 状态计数逐项相加。"""
     runs = [
         {
             "pass_rate": 1.0,
@@ -603,6 +620,7 @@ def test_merge_mechanisms_merges_role_statuses() -> None:
 
 
 def test_aggregate_runs_merges_role_statuses_across_repeats() -> None:
+    """`--repeat` 聚合时逐任务也累加按角色的状态计数。"""
     run1 = summarize([
         _result("t", worker_statuses_by_role={"test": {"failed": 1}})
     ])
@@ -626,6 +644,7 @@ def test_merge_rates_are_none_when_no_merge_was_attempted() -> None:
 
 
 def test_merge_mechanisms_sums_new_worker_fields() -> None:
+    """跨轮合并 worker 字段：token/耗时/次数求和，并行度与比率按合计重算。"""
     runs = [
         {
             "pass_rate": 0.5,
@@ -676,6 +695,7 @@ def test_merge_mechanisms_sums_new_worker_fields() -> None:
 
 
 def test_summary_carries_mechanism_and_per_task_detail() -> None:
+    """summary 同时带整体机制块与逐任务明细，两者口径要一致。"""
     summary = summarize([
         _result("a", verifications={"ok": 1}, repairs=1, input_tokens=7),
     ])
@@ -811,6 +831,7 @@ def test_table_marks_not_configured_verification_visibly() -> None:
 # --------------------------------------------------------------------------
 
 def test_comparability_passes_on_a_clean_full_run() -> None:
+    """全量、具备 pytest、工作区干净时没有任何不可比原因。"""
     assert comparability(
         full_set=True, capabilities={"pytest": True}, git={"git_dirty": False}
     ) == []
@@ -864,6 +885,7 @@ def _judge_modules(task) -> list[str]:
 def _run_judge(
     task, root: Path, *, modules: list[str] | None = None
 ) -> subprocess.CompletedProcess:
+    """用当前解释器按显式模块名跑判定，返回子进程结果。"""
     args = [sys.executable, "-m", "unittest", "-v", *(modules or _judge_modules(task))]
     return subprocess.run(
         args,
@@ -879,6 +901,7 @@ def _run_judge(
 
 @pytest.mark.parametrize("task", LONG_TASKS, ids=LONG_IDS)
 def test_long_tasks_are_well_formed(task) -> None:
+    """长程任务必须有档位、指令、种子、参考解与墙钟护栏，且路径不重叠。"""
     assert task.tier == LONG
     assert task.prompt.strip() and task.sources and task.tests
     # 长程档必须能证明可满足 —— 多文件改动最容易写出自相矛盾的任务
@@ -977,6 +1000,7 @@ def test_long_spec_visible_tests_are_green_on_the_seed(task, tmp_path: Path) -> 
 
 
 def test_long_tasks_have_distinct_ids_and_a_tier_that_shows_up() -> None:
+    """长程任务 id 唯一，且档位登记在 TIERS 里、值为 long。"""
     assert len(set(LONG_IDS)) == len(LONG_IDS)
     assert {t.tier for t in LONG_TASKS} == {LONG}
     assert "long" in TIERS and LONG == "long"
@@ -1131,3 +1155,71 @@ def test_the_recorded_stamp_ignores_baseline_artifacts() -> None:
     assert files, "至少要认得出仓库里已有的基线产物"
     assert all(name.startswith("tests/eval/baseline") for name in files)
     assert all(name.endswith(".json") for name in files)
+
+
+def test_summarize_reports_four_dim_metrics() -> None:
+    """汇总同时给出准确率、证据命中、token 与墙钟，而不是只看通过率。"""
+    results = [
+        TaskResult(
+            task_id="a",
+            category=SINGLE_FILE,
+            verdict="passed",
+            grounding_total=4,
+            grounding_unverified=1,
+            input_tokens=100,
+            output_tokens=20,
+            agent_seconds=1.5,
+        )
+    ]
+
+    summary = summarize(results)
+
+    assert summary["four_dim"] == {
+        "accuracy": 1.0,
+        "evidence_hit_rate": 0.75,
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "agent_seconds": 1.5,
+    }
+    bucket = summary["by_category"][SINGLE_FILE]
+    assert bucket["evidence_hit_rate"] == 0.75
+    assert bucket["grounding_unverified"] == 1
+
+
+def test_reasoning_tasks_seed_fails_and_reference_passes(tmp_path) -> None:
+    """四类思维任务：种子必须失败、参考解必须通过（不依赖 WSL）。"""
+    for task in TASKS_REASONING:
+        root = tmp_path / task.id.replace("/", "_")
+        for name, content in {**task.sources, **task.hidden_tests}.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        seed = subprocess.run(
+            [sys.executable, "check_answer.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        assert seed.returncode != 0, task.id
+
+        for name, content in task.reference.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        reference = subprocess.run(
+            [sys.executable, "check_answer.py"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        assert reference.returncode == 0, (task.id, reference.stdout)
+
+
+def test_answer_judge_seed_dataset_has_both_labels() -> None:
+    """answer judge 标注集同时包含正负样本，字段齐全。"""
+    labels = {str(item.get("label")) for item in ANSWER_JUDGE_CASES}
+    assert {"pass", "fail"} <= labels
+    for item in ANSWER_JUDGE_CASES:
+        assert item.get("question")
+        assert item.get("answer")
+        assert item.get("evidence")

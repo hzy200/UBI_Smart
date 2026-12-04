@@ -38,6 +38,7 @@ class OidcError(RuntimeError):
 
 @dataclass(frozen=True)
 class OidcSettings:
+    """OIDC 客户端配置。"""
     issuer: str
     client_id: str
     client_secret: str
@@ -48,6 +49,7 @@ class OidcSettings:
 
     @classmethod
     def from_settings(cls, settings: Any) -> OidcSettings:
+        """从应用设置构造 OIDC 配置；字段校验由 validate 负责。"""
         return cls(
             issuer=str(settings.oidc_issuer or "").rstrip("/"),
             client_id=str(settings.oidc_client_id or ""),
@@ -59,6 +61,7 @@ class OidcSettings:
         )
 
     def validate(self) -> None:
+        """校验必需字段与 issuer URL；非法时抛 OidcError。"""
         if not self.issuer or not self.client_id or not self.redirect_uri:
             raise OidcError(
                 "OIDC 需要 issuer / client_id / redirect_uri"
@@ -76,6 +79,7 @@ class OidcSettings:
 
 
 def _b64url_decode(value: str) -> bytes:
+    """JWT 使用的 Base64Url 解码（自动补 `=` 填充），非法编码转 `OidcError`。"""
     pad = "=" * (-len(value) % 4)
     try:
         return base64.urlsafe_b64decode(value + pad)
@@ -84,10 +88,16 @@ def _b64url_decode(value: str) -> bytes:
 
 
 def _b64url_encode(value: bytes) -> str:
+    """JWT 的 Base64Url 编码（去掉 `=` 填充）。"""
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
 def _jwt_parts(token: str) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes]:
+    """拆出 JWT 的 header/payload/签名输入/签名四个部分并解析 JSON。
+
+    签名输入使用原始 `header.payload` 字节（而非重新序列化），确保验签
+    对象与令牌完全一致；结构非法一律抛 `OidcError`。
+    """
     parts = str(token or "").split(".")
     if len(parts) != 3:
         raise OidcError("ID token 不是三段式 JWT")
@@ -108,6 +118,7 @@ def _jwt_parts(token: str) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes
 
 
 def _key_from_jwk(jwk: dict[str, Any]) -> Any:
+    """把 JWKS 中的 RSA/EC 公钥 JWK 还原为 cryptography 公钥对象。"""
     kty = str(jwk.get("kty") or "")
     if kty == "RSA":
         n = int.from_bytes(_b64url_decode(str(jwk["n"])), "big")
@@ -138,6 +149,11 @@ _HASHES = {
 def _verify_signature(
     key: Any, alg: str, signing_input: bytes, signature: bytes
 ) -> None:
+    """按 JWT `alg` 选择验证算法；显式拒绝 `alg=none` 与未知算法。
+
+    支持 RS*/PS*/ES*；ES 签名在 JWK 中是定长 r‖s，需要转成 DER 再校验。
+    验签失败抛 `InvalidSignature`/`OidcError`，由调用方决定是否换 key 重试。
+    """
     if alg == "none" or not alg:
         raise OidcError("拒绝 alg=none")
     suffix = alg[2:]
@@ -187,6 +203,7 @@ class OidcClient:
         *,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        """校验配置并初始化发现文档与 JWKS 缓存。"""
         self.settings = settings
         self.settings.validate()
         self._transport = transport
@@ -195,6 +212,8 @@ class OidcClient:
         self._jwks_at = 0.0
 
     def _client(self) -> httpx.Client:
+        # trust_env=False：不走环境代理；不跟随重定向，避免把 code/token 转发到别处。
+        """创建不走环境代理且不跟随重定向的 HTTP 客户端。"""
         return httpx.Client(
             timeout=self.settings.timeout_s,
             trust_env=False,
@@ -203,6 +222,7 @@ class OidcClient:
         )
 
     def _get_json(self, url: str) -> dict[str, Any]:
+        """GET 一个 JSON 对象端点；HTTP 错误或非对象响应统一转 `OidcError`。"""
         try:
             with self._client() as client:
                 response = client.get(url)
@@ -215,6 +235,7 @@ class OidcClient:
         return payload
 
     def discover(self) -> dict[str, Any]:
+        """拉取并缓存 OIDC discovery 文档，校验 issuer 与端点均为安全 URL。"""
         if self._discovery is not None:
             return self._discovery
         url = f"{self.settings.issuer}/.well-known/openid-configuration"
@@ -234,6 +255,7 @@ class OidcClient:
     def authorization_url(
         self, *, state: str, nonce: str, code_challenge: str
     ) -> str:
+        """拼出 Authorization Code + PKCE 的授权跳转 URL（method 固定 S256）。"""
         endpoint = str(self.discover()["authorization_endpoint"])
         query = urlencode(
             {
@@ -252,6 +274,7 @@ class OidcClient:
     def exchange_code(
         self, *, code: str, code_verifier: str, redirect_uri: str
     ) -> dict[str, Any]:
+        """用授权码 + PKCE verifier 换取 token；必须有 id_token，否则拒绝。"""
         endpoint = str(self.discover()["token_endpoint"])
         data = {
             "grant_type": "authorization_code",
@@ -280,6 +303,7 @@ class OidcClient:
         return payload
 
     def _fetch_jwks(self) -> dict[str, Any]:
+        """拉取 JWKS，缓存 1 小时；空 `keys` 视为配置错误。"""
         if self._jwks is not None and time.time() - self._jwks_at < 3600:
             return self._jwks
         uri = str(self.discover()["jwks_uri"])
@@ -292,6 +316,11 @@ class OidcClient:
         return data
 
     def verify_id_token(self, token: str, *, nonce: str) -> dict[str, Any]:
+        """校验 ID token 的签名与 claims，返回 payload；任何不符都拒绝。
+
+        按 header 的 `kid` 选 JWKS 中的 `sig` 密钥；未知 kid 时强制刷新一次
+        以容忍轮换。签名通过后再校验 `iss/aud/exp/iat/nonce`。
+        """
         header, payload, signing_input, signature = _jwt_parts(token)
         alg = str(header.get("alg") or "")
         kid = str(header.get("kid") or "")
@@ -332,6 +361,7 @@ class OidcClient:
     def _validate_claims(
         self, payload: dict[str, Any], *, nonce: str
     ) -> None:
+        """校验标准 claims：iss 精确匹配、aud 含 client_id、exp/iat 与 nonce。"""
         now = int(time.time())
         issuer = str(payload.get("iss") or "").rstrip("/")
         if issuer != self.settings.issuer:
@@ -357,6 +387,7 @@ class OidcStateStore:
     """一次性 state/nonce/verifier；消费后删除，过期由登录路径顺带清理。"""
 
     def __init__(self, engine: Engine) -> None:
+        """保存数据库引擎。"""
         self.engine = engine
 
     def create(
@@ -367,6 +398,10 @@ class OidcStateStore:
         return_to: str = "",
         ttl_s: int = 600,
     ) -> dict[str, str]:
+        """生成一次性 state/nonce/PKCE 并落库，返回含 challenge 的字典。
+
+        `return_to` 截断到 512 字符；TTL 至少 60 秒。
+        """
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
@@ -395,6 +430,7 @@ class OidcStateStore:
         }
 
     def consume(self, state: str) -> dict[str, str] | None:
+        """原子消费 state：只有未过期的行会被删除并返回，重放得到 None。"""
         text = str(state or "")
         if not text:
             return None
@@ -420,6 +456,7 @@ class OidcStateStore:
             }
 
     def purge_expired(self) -> int:
+        """回收未完成登录留下的过期 state 行，返回删除数。"""
         now = int(time.time())
         with Session(self.engine) as session, session.begin():
             return int(

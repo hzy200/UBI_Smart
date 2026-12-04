@@ -90,6 +90,7 @@ _ENVIRONMENT_ERRNOS = frozenset(
 
 
 def _status_code(exc: BaseException) -> int | None:
+    """从异常（或异常的 response）里尽力取出 HTTP 状态码；取不到返回 None。"""
     for attr in ("status_code", "status"):
         raw = getattr(exc, attr, None)
         if raw is None:
@@ -109,12 +110,14 @@ def _status_code(exc: BaseException) -> int | None:
 
 
 def _classify_http_status(status: int | None) -> str | None:
+    """429 与 5xx 归为可重试的 TRANSIENT；其它状态不参与分类。"""
     if status == 429 or (status is not None and 500 <= status < 600):
         return TRANSIENT
     return None
 
 
 def _classify_os_error(exc: OSError) -> str:
+    """配置/路径类 OSError 视为 FATAL；资源瞬时错误归环境；其余按瞬时。"""
     if isinstance(exc, (FileNotFoundError, PermissionError, IsADirectoryError)):
         return FATAL
     if exc.errno in _ENVIRONMENT_ERRNOS:
@@ -188,15 +191,17 @@ def classify_failure_text(text: str) -> str:
 
 
 def is_retryable(exc: BaseException) -> bool:
+    """该异常是否属于可重试类别（TRANSIENT / ENVIRONMENT）。"""
     return classify_error(exc) in RETRYABLE
 
 
 def _retry_delay(attempt: int, base: float, cap: float) -> float:
+    """指数退避延迟：base·2^(attempt-1)，封顶 cap，再加最多 25% 抖动。"""
     delay = min(base * (2 ** (attempt - 1)), cap)
     if delay > 0:
         # 抖动避免多个 worker 同时醒来再次撞上限流。
         delay += random.uniform(0.0, delay * 0.25)
-    return delay
+    return float(delay)
 
 
 async def _notify_retry(
@@ -208,6 +213,7 @@ async def _notify_retry(
     kind: str,
     exc: BaseException,
 ) -> None:
+    """构造重试回调记录并调用 `on_retry`；回调可为同步或异步。"""
     record = {
         "label": label,
         "attempt": attempt,

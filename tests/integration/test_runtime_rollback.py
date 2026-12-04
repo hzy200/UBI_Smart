@@ -23,6 +23,7 @@ pytestmark = pytest.mark.wsl
 
 @pytest.fixture
 def workdir(require_wsl: WslSandbox) -> str:
+    """在沙箱内建一个临时工作目录，用例结束后删除。"""
     root = f"{resolve_workspace(require_wsl.settings, require_wsl)}-rt-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {shlex.quote(root)}")
     yield root
@@ -31,6 +32,7 @@ def workdir(require_wsl: WslSandbox) -> str:
 
 @pytest.fixture
 def ctx(require_wsl, workdir, settings, tmp_path):
+    """组装文件工具与带审计的 runtime，供回滚 API 使用。"""
     scoped = settings.model_copy(update={"wsl_workspace": workdir})
     tools = {t.name: t for t in build_file_tools(scoped, require_wsl, allow_write=True)}
     runtime = AgentRuntime(
@@ -40,12 +42,14 @@ def ctx(require_wsl, workdir, settings, tmp_path):
 
 
 def _write(ctx, name: str, content: str) -> None:
+    """通过 file_write 工具写入文件（会在写前留底）。"""
     ctx["tools"][WRITE_TOOL_NAME].invoke(
         {"path": name, "content": content, "reason": "准备"}
     )
 
 
 def _edit(ctx, name: str, old: str, new: str) -> str:
+    """通过 file_edit 工具做精确替换，返回本次留底快照 id。"""
     _, artifact = unpack(
         ctx["tools"][EDIT_TOOL_NAME].invoke(
             {"path": name, "old_string": old, "new_string": new, "reason": "改"}
@@ -55,6 +59,7 @@ def _edit(ctx, name: str, old: str, new: str) -> str:
 
 
 def _content(ctx, name: str) -> str:
+    """读取工作区里某个文件的当前内容。"""
     target = shlex.quote(f"{ctx['ws']}/{name}")
     return ctx["sandbox"].run(f"cat -- {target}").stdout
 
@@ -62,10 +67,12 @@ def _content(ctx, name: str) -> str:
 # ---------------- 列举 ----------------
 
 def test_list_snapshots_is_empty_initially(ctx) -> None:
+    """全新工作区没有任何快照。"""
     assert ctx["runtime"].list_snapshots() == []
 
 
 def test_list_snapshots_returns_recent_first(ctx) -> None:
+    """快照按时间倒序返回（id 前缀可字典序比较）。"""
     _write(ctx, "a.py", "v1\n")
     _edit(ctx, "a.py", "v1", "v2")
     _edit(ctx, "a.py", "v2", "v3")
@@ -77,6 +84,7 @@ def test_list_snapshots_returns_recent_first(ctx) -> None:
 
 
 def test_list_snapshots_honours_limit(ctx) -> None:
+    """limit 参数限制返回条数。"""
     _write(ctx, "a.py", "v1\n")
     _edit(ctx, "a.py", "v1", "v2")
     _edit(ctx, "a.py", "v2", "v3")
@@ -86,6 +94,7 @@ def test_list_snapshots_honours_limit(ctx) -> None:
 # ---------------- 恢复 ----------------
 
 def test_restore_latest_change(ctx) -> None:
+    """不带参数时回滚最近一次改动。"""
     _write(ctx, "a.py", "v1\n")
     _edit(ctx, "a.py", "v1", "v2")
     assert _content(ctx, "a.py") == "v2\n"
@@ -97,6 +106,7 @@ def test_restore_latest_change(ctx) -> None:
 
 
 def test_restore_by_path(ctx) -> None:
+    """按路径回滚只影响目标文件，其他文件保持不动。"""
     _write(ctx, "a.py", "a1")
     _write(ctx, "b.py", "b1")
     _edit(ctx, "a.py", "a1", "a2")
@@ -109,6 +119,7 @@ def test_restore_by_path(ctx) -> None:
 
 
 def test_restore_by_snapshot_id(ctx) -> None:
+    """按快照 id 回滚到指定的历史版本。"""
     _write(ctx, "a.py", "v1\n")
     first = _edit(ctx, "a.py", "v1", "v2")
     _edit(ctx, "a.py", "v2", "v3")
@@ -120,6 +131,7 @@ def test_restore_by_snapshot_id(ctx) -> None:
 
 
 def test_restore_unknown_snapshot_reports_failure(ctx) -> None:
+    """指定不存在的快照 id 时返回失败及可读信息。"""
     _write(ctx, "a.py", "v1")
     result = ctx["runtime"].restore(snapshot_id="20200101T000000-abcdef")
     assert result.ok is False
@@ -127,6 +139,7 @@ def test_restore_unknown_snapshot_reports_failure(ctx) -> None:
 
 
 def test_restore_missing_path_reports_failure(ctx) -> None:
+    """对没有留底的文件回滚时返回失败。"""
     _write(ctx, "a.py", "v1")
     result = ctx["runtime"].restore(path="never.py")
     assert result.ok is False
@@ -134,12 +147,14 @@ def test_restore_missing_path_reports_failure(ctx) -> None:
 
 
 def test_restore_without_any_snapshots_reports_failure(ctx) -> None:
+    """完全没有任何快照时回滚返回失败。"""
     result = ctx["runtime"].restore()
     assert result.ok is False
     assert "还没有任何快照" in result.message
 
 
 def test_restore_is_itself_undoable(ctx) -> None:
+    """回滚前先留底，所以再滚一次等于撤销上次回滚。"""
     _write(ctx, "a.py", "v1\n")
     _edit(ctx, "a.py", "v1", "v2")
 
@@ -192,6 +207,7 @@ def test_rollback_audit_records_no_thread_id(ctx) -> None:
 # ---------------- diff ----------------
 
 def test_diff_shows_snapshot_versus_current(ctx) -> None:
+    """diff 展示快照内容与当前内容的差异。"""
     _write(ctx, "a.py", "alpha\nbeta\n")
     _edit(ctx, "a.py", "alpha", "ALPHA")
 
@@ -203,12 +219,14 @@ def test_diff_shows_snapshot_versus_current(ctx) -> None:
 
 
 def test_diff_of_latest_change(ctx) -> None:
+    """不带参数时比较最近一次改动。"""
     _write(ctx, "a.py", "v1\n")
     _edit(ctx, "a.py", "v1", "v2")
     assert "-v1" in ctx["runtime"].diff_snapshot()
 
 
 def test_diff_is_empty_when_nothing_recorded(ctx) -> None:
+    """没有任何快照时 diff 为空串。"""
     assert ctx["runtime"].diff_snapshot() == ""
 
 
@@ -228,6 +246,7 @@ def test_diff_is_empty_when_content_matches(ctx) -> None:
 
 
 def test_diff_by_snapshot_id(ctx) -> None:
+    """按快照 id 时与「当前」内容比较，而不是与下一个快照比较。"""
     _write(ctx, "a.py", "v1\n")
     first = _edit(ctx, "a.py", "v1", "v2")
     _edit(ctx, "a.py", "v2", "v3")

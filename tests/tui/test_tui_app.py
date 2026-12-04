@@ -53,10 +53,14 @@ PLAN = ["列出工作区文件", "读取 policy.py", "总结分级规则"]
 
 
 class FakeSessions:
+    """会话列表替身，仅实现 TUI 用到的 `list`。"""
+
     def __init__(self, items: list) -> None:
+        """保存固定条目，`list` 时按 limit 截断。"""
         self._items = items
 
     def list(self, *, limit: int = 20):
+        """按 `limit` 返回预先给定的会话条目。"""
         return self._items[:limit]
 
 
@@ -80,6 +84,7 @@ class FakeRuntime:
         checkpoint_items: list | None = None,
         pending_approvals: list | None = None,
     ) -> None:
+        """按脚本与可选的审计路径/快照/会话等构造替身，并记录调用便于断言。"""
         self._events = events
         self._resume_events = resume_events or []
         self.audit_path = audit_path or Path("nonexistent.jsonl")
@@ -102,42 +107,52 @@ class FakeRuntime:
         self.closed = False
 
     async def aclose(self) -> None:
+        """标记已关闭，供卸载测试断言资源被释放。"""
         self.closed = True
 
     def memories(self, **kwargs) -> list[str]:
+        """返回当前记忆条目的副本。"""
         return list(self._memories)
 
     def remember(self, text: str, **kwargs) -> list[str]:
+        """追加一条记忆并返回最新列表。"""
         self._memories.append(text)
         return self.memories()
 
     def forget(self, index: int, **kwargs) -> list[str]:
+        """按 1 起始序号删除记忆；越界时抛 ValueError。"""
         if index < 1 or index > len(self._memories):
             raise ValueError(f"序号超出范围：{index}")
         self._memories.pop(index - 1)
         return self.memories()
 
     async def history(self, thread_id: str):
+        """记录切换到的 thread 并返回预置历史消息。"""
         self.switched.append(thread_id)
         return self._history
 
     async def checkpoints(self, thread_id: str, *, limit: int = 20):
+        """返回预置检查点，按 `limit` 截断。"""
         return self._checkpoint_items[:limit]
 
     async def pending_approvals(self, thread_id: str):
+        """返回预置的待审批请求副本。"""
         return list(self._pending_approvals)
 
     async def run(self, prompt: str, *, thread_id: str):
+        """记录 prompt 后按脚本逐个产出事件。"""
         self.calls.append((prompt, thread_id))
         for event in self._events:
             yield event
 
     async def resume(self, thread_id: str, decisions: dict[str, bool]):
+        """记录恢复决定并按 `resume_events` 产出事件。"""
         self.resumed.append((thread_id, decisions))
         for event in self._resume_events:
             yield event
 
     def steer(self, thread_id: str, action: str, **payload) -> None:
+        """记录 steering 动作；pause/cancel 时同步更新暂停状态。"""
         self.steer_calls.append((thread_id, action, payload))
         if action == "pause":
             self._paused = True
@@ -145,24 +160,30 @@ class FakeRuntime:
             self._paused = False
 
     def is_paused(self, thread_id: str) -> bool:
+        """返回当前是否处于暂停。"""
         return self._paused
 
     async def resume_steering(self, thread_id: str):
+        """记录恢复并清空暂停，随后按 `resume_events` 产出事件。"""
         self.resume_steering_calls.append(thread_id)
         self._paused = False
         for event in self._resume_events:
             yield event
 
     def audit_files(self) -> list[Path]:
+        """返回审计文件路径列表。"""
         return [self.audit_path]
 
     def list_snapshots(self, *, limit: int = 20):
+        """返回预置快照，按 `limit` 截断。"""
         return self._snapshots[:limit]
 
     def diff_snapshot(self, *, path=None, snapshot_id=None) -> str:
+        """返回预置的 diff 文本。"""
         return self._diff_text
 
     def restore(self, *, path=None, snapshot_id=None) -> RestoreResult:
+        """记录回滚参数并返回预置结果。"""
         self.restore_calls.append((snapshot_id, path))
         return self._restore_result
 
@@ -187,6 +208,7 @@ SCRIPT = [
 
 
 def _transcript_text(app: AgentTuiApp) -> str:
+    """把时间线 RichLog 各行的纯文本拼成一段，便于断言。"""
     log = app.query_one("#transcript", RichLog)
     return "\n".join(strip.text for strip in log.lines)
 
@@ -197,19 +219,25 @@ def _widget_text(app: AgentTuiApp, selector: str) -> str:
 
 
 def _plan_text(app: AgentTuiApp) -> str:
+    """读取计划面板的渲染文本。"""
     return _widget_text(app, "#plan")
 
 
 def _stream_text(app: AgentTuiApp) -> str:
+    """读取流式缓冲面板的渲染文本。"""
     return _widget_text(app, "#streaming")
 
 
 def _run(coro) -> None:
+    """用独立事件循环运行一个协程，供同步测试驱动 async 场景。"""
     asyncio.run(coro)
 
 
 def test_scripted_run_renders_everything() -> None:
+    """完整脚本回放应把计划、步骤、工具、拒绝、预算耗尽、流式 token 与
+    最终答复都写进时间线，并把用户输入原样转交 runtime。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(SCRIPT)
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -237,7 +265,9 @@ def test_scripted_run_renders_everything() -> None:
 
 
 def test_plan_panel_marks_progress() -> None:
+    """计划面板按步骤状态显示完成 ✓ 与当前 ▶ 标记，且包含全部步骤文本。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(SCRIPT)
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -257,7 +287,9 @@ def test_plan_panel_marks_progress() -> None:
 
 
 def test_streaming_buffer_is_flushed_not_left_dangling() -> None:
+    """运行结束后流式缓冲必须清空，不能在面板里残留半截 token。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime(SCRIPT))
 
         async with app.run_test() as pilot:
@@ -273,7 +305,9 @@ def test_streaming_buffer_is_flushed_not_left_dangling() -> None:
 
 
 def test_file_changed_is_rendered_with_diff_stat() -> None:
+    """FileChanged 渲染为带增删行数与快照 id 的文件变更行。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             ToolCallStarted(name="file_edit", args={"path": "a.py"}, summary="a.py"),
             ToolCallFinished(name="file_edit", ok=True, level="文件工具"),
@@ -297,7 +331,9 @@ def test_file_changed_is_rendered_with_diff_stat() -> None:
 
 
 def test_verification_failure_is_rendered_with_issues() -> None:
+    """验证失败显示摘要与逐条 issue，便于定位失败测试。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             Verification(
                 status="failed",
@@ -325,7 +361,9 @@ def test_verification_failure_is_rendered_with_issues() -> None:
 
 
 def test_verification_pass_is_rendered() -> None:
+    """验证通过显示命令摘要，不出现失败标记。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             Verification(status="ok", command="pytest -q", ok=True, summary="3 passed"),
             RunFinished(thread_id="t"),
@@ -343,7 +381,9 @@ def test_verification_pass_is_rendered() -> None:
 
 
 def test_verification_not_configured_is_rendered() -> None:
+    """未配置测试命令时提示用户，而不是当作通过或失败。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [Verification(status="not_configured"), RunFinished(thread_id="t")]
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime(events))
 
@@ -358,7 +398,9 @@ def test_verification_not_configured_is_rendered() -> None:
 
 
 def test_repair_attempt_is_rendered() -> None:
+    """修复轮次与随后的通过都应可见，展示修复闭环。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             Verification(status="failed", command="pytest -q", ok=False,
                          summary="1 failed", issues=["a.py:1 boom"]),
@@ -388,6 +430,7 @@ def test_final_answer_gets_a_separator() -> None:
     没有分界读者会当成重复输出。"""
 
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             StepStarted(index=0, total=1, text="看代码"),
             AssistantToken(node="act", text="这一步看到 load_config。"),
@@ -412,7 +455,9 @@ def test_final_answer_gets_a_separator() -> None:
 
 
 def test_separator_appears_once() -> None:
+    """同一轮内出现多次 respond token，也只显示一条最终答复分界。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             AssistantToken(node="act", text="甲"),
             AssistantToken(node="respond", text="乙"),
@@ -432,7 +477,9 @@ def test_separator_appears_once() -> None:
 
 
 def test_no_separator_when_only_act_streams() -> None:
+    """没有 respond 内容时不显示最终答复分界，避免误导读者。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             AssistantToken(node="act", text="只有步骤小结"),
             RunFinished(thread_id="t"),
@@ -453,6 +500,7 @@ def test_separator_resets_for_a_new_session() -> None:
     """新会话后应能再次出现分界，而不是被上一轮的标记吃掉。"""
 
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [AssistantToken(node="respond", text="第一次答复"), RunFinished(thread_id="t")]
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime(events))
 
@@ -484,6 +532,7 @@ def test_separator_returns_on_the_second_run_of_the_same_session() -> None:
     """
 
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             RunStarted(thread_id="t"),
             AssistantToken(node="respond", text="答复"),
@@ -505,7 +554,9 @@ def test_separator_returns_on_the_second_run_of_the_same_session() -> None:
 
 
 def test_run_failed_is_surfaced() -> None:
+    """RunFailed 在时间线里以「运行失败：<message>」显式提示。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([RunFailed(message="boom")]))
 
         async with app.run_test() as pilot:
@@ -519,7 +570,10 @@ def test_run_failed_is_surfaced() -> None:
 
 
 def test_slash_commands() -> None:
+    """斜杠命令在本地处理：help/workspace/new 有输出、未知命令报错，
+    且不触发模型调用。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -553,7 +607,9 @@ def test_slash_commands() -> None:
 
 
 def test_audit_command_shows_current_thread_records(tmp_path) -> None:
+    """审计命令只显示当前会话的记录，不串入其他会话。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         logger = AuditLogger(tmp_path)
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([], audit_path=logger.path))
 
@@ -586,7 +642,9 @@ def test_audit_command_shows_current_thread_records(tmp_path) -> None:
 
 
 def test_audit_command_with_no_records(tmp_path) -> None:
+    """无审计记录时给出明确提示，而不是空输出。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(
             runtime_factory=lambda: FakeRuntime([], audit_path=tmp_path / "empty.jsonl")
         )
@@ -612,6 +670,7 @@ APPROVAL = ApprovalRequested(
 
 
 async def _trigger_approval(pilot, app: AgentTuiApp, answer: str):
+    """输入一句话触发审批弹窗，断言弹窗出现后按下指定按键作答。"""
     prompt = app.query_one("#prompt", Input)
     prompt.value = "装个包"
     await pilot.press("enter")
@@ -624,7 +683,9 @@ async def _trigger_approval(pilot, app: AgentTuiApp, answer: str):
 
 
 def test_approval_modal_approves_and_resumes() -> None:
+    """批准后把决定回传 runtime 恢复运行，并展示审批原因与成功结果。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [APPROVAL, RunFinished(thread_id="t")],
             resume_events=[
@@ -646,7 +707,9 @@ def test_approval_modal_approves_and_resumes() -> None:
 
 
 def test_approval_modal_denies_and_resumes() -> None:
+    """拒绝后回传拒绝决定，并显示用户拒绝的结果。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [APPROVAL],
             resume_events=[
@@ -671,6 +734,7 @@ def test_escape_key_denies() -> None:
     """默认动作必须是拒绝 —— 危险操作不该靠一次误触放行。"""
 
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([APPROVAL])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -682,7 +746,9 @@ def test_escape_key_denies() -> None:
 
 
 def test_multiple_requests_prompt_sequentially() -> None:
+    """同一次运行里的多个审批请求依次弹窗，最终一次提交全部决定。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         second = ApprovalRequested(
             request_id="c2", tool="shell_exec", command="git commit -m x", level="L2 变更性"
         )
@@ -710,7 +776,9 @@ def test_multiple_requests_prompt_sequentially() -> None:
 
 
 def test_resume_recovers_pending_approvals() -> None:
+    """/resume 从 runtime 拉取待审批请求并弹窗，处理后回传决定。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [],
             pending_approvals=[APPROVAL],
@@ -742,7 +810,9 @@ def test_resume_recovers_pending_approvals() -> None:
 
 
 def test_approve_all_remaining_requests() -> None:
+    """按 a 一次性批准所有剩余请求，决定列表全为 True。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         second = ApprovalRequested(
             request_id="c2",
             tool="shell_exec",
@@ -776,9 +846,11 @@ def test_approve_all_remaining_requests() -> None:
 # ---------------- 回滚命令 ----------------
 
 def _drive_command(app: AgentTuiApp, pilot, command: str):
+    """把命令写入输入框并回车，返回一个可 await 的协程。"""
     prompt = app.query_one("#prompt", Input)
 
     async def _run_it():
+        """写入命令并回车，等待界面处理。"""
         prompt.value = command
         await pilot.press("enter")
         await pilot.pause()
@@ -787,7 +859,9 @@ def _drive_command(app: AgentTuiApp, pilot, command: str):
 
 
 def test_snapshots_command_lists_entries() -> None:
+    """/snapshots 列出快照 id 与对应文件路径。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [],
             snapshots=[
@@ -807,7 +881,9 @@ def test_snapshots_command_lists_entries() -> None:
 
 
 def test_snapshots_command_when_empty() -> None:
+    """无快照时 /snapshots 给出空状态提示。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
         async with app.run_test() as pilot:
             await _drive_command(app, pilot, "/snapshots")
@@ -817,7 +893,9 @@ def test_snapshots_command_when_empty() -> None:
 
 
 def test_diff_command_renders_diff() -> None:
+    """/diff 渲染 diff 的增删行与 hunk 头。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         diff = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n"
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([], diff_text=diff))
 
@@ -832,7 +910,9 @@ def test_diff_command_renders_diff() -> None:
 
 
 def test_diff_command_when_no_changes() -> None:
+    """无 diff 时 /diff 提示没有可显示的快照。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([], diff_text=""))
         async with app.run_test() as pilot:
             await _drive_command(app, pilot, "/diff")
@@ -842,7 +922,9 @@ def test_diff_command_when_no_changes() -> None:
 
 
 def test_undo_without_args_rolls_back_latest() -> None:
+    """不带参数 /undo 先弹确认，确认后回滚最新快照，并显示留底与 diff。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [],
             restore_result=RestoreResult(
@@ -874,7 +956,9 @@ def test_undo_without_args_rolls_back_latest() -> None:
 
 
 def test_undo_parses_snapshot_id_vs_path() -> None:
+    """/undo 参数按形态区分快照 id 与文件路径，分别传给 restore。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -895,7 +979,9 @@ def test_undo_parses_snapshot_id_vs_path() -> None:
 
 
 def test_undo_reports_failure() -> None:
+    """回滚失败时把 runtime 返回的错误消息显示出来。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [], restore_result=RestoreResult(ok=False, message="工作区里还没有任何快照，无法回滚。")
         )
@@ -911,7 +997,9 @@ def test_undo_reports_failure() -> None:
 
 
 def test_undo_can_be_cancelled() -> None:
+    """确认框按 n 取消后不调用 restore，并提示已取消。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -929,6 +1017,7 @@ def test_undo_can_be_cancelled() -> None:
 # ---------------- 会话与记忆 ----------------
 
 def _session(thread_id: str, title: str, last: str = "2026-10-03 03:00:00") -> SessionInfo:
+    """构造一条会话元信息，供 /sessions 列表测试使用。"""
     return SessionInfo(
         thread_id=thread_id,
         title=title,
@@ -941,7 +1030,9 @@ def _session(thread_id: str, title: str, last: str = "2026-10-03 03:00:00") -> S
 
 
 def test_sessions_command_lists_with_current_marker() -> None:
+    """/sessions 列出会话，并给当前会话加 ▶ 标记。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
         # 会话 id 在构造时就确定了，据此构造列表才能验证「当前会话」标记
@@ -960,7 +1051,9 @@ def test_sessions_command_lists_with_current_marker() -> None:
 
 
 def test_sessions_command_when_empty() -> None:
+    """无历史会话时 /sessions 给出空状态提示。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
         async with app.run_test() as pilot:
             await _drive_command(app, pilot, "/sessions")
@@ -970,7 +1063,9 @@ def test_sessions_command_when_empty() -> None:
 
 
 def test_switch_loads_history_into_transcript() -> None:
+    """/switch 切换会话并把历史 user/assistant 消息载入时间线。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [],
             history=[
@@ -995,7 +1090,9 @@ def test_switch_loads_history_into_transcript() -> None:
 
 
 def test_switch_without_argument_shows_usage() -> None:
+    """/switch 缺少参数时显示用法提示。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
         async with app.run_test() as pilot:
             await _drive_command(app, pilot, "/switch")
@@ -1005,7 +1102,9 @@ def test_switch_without_argument_shows_usage() -> None:
 
 
 def test_switch_to_empty_session() -> None:
+    """切换到无历史记录的会话时提示暂无历史。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([], history=[]))
         async with app.run_test() as pilot:
             await _drive_command(app, pilot, "/switch empty123")
@@ -1017,7 +1116,9 @@ def test_switch_to_empty_session() -> None:
 
 
 def test_memory_command_lists_facts() -> None:
+    """/memory 编号列出记忆条目并显示 memory.md 路径。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([], memories=["用 pytest", "别动 legacy/"])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1032,7 +1133,9 @@ def test_memory_command_lists_facts() -> None:
 
 
 def test_memory_command_when_empty() -> None:
+    """无记忆时 /memory 给出空状态提示。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
         async with app.run_test() as pilot:
             await _drive_command(app, pilot, "/memory")
@@ -1042,7 +1145,9 @@ def test_memory_command_when_empty() -> None:
 
 
 def test_remember_adds_fact() -> None:
+    """/remember 追加一条记忆并给出确认。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1055,7 +1160,9 @@ def test_remember_adds_fact() -> None:
 
 
 def test_remember_without_text_shows_usage() -> None:
+    """/remember 缺少文本时显示用法提示。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
         async with app.run_test() as pilot:
             await _drive_command(app, pilot, "/remember")
@@ -1065,7 +1172,9 @@ def test_remember_without_text_shows_usage() -> None:
 
 
 def test_forget_removes_fact() -> None:
+    """/forget 按序号删除记忆并给出确认。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([], memories=["第一条", "第二条"])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1078,7 +1187,9 @@ def test_forget_removes_fact() -> None:
 
 
 def test_forget_bad_index_is_reported() -> None:
+    """越界序号与非法参数分别报错，后者显示用法。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([], memories=["只有一条"])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1098,6 +1209,7 @@ def test_sidebar_shows_session_workspace_and_permission() -> None:
     """「我现在有没有写权限」是每次操作前都该看得见的信息。"""
 
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
         async with app.run_test() as pilot:
             await pilot.pause()
@@ -1111,7 +1223,9 @@ def test_sidebar_shows_session_workspace_and_permission() -> None:
 
 
 def test_sidebar_reflects_write_permission() -> None:
+    """allow_write=True 时侧栏显示「L1 可写」。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]), allow_write=True)
         async with app.run_test() as pilot:
             await pilot.pause()
@@ -1121,7 +1235,9 @@ def test_sidebar_reflects_write_permission() -> None:
 
 
 def test_sidebar_updates_on_new_session() -> None:
+    """/new 生成新会话 id 并刷新侧栏显示。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
         async with app.run_test() as pilot:
             await pilot.pause()
@@ -1136,7 +1252,9 @@ def test_sidebar_updates_on_new_session() -> None:
 
 
 def test_sidebar_shows_model_and_cost() -> None:
+    """侧栏显示模型名、换算后的费用与就绪状态。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [
                 RunStarted(thread_id="t"),
@@ -1162,7 +1280,9 @@ def test_sidebar_shows_model_and_cost() -> None:
 
 
 def test_prompt_history_and_slash_suggestion() -> None:
+    """输入历史支持上下翻页，斜杠命令有补全建议。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         app = AgentTuiApp(runtime_factory=lambda: FakeRuntime([]))
 
         async with app.run_test() as pilot:
@@ -1188,7 +1308,9 @@ def test_prompt_history_and_slash_suggestion() -> None:
 
 
 def test_multiline_editor_submits_text_with_newlines() -> None:
+    """F2 打开多行编辑器，Ctrl+Enter 提交保留换行的原文。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([RunFinished(thread_id="t")])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1210,7 +1332,9 @@ def test_multiline_editor_submits_text_with_newlines() -> None:
 
 
 def test_task_panel_tracks_workers() -> None:
+    """任务面板展示 worker 的 id、角色与结束状态。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [
                 TaskGraphCreated(
@@ -1244,7 +1368,9 @@ def test_task_panel_tracks_workers() -> None:
 
 
 def test_task_blocked_marks_task_panel() -> None:
+    """TaskBlocked 在任务面板标记 blocked 并显示原因。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [
                 TaskGraphCreated(
@@ -1274,7 +1400,9 @@ def test_task_blocked_marks_task_panel() -> None:
 
 
 def test_status_cost_and_checkpoints_commands() -> None:
+    """/status、/cost、/checkpoints 输出运行状态、费用与检查点列表。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [
                 RunStarted(thread_id="t"),
@@ -1316,10 +1444,14 @@ def test_busy_state_marks_the_input() -> None:
     """执行中要看得见 —— 否则用户会以为界面卡住了。"""
 
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         release = asyncio.Event()
 
         class SlowRuntime(FakeRuntime):
+            """run 挂在共享 Event 上，用于观察执行中状态。"""
+
             async def run(self, prompt: str, *, thread_id: str):
+                """记录 prompt，等待外部释放后产出 RunFinished。"""
                 self.calls.append((prompt, thread_id))
                 await release.wait()
                 yield RunFinished(thread_id=thread_id)
@@ -1343,7 +1475,9 @@ def test_busy_state_marks_the_input() -> None:
 
 
 def test_input_cleared_and_blank_ignored() -> None:
+    """空白输入被忽略，有效输入发送后清空输入框。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1365,11 +1499,16 @@ def test_input_cleared_and_blank_ignored() -> None:
 
 
 def test_busy_state_rejects_second_prompt() -> None:
+    """执行中再次提交被拒并提示，runtime 只收到第一条。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         blocking = asyncio.Event()
 
         class BlockingRuntime(FakeRuntime):
+            """run 卡在共享 Event 上，用于测试忙碌时的拒绝与确认分支。"""
+
             async def run(self, prompt: str, *, thread_id: str):
+                """记录 prompt，等待 `blocking` 释放后产出 RunFinished。"""
                 self.calls.append((prompt, thread_id))
                 await blocking.wait()
                 yield RunFinished(thread_id=thread_id)
@@ -1397,11 +1536,16 @@ def test_busy_state_rejects_second_prompt() -> None:
 
 
 def test_new_session_is_refused_while_busy() -> None:
+    """忙碌时 /new 与 Ctrl+N 都不切换会话，并提示无法新建。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         blocking = asyncio.Event()
 
         class BlockingRuntime(FakeRuntime):
+            """run 卡在共享 Event 上，用于测试忙碌时的拒绝与确认分支。"""
+
             async def run(self, prompt: str, *, thread_id: str):
+                """记录 prompt，等待 `blocking` 释放后产出 RunFinished。"""
                 self.calls.append((prompt, thread_id))
                 await blocking.wait()
                 yield RunFinished(thread_id=thread_id)
@@ -1428,11 +1572,16 @@ def test_new_session_is_refused_while_busy() -> None:
 
 
 def test_quit_requires_confirmation_while_busy() -> None:
+    """忙碌时退出需确认，拒绝后应用继续运行。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         blocking = asyncio.Event()
 
         class BlockingRuntime(FakeRuntime):
+            """run 卡在共享 Event 上，用于测试忙碌时的拒绝与确认分支。"""
+
             async def run(self, prompt: str, *, thread_id: str):
+                """记录 prompt，等待 `blocking` 释放后产出 RunFinished。"""
                 self.calls.append((prompt, thread_id))
                 await blocking.wait()
                 yield RunFinished(thread_id=thread_id)
@@ -1458,7 +1607,9 @@ def test_quit_requires_confirmation_while_busy() -> None:
 
 
 def test_runtime_is_closed_on_unmount() -> None:
+    """应用卸载时调用 runtime.aclose，关闭底层资源。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1473,7 +1624,9 @@ def test_runtime_is_closed_on_unmount() -> None:
 # ---------------- Phase 4：worker 事件与成本 ----------------
 
 def test_task_graph_extension_is_rendered() -> None:
+    """TaskGraphExtended 渲染新增只读任务与被拒绝提议的数量。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             TaskGraphExtended(
                 added=[
@@ -1504,7 +1657,9 @@ def test_task_graph_extension_is_rendered() -> None:
 
 
 def test_worker_events_and_worker_token_are_rendered() -> None:
+    """worker 事件显示尝试次数、合并状态与汇总 token。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         events = [
             WorkerStarted(
                 role="implement", task_id="t1", goal="改实现", attempt=2
@@ -1546,10 +1701,12 @@ class _BlockingRuntime(FakeRuntime):
     """run() 挂在一个 Event 上，给斜杠命令留出执行窗口。"""
 
     def __init__(self, events: list) -> None:
+        """在父类基础上增加一个 Event，用于卡住 `run`。"""
         super().__init__(events)
         self.release = asyncio.Event()
 
     async def run(self, prompt: str, *, thread_id: str):
+        """记录 prompt，等待 `release` 后按脚本产出事件。"""
         self.calls.append((prompt, thread_id))
         await self.release.wait()
         for event in self._events:
@@ -1557,7 +1714,9 @@ class _BlockingRuntime(FakeRuntime):
 
 
 def test_steering_commands_work_while_busy() -> None:
+    """忙碌时 /pause、/add、/replan 能实时下达 steering 动作。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = _BlockingRuntime([RunFinished(thread_id="t")])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 
@@ -1592,7 +1751,9 @@ def test_steering_commands_work_while_busy() -> None:
 
 
 def test_pause_renders_and_blocks_new_prompts_until_resume() -> None:
+    """暂停后阻止新任务，/resume 消费恢复事件并清掉暂停状态。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [SteeringApplied(action="pause", detail="运行已暂停")],
             resume_events=[
@@ -1631,7 +1792,9 @@ def test_pause_renders_and_blocks_new_prompts_until_resume() -> None:
 
 
 def test_cancel_while_paused_also_resumes_so_the_command_is_consumed() -> None:
+    """暂停中 /cancel 触发取消并恢复运行，确保排队命令被消费。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = FakeRuntime(
             [SteeringApplied(action="pause", detail="运行已暂停")],
             resume_events=[
@@ -1661,7 +1824,9 @@ def test_cancel_while_paused_also_resumes_so_the_command_is_consumed() -> None:
 
 
 def test_add_rejects_write_roles_without_calling_runtime() -> None:
+    """/add 只接受只读角色，写角色被拒且不向 runtime 下达动作。"""
     async def scenario() -> None:
+        """执行一次端到端 UI 场景（异步，由 `_run` 驱动）。"""
         runtime = _BlockingRuntime([])
         app = AgentTuiApp(runtime_factory=lambda: runtime)
 

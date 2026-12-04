@@ -10,6 +10,7 @@ from ubismart.orchestrator.plan_review import (
 
 
 def _task(**overrides):
+    """构造带默认字段、可覆盖的任务字典。"""
     base = {
         "id": "t1",
         "role": "explore",
@@ -22,6 +23,7 @@ def _task(**overrides):
 
 
 def test_normalize_contract_derives_acceptance_and_side_effects() -> None:
+    """缺验收时由宿主补出可自动判定的规则，并从 write_scope 派生副作用。"""
     tasks = [
         _task(
             id="impl",
@@ -42,6 +44,7 @@ def test_normalize_contract_derives_acceptance_and_side_effects() -> None:
 
 
 def test_contract_unknowns_are_merged_from_tasks() -> None:
+    """任务级 unknown 带 task 前缀并入契约，便于定位来源。"""
     tasks = [_task(unknown=["币种未指定"])]
     contract = normalize_contract(
         {"goal": "对比价格", "acceptance": [{"rule": "测试通过", "auto": True}]},
@@ -53,6 +56,7 @@ def test_contract_unknowns_are_merged_from_tasks() -> None:
 
 
 def test_review_rejects_unverifiable_and_unbounded_steps() -> None:
+    """不可验证步骤与无界分支都必须被评审拒绝并给出理由。"""
     contract = {
         "goal": "实现定价",
         "acceptance": [{"rule": "测试通过", "auto": True}],
@@ -75,6 +79,7 @@ def test_review_rejects_unverifiable_and_unbounded_steps() -> None:
 
 
 def test_review_rejects_unmapped_and_duplicate_tasks() -> None:
+    """没有映射到验收项、以及与已有任务重复的步骤都会被拒。"""
     contract = {
         "goal": "实现定价",
         "acceptance": [{"rule": "测试通过", "auto": True}],
@@ -97,6 +102,7 @@ def test_review_rejects_unmapped_and_duplicate_tasks() -> None:
 
 
 def test_models_tolerate_string_acceptance_and_side_effects() -> None:
+    """模型把裸字符串字段兼容成列表/对象，避免旧输入直接报错。"""
     contract = TaskContract(
         goal="实现定价",
         acceptance=["运行测试并确认退出码为 0"],
@@ -121,6 +127,7 @@ def test_models_tolerate_string_acceptance_and_side_effects() -> None:
 
 
 def test_review_accepts_a_well_formed_plan() -> None:
+    """结构完整、验收已映射的计划应通过，且不带任何理由。"""
     contract = {
         "goal": "实现定价",
         "acceptance": [{"rule": "测试通过", "auto": True}],

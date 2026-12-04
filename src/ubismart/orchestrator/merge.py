@@ -226,7 +226,17 @@ async def merge_implement_patch(
 ) -> tuple[bool, str, list[str]]:
     """把一条 implement WorkerResult 的补丁合并进主工作区。
 
-    返回 `(merged, error, snapshot_ids)`。任何一步失败都不应用补丁。
+    参数：
+        sandbox：执行 `git apply` 的沙箱。
+        root：主工作区绝对路径（同时作为 `git apply` 的工作目录）。
+        record：一条 worker 结果，需含 `patch_path`、`status`、`files`。
+
+    返回 `(merged, error, snapshot_ids)`：`merged` 表示补丁是否已落盘；
+    失败时 `error` 是可读原因；`snapshot_ids` 是合并前为涉及文件留下的
+    快照 id，供失败回滚/审计使用。
+
+    副作用：成功时改写主工作区；无论成败都会为目标路径留快照。`--check`、
+    路径解析、留底任一步失败都**不** apply，保证不会留下半合并改动。
     """
     patch_path = str(record.get("patch_path") or "")
     if not patch_path:
@@ -352,12 +362,15 @@ def _patch_components(
     }
 
     def find(task_id: str) -> str:
+        # 带路径压缩的并查集：共享同一文件的任务最终收敛到同一个根。
+        """并查集查找根节点（带路径压缩）。"""
         while parent[task_id] != task_id:
             parent[task_id] = parent[parent[task_id]]
             task_id = parent[task_id]
         return task_id
 
     def union(left: str, right: str) -> None:
+        """合并两个任务所在的连通分量。"""
         left_root, right_root = find(left), find(right)
         if left_root != right_root:
             parent[right_root] = left_root
@@ -608,6 +621,10 @@ async def merge_implement_patches_atomic(
 
     当分量内多个补丁命中同一文件且 `allow_overlap=True` 时，先用临时 index
     做 `git apply --3way --cached` 预演，无冲突后再落到工作区。
+
+    并发不变量：`--check` 与路径解析是只读动作，可对同一基线并行；真正的
+    `git apply` 必须串行，所以合并仍逐分量、逐补丁顺序进行。分量之间文件
+    不相交，是“单分量失败不回滚其它分量”的前提。
     """
     outcomes: dict[str, tuple[bool, str, list[str]]] = {
         str(record.get("task_id", "")): (False, "", [])
@@ -634,6 +651,7 @@ async def merge_implement_patches_atomic(
     async def _preflight(
         record: dict[str, Any],
     ) -> tuple[str, list[str] | None, str]:
+        """只读校验单个补丁（git apply --check 并解析路径）。"""
         task_id = str(record.get("task_id", ""))
         patch_path = str(record.get("patch_path") or "")
         check = await run_blocking(

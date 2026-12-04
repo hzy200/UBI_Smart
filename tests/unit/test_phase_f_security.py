@@ -17,6 +17,7 @@ SECRET = "sk-phasef-SECRET-0123456789"
 
 
 def _settings(tmp_path) -> Settings:
+    """构造指向临时目录且带固定密钥的测试配置。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -28,6 +29,7 @@ def _settings(tmp_path) -> Settings:
 
 
 def test_provider_profile_schema_has_no_secret_column() -> None:
+    """provider 档案表结构不包含任何密钥列。"""
     columns = {column.name for column in ControlProviderProfile.__table__.columns}
     assert "api_key" not in columns
     assert "secret" not in columns
@@ -36,6 +38,7 @@ def test_provider_profile_schema_has_no_secret_column() -> None:
 
 
 def test_control_db_does_not_contain_provider_key(tmp_path) -> None:
+    """审计索引进入控制面库时密钥被脱敏，数据库字节不含明文。"""
     app = web.create_app(_settings(tmp_path))
     client = TestClient(app)
     assert (
@@ -98,6 +101,7 @@ def test_control_db_stores_only_ciphertext_for_provider_keys(tmp_path) -> None:
 
 
 def test_providers_api_never_returns_key(tmp_path) -> None:
+    """/api/providers 不返回密钥，也不出现 api_key 字段。"""
     app = web.create_app(_settings(tmp_path))
     client = TestClient(app)
     response = client.get("/api/providers")
@@ -107,6 +111,7 @@ def test_providers_api_never_returns_key(tmp_path) -> None:
 
 
 def test_secret_is_not_logged(tmp_path, caplog) -> None:
+    """请求处理日志中不得出现模型密钥。"""
     caplog.set_level(logging.DEBUG)
     app = web.create_app(_settings(tmp_path))
     client = TestClient(app)
@@ -116,6 +121,7 @@ def test_secret_is_not_logged(tmp_path, caplog) -> None:
 
 
 def test_redaction_removes_provider_key() -> None:
+    """脱敏函数把供应商密钥替换为 REDACTED 标记。"""
     text = f"command failed with {SECRET}"
     redacted = redact_secrets(text)
     assert SECRET not in redacted

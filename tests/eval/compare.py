@@ -47,6 +47,11 @@ _METRICS = (
 
 
 def load_baseline(path: str | Path) -> dict[str, Any]:
+    """读取并校验一份 baseline JSON，返回顶层 dict。
+
+    文件不是 UTF-8 JSON 对象时抛 `ValueError` / `json.JSONDecodeError`，
+    由调用方决定如何提示用户。
+    """
     with Path(path).open(encoding="utf-8") as handle:
         data = json.load(handle)
     if not isinstance(data, dict):
@@ -55,6 +60,11 @@ def load_baseline(path: str | Path) -> dict[str, Any]:
 
 
 def _pass_rates(data: dict[str, Any]) -> list[float]:
+    """规整出每次运行的通过率列表。
+
+    优先读 `noise.pass_rate_per_run`（多次运行）；老 baseline 只有单个
+    `pass_rate`，再退化为 `passed / total`；都拿不到时返回空列表。
+    """
     noise = data.get("noise") or {}
     rates = noise.get("pass_rate_per_run")
     if rates:
@@ -66,6 +76,11 @@ def _pass_rates(data: dict[str, Any]) -> list[float]:
 
 
 def _spread(data: dict[str, Any], rates: list[float]) -> float | None:
+    """返回观测到的运行间波动幅度。
+
+    优先用记录好的 `noise.spread`；否则算多次运行通过率的极差。只有单次
+    运行时没有“运行间波动”这个量级，返回 `None`。
+    """
     noise = data.get("noise") or {}
     if noise.get("spread") is not None:
         return float(noise["spread"])
@@ -75,6 +90,7 @@ def _spread(data: dict[str, Any], rates: list[float]) -> float | None:
 
 
 def _task_verdicts(data: dict[str, Any]) -> dict[str, str]:
+    """把逐任务行映射成 `task_id -> verdict`，用于找出两臂之间的翻转。"""
     return {
         str(row.get("id", "")): str(row.get("verdict", ""))
         for row in data.get("tasks") or []
@@ -82,10 +98,19 @@ def _task_verdicts(data: dict[str, Any]) -> dict[str, str]:
 
 
 def _internal_flips(data: dict[str, Any]) -> set[str]:
+    """在任一臂内部就翻过结论的任务集合。
+
+    这些任务的跨臂差异不能归因于改动，会被标为 `noise_suspect`。
+    """
     return {str(task_id) for task_id in (data.get("noise") or {}).get("flipped") or []}
 
 
 def _metric(data: dict[str, Any], key: str) -> float | None:
+    """读取单个机制指标。
+
+    `agent_seconds` 在旧 baseline 的 mechanism 里可能缺，此时回退为逐任务
+    `agent_seconds` 之和；其余字段缺失一律返回 `None`（表示“未记录”）。
+    """
     mechanism = data.get("mechanism") or {}
     value = mechanism.get(key)
     if value is None and key == "agent_seconds":
@@ -222,10 +247,12 @@ def compare(
 
 
 def _fmt_percent(value: float | None) -> str:
+    """把 0~1 的小数格式化成百分比；`None` 显示为短横线。"""
     return "-" if value is None else f"{value:.1%}"
 
 
 def _fmt_number(value: float | None) -> str:
+    """紧凑格式化数值：≥100 用千分位整数，其余保留两位并去掉末尾零。"""
     if value is None:
         return "-"
     if abs(value) >= 100:
@@ -234,6 +261,7 @@ def _fmt_number(value: float | None) -> str:
 
 
 def _print_report(report: dict[str, Any]) -> None:
+    """把 `compare()` 的结构化结果打印成人类可读的报告。"""
     left = report["left"]
     right = report["right"]
     print(f"套件：{left['suite']} vs {right['suite']}")
@@ -272,6 +300,11 @@ def _print_report(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：加载两份 baseline 并对比。
+
+    返回 0 表示正常输出；读取失败或结论为 `incomparable` 时返回 2。
+    `--json` 时不打印文本报告，只输出结构化 JSON。
+    """
     parser = argparse.ArgumentParser(description="带噪声守卫的 baseline 对比")
     parser.add_argument("left", type=Path, help="左/基线 baseline JSON")
     parser.add_argument("right", type=Path, help="右/对照 baseline JSON")

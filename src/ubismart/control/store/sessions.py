@@ -21,12 +21,22 @@ from .base import _now, _tags_from_text, _tags_to_text
 
 
 class SessionsMixin:
-    """`ControlStore` 的会话目录与工作区绑定。"""
+    """`ControlStore` 的会话目录与工作区绑定。
+
+    会话删除是**软删（tombstone）**：`deleted=1` 的行永不物理删除，
+    `load_sessions` 把它单独放进“已删除 thread 集合”，让调用方在列表里过滤。
+    普通 upsert 不会复活 tombstone，恢复必须走显式 restore 路径。
+    """
 
     def load_sessions(
         self, tenant: str, owner: str = ""
     ) -> tuple[list[dict[str, Any]], set[str]]:
-        """返回（未删除会话，已删除 thread 集合）。"""
+        """返回（未删除会话，已删除 thread 集合）。
+
+        只按 `tenant` 读取该租户的全部会话行，再在内存里按 `deleted` 分流：
+        未删除行展开成用于重建会话配置的 dict，已删除行只贡献 thread id。
+        只读查询，不开写事务。
+        """
         with Session(self.engine) as session:
             rows = session.scalars(
                 select(ControlSession).where(
@@ -89,6 +99,16 @@ class SessionsMixin:
         now: str,
         owner: str = "",
     ) -> None:
+        """在调用方事务内 upsert 一行会话；不自行提交。
+
+        语义要点：
+        - 缺 `thread_id` 直接跳过；新建行按 `(tenant, thread_id)` 定位。
+        - 只覆盖 data 中出现的字段：`pinned/archived/tags/unread/last_message`
+          采用“键存在才写”，避免局部更新把未提供的状态清空。
+        - **绝不改 `deleted`**：普通 upsert 不复活 tombstone，恢复需显式 API。
+        - 字符串字段按列宽截断（如 `workspace_id` 36、`root_handle` 128），
+          防止超长输入在严格模式下写入失败。
+        """
         thread_id = str(data.get("thread_id") or "")
         if not thread_id:
             return
@@ -134,6 +154,11 @@ class SessionsMixin:
         now: str,
         owner: str = "",
     ) -> None:
+        """在调用方事务内把会话标记为已删除；不物理删除行。
+
+        行不存在时补建一条最小的 deleted 行（保留身份，供后续审计/索引关联）；
+        存在时只置 `deleted=True` 并刷新 `updated_at`。无有效 thread id 时跳过。
+        """
         thread = str(thread_id or "")
         if not thread:
             return

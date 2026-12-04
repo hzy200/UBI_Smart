@@ -29,6 +29,7 @@ from ubismart.host_broker.transport import (
 
 
 def _key():
+    """生成 2048 位 RSA 私钥。"""
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
@@ -43,6 +44,7 @@ def _write(
     san: list | None = None,
     eku: list | None = None,
 ) -> tuple[Path, Path]:
+    """按参数签发证书并写出 key/pem 文件，返回路径对。"""
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     now = datetime.now(UTC)
     builder = (
@@ -81,6 +83,7 @@ def _write(
 
 
 def _certs(tmp_path: Path) -> dict[str, Path]:
+    """生成 CA、服务端与客户端证书，返回各文件路径。"""
     ca_key = _key()
     _, ca_cert = _write(tmp_path, "ca", ca_key, is_ca=True)
     ca = x509.load_pem_x509_certificate(ca_cert.read_bytes())
@@ -113,10 +116,12 @@ def _certs(tmp_path: Path) -> dict[str, Path]:
 
 
 async def _pair(certs: dict[str, Path]):
+    """搭建 TLS 服务端与客户端并完成 mTLS 握手。"""
     accepted: asyncio.Future = asyncio.get_running_loop().create_future()
     done = asyncio.Event()
 
     async def handler(transport):
+        """保存已接受的 transport 并等待释放信号。"""
         accepted.set_result(transport)
         await done.wait()
 
@@ -145,11 +150,13 @@ async def _pair(certs: dict[str, Path]):
 
 
 def test_mtls_handshake_binds_client_and_server_fingerprints(tmp_path) -> None:
+    """真实 mTLS 握手后绑定双方指纹并返回 hello 元数据。"""
     certs = _certs(tmp_path)
     client_fp = certificate_fingerprint(str(certs["client_cert"]))
     server_fp = certificate_fingerprint(str(certs["server_cert"]))
 
     async def scenario() -> None:
+        """建立 broker/client 并按指纹完成握手。"""
         tls_server, done, a2l_transport, a3_transport = await _pair(certs)
         broker = HostBrokerServer(
             a2l_transport,
@@ -183,10 +190,12 @@ def test_mtls_handshake_binds_client_and_server_fingerprints(tmp_path) -> None:
 
 
 def test_mtls_rejects_wrong_server_fingerprint(tmp_path) -> None:
+    """服务端指纹不匹配时连接失败。"""
     certs = _certs(tmp_path)
     client_fp = certificate_fingerprint(str(certs["client_cert"]))
 
     async def scenario() -> None:
+        """用错误的服务端指纹发起连接并断言失败。"""
         tls_server, done, a2l_transport, a3_transport = await _pair(certs)
         broker = HostBrokerServer(
             a2l_transport,

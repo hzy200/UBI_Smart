@@ -16,18 +16,22 @@ from ubismart.tools.documents import build_document_tools
 
 
 def _settings() -> Settings:
+    """构造忽略 .env 的默认 Settings。"""
     return Settings(_env_file=None)
 
 
 def _tools(root: Path, **kwargs):
+    """构建允许写的文档工具集。"""
     return build_document_tools(_settings(), root=str(root), allow_write=True, **kwargs)
 
 
 def _edit_tool(root: Path, **kwargs):
+    """取出 document_edit 工具。"""
     return [t for t in _tools(root, **kwargs) if t.name == "document_edit"][0]
 
 
 def _invoke(tool, **kwargs) -> tuple[str, dict]:
+    """调用工具并拆包出文本与 artifact。"""
     raw = tool.invoke(kwargs)
     text, artifact = unpack(raw)
     assert artifact is not None
@@ -35,6 +39,7 @@ def _invoke(tool, **kwargs) -> tuple[str, dict]:
 
 
 def _docx(path: Path, *paragraphs: str) -> None:
+    """生成带段落与页眉的 docx 文件。"""
     from docx import Document
 
     document = Document()
@@ -45,6 +50,7 @@ def _docx(path: Path, *paragraphs: str) -> None:
 
 
 def test_docx_replace_append_and_header(tmp_path: Path) -> None:
+    """docx 替换/追加/改页眉写入新文件并产出 artifact。"""
     from docx import Document
 
     source = tmp_path / "a.docx"
@@ -80,6 +86,7 @@ def test_docx_replace_append_and_header(tmp_path: Path) -> None:
 
 
 def test_docx_replace_across_runs(tmp_path: Path) -> None:
+    """跨 run 的文本也能整段替换。"""
     from docx import Document
 
     document = Document()
@@ -104,6 +111,7 @@ def test_docx_replace_across_runs(tmp_path: Path) -> None:
 
 
 def test_xlsx_set_value_and_formula(tmp_path: Path) -> None:
+    """xlsx 写值与公式，数值/公式分别落地。"""
     from openpyxl import Workbook, load_workbook
 
     workbook = Workbook()
@@ -143,6 +151,7 @@ def test_xlsx_set_value_and_formula(tmp_path: Path) -> None:
 
 
 def test_pptx_replace_and_add_text(tmp_path: Path) -> None:
+    """pptx 替换文本并新增文本。"""
     from pptx import Presentation
     from pptx.util import Inches
 
@@ -178,6 +187,7 @@ def test_pptx_replace_and_add_text(tmp_path: Path) -> None:
 
 
 def test_rejects_same_or_existing_output(tmp_path: Path) -> None:
+    """输出等于源或已存在时拒绝。"""
     source = tmp_path / "a.docx"
     _docx(source, "内容")
     tool = _edit_tool(tmp_path)
@@ -208,6 +218,7 @@ def test_rejects_same_or_existing_output(tmp_path: Path) -> None:
 
 
 def test_rejects_macro_cross_format_and_bad_op(tmp_path: Path) -> None:
+    """拒绝宏文档、跨格式与不支持的操作。"""
     source = tmp_path / "a.docx"
     _docx(source, "内容")
     (tmp_path / "macro.docm").write_bytes(b"x")
@@ -245,6 +256,7 @@ def test_rejects_macro_cross_format_and_bad_op(tmp_path: Path) -> None:
 
 
 def test_rejects_traversal_write_scope_and_protected(tmp_path: Path) -> None:
+    """拒绝越界、write_scope 外与受保护路径。"""
     source = tmp_path / "a.docx"
     _docx(source, "内容")
     operations = [{"op": "append_paragraph", "text": "x"}]
@@ -290,6 +302,7 @@ def test_rejects_traversal_write_scope_and_protected(tmp_path: Path) -> None:
 
 
 def test_tool_is_l1_and_only_exposed_with_write(tmp_path: Path) -> None:
+    """document_edit 为 L1，且只在允许写时暴露。"""
     assert tool_level("document_edit", {}, "") == CommandLevel.LOW_WRITE
     read_only = build_document_tools(_settings(), root=str(tmp_path))
     assert "document_edit" not in [tool.name for tool in read_only]

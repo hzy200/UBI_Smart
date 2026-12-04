@@ -22,27 +22,34 @@ from ubismart.web.routes import workspace as workspace_routes
 
 
 class FakeRuntime:
+    """假 AgentRuntime，提供历史、待审批、暂停与关闭接口。"""
     def __init__(self, *args, **kwargs) -> None:
+        """记录传入的工作区参数。"""
         self.workspace = kwargs.get("workspace") or ""
 
     async def history(self, thread_id, *, limit=None, offset=0):
+        """返回固定的用户与助手历史。"""
         return [
             SimpleNamespace(role="user", text="你好"),
             SimpleNamespace(role="assistant", text="你好，有什么可以帮你？"),
         ]
 
     async def pending_approvals(self, thread_id):
+        """没有待审批项。"""
         return []
 
     def is_paused(self, thread_id) -> bool:
+        """始终报告未暂停。"""
         return False
 
     async def aclose(self) -> None:
+        """空实现的关闭。"""
         pass
 
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
+    """fixture：构造指向临时目录的测试配置。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -53,6 +60,7 @@ def settings(tmp_path) -> Settings:
 
 
 def test_session_rename_search_export_and_delete(settings, monkeypatch) -> None:
+    """覆盖会话重命名去空格、搜索、元信息、归档、导出与删除。"""
     monkeypatch.setattr(local_runtime, "AgentRuntime", FakeRuntime)
     client = TestClient(web.create_app(settings))
     created = client.post(
@@ -115,6 +123,7 @@ def test_session_rename_search_export_and_delete(settings, monkeypatch) -> None:
 
 
 def test_interrupted_session_appears_in_recovery(settings, monkeypatch) -> None:
+    """有 run_start 无结束的会话出现在恢复列表并标记 interrupted。"""
     monkeypatch.setattr(local_runtime, "AgentRuntime", FakeRuntime)
     AuditLogger(settings.resolved_audit_dir).write(
         AuditRecord(
@@ -143,6 +152,7 @@ def test_uploads_can_be_listed_and_deleted(
     settings, monkeypatch, tmp_path
 ) -> None:
     # 单用户解析会做 Windows→/mnt 转换；这里直接用宿主机路径测文件操作。
+    """上传可列出累计字节并删除对应文件。"""
     monkeypatch.setattr(
         "ubismart.identity.tenancy.normalize_root", lambda value: str(value)
     )
@@ -177,6 +187,7 @@ def test_uploads_can_be_listed_and_deleted(
 
 
 def test_capabilities_expose_budget_and_upload_limits(settings) -> None:
+    """capabilities 暴露运行预算与上传上限。"""
     settings = settings.model_copy(
         update={"run_cost_budget_usd": 2.5, "web_max_upload_bytes": 1024}
     )
@@ -189,14 +200,17 @@ def test_capabilities_expose_budget_and_upload_limits(settings) -> None:
 def test_files_and_git_endpoints_use_session_workspace(
     settings, monkeypatch
 ) -> None:
+    """文件与 git 接口使用会话绑定的工作区。"""
     seen: dict[str, str] = {}
 
     def fake_list(workspace: str, path: str) -> dict:
+        """记录工作区与路径并返回空目录。"""
         seen["workspace"] = workspace
         seen["path"] = path
         return {"path": path, "entries": [], "truncated": False}
 
     def fake_git(workspace: str, *, diff: bool = False) -> dict:
+        """记录工作区与 diff 参数并返回仓库摘要。"""
         seen["git"] = workspace
         seen["diff"] = str(diff)
         return {"is_repo": True, "changes": [], "commits": []}
@@ -223,9 +237,11 @@ def test_files_and_git_endpoints_use_session_workspace(
 
 
 def test_search_endpoint_uses_session_workspace(settings, monkeypatch) -> None:
+    """搜索接口使用会话工作区并透传查询与条数上限。"""
     seen: dict[str, object] = {}
 
     def fake_search(workspace: str, query: str, *, limit: int = 50) -> dict:
+        """记录参数并返回固定搜索结果。"""
         seen["workspace"] = workspace
         seen["query"] = query
         seen["limit"] = limit
@@ -254,6 +270,7 @@ def test_search_endpoint_uses_session_workspace(settings, monkeypatch) -> None:
 def test_provider_profile_crud_changes_provider_rows(
     settings, tmp_path
 ) -> None:
+    """provider 档案增删会同步 providers 行并写入持久化文件。"""
     client = TestClient(web.create_app(settings))
     payload = {
         "name": "local",
@@ -277,6 +294,7 @@ def test_provider_profile_crud_changes_provider_rows(
 
 
 def test_multi_user_rejects_provider_profile_writes(settings) -> None:
+    """多用户模式禁止写 provider 档案。"""
     from ubismart.web.auth import AuthConfig
 
     auth = AuthConfig(
@@ -292,6 +310,7 @@ def test_multi_user_rejects_provider_profile_writes(settings) -> None:
 
 
 def test_provider_profile_validation_and_merge() -> None:
+    """非法 URL 或空模型被拒，档案合并保留密钥并覆盖字段。"""
     with pytest.raises(ValueError):
         profile_from_payload({"name": "x", "base_url": "ftp://x", "model": "m"})
     with pytest.raises(ValueError):
@@ -325,6 +344,7 @@ def test_provider_profile_validation_and_merge() -> None:
 
 
 def test_profile_store_ignores_corrupt_rows(tmp_path) -> None:
+    """损坏档案行被忽略，upsert 追加合法项。"""
     path = tmp_path / "providers.json"
     path.write_text(
         json.dumps(

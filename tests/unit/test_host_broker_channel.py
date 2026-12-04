@@ -37,11 +37,15 @@ from ubismart.host_broker.transport import memory_transport_pair
 
 
 def _workspace() -> dict[str, str]:
+    """构造一个 host 工作区引用字典（id / kind / root_handle）。"""
     return {"workspace_id": "ws-1", "kind": "host", "root_handle": "h-1"}
 
 
 def test_handshake_request_and_journal(tmp_path) -> None:
+    """握手返回协议版本与安全档位；请求执行后写入 journal 且标记完成。"""
+
     async def scenario() -> None:
+        """驱动一次完整连接、请求与优雅关闭流程。"""
         client_t, server_t = memory_transport_pair()
         lifecycle = BrokerLifecycle(tmp_path / "a2l.lock", client_id="c-1")
         assert lifecycle.start() is True
@@ -49,6 +53,7 @@ def test_handshake_request_and_journal(tmp_path) -> None:
         seen = []
 
         async def handler(frame):
+            """记录收到的帧并回显 kind/payload 的通用 handler。"""
             seen.append(frame)
             return make_response(
                 frame, data={"kind": frame.kind, "payload": frame.payload}
@@ -90,7 +95,10 @@ def test_handshake_request_and_journal(tmp_path) -> None:
 
 
 def test_hello_nonce_replay_is_rejected(tmp_path) -> None:
+    """同一 nonce 的 hello 重放第二次被拒，错误码为未认证。"""
+
     async def scenario() -> None:
+        """驱动一次连接并重发相同 nonce 验证重放防护。"""
         client_t, server_t = memory_transport_pair()
         server = HostBrokerServer(server_t, broker_id="b-1")
         server_task = asyncio.create_task(server.run())
@@ -111,7 +119,10 @@ def test_hello_nonce_replay_is_rejected(tmp_path) -> None:
 
 
 def test_hello_requires_encryption_and_matching_identity(tmp_path) -> None:
+    """开启加密要求后，未加密或身份不一致的握手都被拒绝（fail-closed）。"""
+
     async def scenario() -> None:
+        """先验证正常加密握手，再用明文传输验证被拒。"""
         client_t, server_t = memory_transport_pair(
             client_peer={"encrypted": "1", "fingerprint": "a2l-fp"},
             server_peer={"encrypted": "1", "fingerprint": "a3-fp"},
@@ -158,7 +169,10 @@ def test_hello_requires_encryption_and_matching_identity(tmp_path) -> None:
 
 
 def test_grant_one_shot_rate_limit_and_disconnect_revoke(tmp_path) -> None:
+    """一次性授权用后即废、授权频率受限、服务端关闭时授权被撤销。"""
+
     async def scenario() -> None:
+        """驱动授权、一次性消费、频率限制与关闭撤销流程。"""
         client_t, server_t = memory_transport_pair()
         grants = GrantStore()
         server = HostBrokerServer(
@@ -213,7 +227,10 @@ def test_grant_one_shot_rate_limit_and_disconnect_revoke(tmp_path) -> None:
 
 
 def test_identity_mismatch_fails_closed(tmp_path) -> None:
+    """服务端指纹不匹配时客户端握手失败（fail-closed）。"""
+
     async def scenario() -> None:
+        """用错误的服务端指纹连接并断言抛 HostBrokerError。"""
         client_t, server_t = memory_transport_pair(
             client_peer={"encrypted": "1", "fingerprint": "a2l-fp"},
             server_peer={"encrypted": "1", "fingerprint": "a3-fp"},
@@ -244,7 +261,10 @@ def test_identity_mismatch_fails_closed(tmp_path) -> None:
 
 
 def test_unauthenticated_request_is_rejected(tmp_path) -> None:
+    """未握手直接发请求返回未认证错误。"""
+
     async def scenario() -> None:
+        """跳过握手直接发送请求，验证被拒。"""
         client_t, server_t = memory_transport_pair()
         server = HostBrokerServer(server_t, broker_id="b-1")
         server_task = asyncio.create_task(server.run())
@@ -263,7 +283,10 @@ def test_unauthenticated_request_is_rejected(tmp_path) -> None:
 
 
 def test_paused_server_rejects_requests(tmp_path) -> None:
+    """暂停期间请求被拒，恢复后放行，说明暂停是生命周期级开关。"""
+
     async def scenario() -> None:
+        """驱动暂停、拒绝、恢复、放行流程。"""
         client_t, server_t = memory_transport_pair()
         lifecycle = BrokerLifecycle(tmp_path / "a2l.lock")
         lifecycle.start()
@@ -295,7 +318,10 @@ def test_paused_server_rejects_requests(tmp_path) -> None:
 
 
 def test_unknown_or_write_op_is_not_enabled(tmp_path) -> None:
+    """第 1 期仅开放只读操作，写操作返回「未启用」。"""
+
     async def scenario() -> None:
+        """请求写操作并断言返回未启用错误码。"""
         client_t, server_t = memory_transport_pair()
         server = HostBrokerServer(server_t, broker_id="b-1")
         server_task = asyncio.create_task(server.run())
@@ -315,11 +341,15 @@ def test_unknown_or_write_op_is_not_enabled(tmp_path) -> None:
 
 
 def test_cancel_produces_cancelled_response(tmp_path) -> None:
+    """进行中的请求被 cancel 后返回 cancelled 状态与对应错误码。"""
+
     async def scenario() -> None:
+        """启动一个挂起请求并用 cancel 中断它。"""
         client_t, server_t = memory_transport_pair()
         started = asyncio.Event()
 
         async def handler(frame):
+            """挂起型 handler：置 started 事件后长睡眠，等待被取消。"""
             started.set()
             await asyncio.sleep(30)
             return make_response(frame)
@@ -355,7 +385,10 @@ def test_cancel_produces_cancelled_response(tmp_path) -> None:
 
 
 def test_grant_request_uses_local_consent(tmp_path) -> None:
+    """授权请求经本地同意后签发 grant 并登记到 GrantStore。"""
+
     async def scenario() -> None:
+        """以 AutoConsent(True) 请求授权并断言已签发。"""
         client_t, server_t = memory_transport_pair()
         grants = GrantStore()
         server = HostBrokerServer(
@@ -383,7 +416,10 @@ def test_grant_request_uses_local_consent(tmp_path) -> None:
 
 
 def test_grant_request_can_be_denied(tmp_path) -> None:
+    """本地同意拒绝时返回 grant.denied，且不登记任何授权。"""
+
     async def scenario() -> None:
+        """以 AutoConsent(False) 请求授权并断言被拒。"""
         client_t, server_t = memory_transport_pair()
         grants = GrantStore()
         server = HostBrokerServer(
@@ -410,7 +446,10 @@ def test_grant_request_can_be_denied(tmp_path) -> None:
 
 
 def test_server_shutdown_marks_client_offline(tmp_path) -> None:
+    """服务端关闭后客户端转为离线，后续请求抛 HostBrokerOffline。"""
+
     async def scenario() -> None:
+        """连接后关闭服务端并等待客户端切换为离线。"""
         client_t, server_t = memory_transport_pair()
         server = HostBrokerServer(server_t, broker_id="b-1")
         server_task = asyncio.create_task(server.run())
@@ -433,12 +472,16 @@ def test_server_shutdown_marks_client_offline(tmp_path) -> None:
 
 
 def test_non_idempotent_op_is_never_replayed(tmp_path) -> None:
+    """非幂等操作重复 op_id 不重放，返回结果不确定并只执行一次。"""
+
     async def scenario() -> None:
+        """同一写操作 op_id 连发两次并断言只执行一次。"""
         client_t, server_t = memory_transport_pair()
         journal = OpJournal(tmp_path / "ops.sqlite3")
         calls: list[str] = []
 
         async def handler(frame):
+            """记录每次执行的 op_id 并返回写成功结果。"""
             calls.append(frame.op_id)
             return make_response(frame, data={"written": True})
 
@@ -479,11 +522,15 @@ def test_non_idempotent_op_is_never_replayed(tmp_path) -> None:
 
 
 def test_pre_execution_denial_discards_journal(tmp_path) -> None:
+    """执行前被拒（需授权）不写 journal，避免误记为已执行。"""
+
     async def scenario() -> None:
+        """handler 抛授权错误并断言 journal 无记录。"""
         client_t, server_t = memory_transport_pair()
         journal = OpJournal(tmp_path / "ops.sqlite3")
 
         async def handler(frame):
+            """执行前拒绝：直接抛出 GRANT_REQUIRED。"""
             raise BrokerOpError(GRANT_REQUIRED, "需要本地授权")
 
         server = HostBrokerServer(
@@ -514,12 +561,14 @@ def test_pre_execution_denial_discards_journal(tmp_path) -> None:
 
 
 def test_hello_carries_device_attestation(tmp_path) -> None:
+    """hello 携带软件密钥设备证明，可被服务端验签。"""
     from ubismart.host_broker.attestation import (
         SoftwareKeyIdentity,
         verify_evidence,
     )
 
     async def scenario() -> None:
+        """连接并验证 attestation 元数据与签名有效性。"""
         client_t, server_t = memory_transport_pair()
         identity = SoftwareKeyIdentity(tmp_path / "device.key")
         server = HostBrokerServer(

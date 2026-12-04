@@ -475,6 +475,8 @@
                     <span class="session-title" x-text="s._title"></span>
                     <span class="session-time" x-text="s._relative"></span>
                   </div>
+                  <div class="session-preview" x-show="s._preview" x-text="s._preview"></div>
+                  <div class="m" x-text="s._meta"></div>
                   <div class="session-actions">
                     <button data-action="session" data-op="pin" :data-id="s.thread_id" @click.stop="onAction"
                             x-text="s._pinLabel"></button>
@@ -817,7 +819,8 @@
      @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
      tabindex="0"
      title="拖动调整侧栏宽度；双击重置；←/→ 微调（Shift 加速）"
-     role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度">
+     role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度"
+     aria-valuemin="220" aria-valuemax="640" :aria-valuenow="sidebarWidth">
   <span class="splitter-hit" aria-hidden="true"></span>
 </div>
 
@@ -1262,7 +1265,8 @@
        @dblclick="onSplitterDblClick" @keydown="onSplitterKeydown"
        tabindex="0"
        title="拖动调整检查器宽度；双击重置；←/→ 微调（Shift 加速）"
-       role="separator" aria-orientation="vertical" aria-label="调整检查器宽度">
+       role="separator" aria-orientation="vertical" aria-label="调整检查器宽度"
+       aria-valuemin="260" aria-valuemax="820" :aria-valuenow="inspectorWidth">
     <span class="splitter-hit" aria-hidden="true"></span>
   </div>
 <section class="inspector" id="inspector-panel" x-show="inspectorVisible">

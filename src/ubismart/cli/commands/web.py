@@ -15,6 +15,7 @@ from ubismart.session.workspace_lock import WorkspaceLock
 
 
 def _is_loopback_bind(host: str) -> bool:
+    """判断监听地址是否等价于 loopback（localhost 或环回 IP）。"""
     text = str(host or "").strip().lower()
     if text in {"localhost", "localhost."}:
         return True
@@ -24,6 +25,7 @@ def _is_loopback_bind(host: str) -> bool:
         return False
 
 def _build_auth(settings, *, behind_proxy: bool):
+    """构造 Bearer 认证配置；--behind-proxy 时必须启用认证，否则拒绝启动。"""
     from ubismart.web.auth import AuthConfig
 
     try:
@@ -51,6 +53,7 @@ def _validate_remote_bind(
     behind_proxy: bool,
     allow_insecure_remote: bool,
 ) -> None:
+    """校验非 loopback 监听：需 --allow-remote、token 与 TLS/代理声明，否则拒绝。"""
     if _is_loopback_bind(host):
         return
     if not allow_remote:
@@ -75,6 +78,7 @@ def _validate_remote_bind(
 
 
 def _acquire_web_lock(data_root: Path) -> WorkspaceLock:
+    """用数据目录级单进程锁占住 Web 服务，防止多进程共享同一资源池。"""
     lock = WorkspaceLock(data_root, f"web-server:{data_root.resolve()}")
     try:
         acquired = lock.acquire()

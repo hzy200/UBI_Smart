@@ -27,21 +27,38 @@ class QuotaExceeded(RuntimeError):
     """每日额度不足；携带给 API 层的稳定错误信息。"""
 
     def __init__(self, details: dict[str, Any]) -> None:
+        """构造额度超限异常。
+
+        参数 `details` 是结构化原因（`kind`/`limit`/`used`/`day`），供 API 层
+        原样回给前端；异常文本固定为“每日额度已用尽”，调用方不应依赖它做判断。
+        """
         super().__init__("每日额度已用尽")
         self.details = details
 
 def _now() -> str:
+    """返回当前 UTC 时间（秒精度 ISO8601 字符串）；作为所有时间戳的基准格式。"""
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 def _today() -> str:
+    """返回当前 UTC 日期（`YYYY-MM-DD`）；与用量表的 `day` 分区键对齐。"""
     return datetime.now(UTC).date().isoformat()
 
 def _future(seconds: int) -> str:
+    """返回 `seconds` 秒后的 UTC 时间字符串；用于预留过期时间。
+
+    下限夹到 1 秒，避免 TTL=0 时预留立即被自己的 `purge_expired_reservations`
+    判为过期；常量是输入边界，不是业务逻辑。
+    """
     return (
         datetime.now(UTC) + timedelta(seconds=max(1, int(seconds)))
     ).isoformat(timespec="seconds")
 
 def _tags_from_text(value: str) -> list[str]:
+    """把数据库里的 tags JSON 文本解析成去噪后的标签列表。
+
+    容错优先：非法 JSON / 非列表一律返回空列表（旧行/手改数据不能让读取崩溃）；
+    每个标签去掉首尾空白，最多保留 8 个，与 `_tags_to_text` 的写入上限一致。
+    """
     try:
         data = json.loads(value or "[]")
     except (TypeError, json.JSONDecodeError):
@@ -51,6 +68,11 @@ def _tags_from_text(value: str) -> list[str]:
     return [str(item) for item in data if str(item).strip()][:8]
 
 def _tags_to_text(tags: Any) -> str:
+    """把标签列表规整成待写入的 JSON 文本。
+
+    规范化：每项压缩内部空白、截断到 24 字符、去重，最多保留 8 个；
+    非列表输入写回 `[]`。保证同一标签集合总是产生稳定文本，便于比较。
+    """
     if not isinstance(tags, list):
         return "[]"
     clean: list[str] = []
@@ -62,7 +84,12 @@ def _tags_to_text(tags: Any) -> str:
 
 
 class BaseMixin:
-    """`ControlStore` 的连接、schema 与健康检查。"""
+    """`ControlStore` 的连接、schema 与健康检查。
+
+    负责建立 SQLAlchemy `Engine`、设置 SQLite 并发 pragma、首次建表，并在
+    建表后安装写入守卫（`install_engine_guard`）。守卫必须在 schema 初始化
+    之后安装，否则受控的建表 DDL/DML 会被自己的守卫拦截。
+    """
 
     def __init__(
         self,
@@ -74,6 +101,16 @@ class BaseMixin:
         pool_recycle: int = 1800,
         pool_timeout: int = 30,
     ) -> None:
+        """建立连接池并可选地初始化 schema。
+
+        - `url`：`AGENT_CONTROL_DB_URL`；空串直接抛 `ValueError`（fail closed，
+          不留一个连不上又静默可用的实例）。
+        - `auto_create`：仅本地/测试用；生产必须为 False，schema 只由 Alembic 迁移。
+        - 连接池参数（`pool_size` 等）只对非 SQLite 生效——SQLite 用默认的单线程
+          连接语义，传 QueuePool 参数会被拒绝；SQLite 的并发改为 pragma 调优。
+        - 副作用：创建 `Engine`、写入 `self.engine`；`auto_create=True` 时建表并
+          安装写入守卫。
+        """
         text_url = str(url or "").strip()
         if not text_url:
             raise ValueError("control DB URL 为空")
@@ -118,6 +155,7 @@ class BaseMixin:
 
         @event.listens_for(engine, "connect")
         def _pragmas(dbapi_connection, _record):  # noqa: ANN001, ANN202
+            """在每次新建连接时执行 WAL/超时/同步级别 PRAGMA。"""
             cursor = dbapi_connection.cursor()
             try:
                 cursor.execute("PRAGMA journal_mode=WAL")
@@ -127,7 +165,11 @@ class BaseMixin:
                 cursor.close()
 
     def ensure_schema(self) -> None:
-        """首次建表；只创建缺失表，不做列迁移。"""
+        """首次建表；只创建缺失表，不做列迁移。
+
+        `create_all` 只补建缺失的表，不会给已有表加列；需要列迁移时必须走
+        Alembic。末尾写入 `schema_version` 存在性标记，重复调用幂等。
+        """
         Base.metadata.create_all(self.engine)
         self._ensure_search_fts()
         with Session(self.engine) as session, session.begin():
@@ -166,4 +208,5 @@ class BaseMixin:
             return True
 
     def close(self) -> None:
+        """释放连接池；关闭后该实例不可复用，仅用于进程/测试收尾。"""
         self.engine.dispose()

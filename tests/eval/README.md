@@ -302,6 +302,24 @@ python tests/eval/steering_bench.py --repeat 3 --delay-ms 50
 | `real_advanced` | 14 个隐藏需求/多回归真实代码任务（11 spec + 3 multi） | `baseline_real_advanced.json` | `python tests/eval/runner.py --suite real_advanced` |
 | `blind` | 5 个无可见测试、只给症状的盲测任务 | `baseline_blind.json` | `python tests/eval/runner.py --suite blind` |
 | `arch` | 2 个跨模块接口传播任务（重命名 / 参数贯通），隐藏测试判定 | 待建立 | `python tests/eval/runner.py --suite arch` |
+| `scenario` | 6 个场景化任务（企业计费/遗留折扣/工业联锁/脚本 CLI/测试边界/路由解析），显式 scenario + 隐藏测试 | 待建立 | `python tests/eval/runner.py --suite scenario` |
+
+### 长任务 trace 分析
+
+新 baseline 的逐任务行会记录 `scenario`、`task_graph`（角色/阶段/依赖/
+状态/尝试次数）、`worker_outcomes`（状态、摘要、超时、合并错误），以及
+`plan_kinds`、`write_expected`、`file_dirty`、`code_dirty`、
+`empty_step_nudged`、`budget_abort`。不重跑也能回答“这次为什么失败”：
+
+```bash
+python scripts/analyze_long_trace.py tests/eval/baseline_long.json
+python scripts/analyze_long_trace.py --json   # 机器可读
+```
+
+脚本是只读的：不调模型、不碰沙箱，只汇总 baseline 并标出
+`steps<=1`、零写入、预算超限/中止、无验证、test worker 失败、worker 超时、
+`write_expected` 但没有 `code_dirty`、空步骤 nudge 等异常。
+旧 baseline 没有新字段时会显示缺失，其余指标仍可用。
 
 ### 长文档指标
 
@@ -845,6 +863,10 @@ python tests/eval/runner.py --verify-seeds    # 在真实沙箱里再确认一�
   所以"每步都过 verify"不等于这里计数 ≥ 步数。
   **k>1 时这些是各轮之和**，`runs` 字段写明是几轮 —— 口径必须能一眼看出来。
   （踩过一次：聚合时漏了合并 mechanism，于是通过率是两轮均值、机制却只是第 1 轮的。）
+- **`scenario` / `task_graph` / `worker_outcomes`** —— RFC-0013 的可解释 trace。
+  `scenario` 是场景画像及其来源；`task_graph` 记录任务的角色/阶段/依赖/
+  状态/尝试次数；`worker_outcomes` 记录每个 worker 的 status、摘要、超时与
+  合并错误。它们不参与判定，只用来解释“为什么 partial/failed”。
 - **`input_tokens` / `output_tokens`** —— 取 `RunFinished`/`RunFailed` 事件上的总量
   （跨挂起-恢复累加）。失败路径也计入：失败那一轮往往花费最多，把它排除会
   让成本口径系统性偏低。缺失记 `null`，**不当 0**，并用 `tasks_reporting_tokens`

@@ -11,11 +11,13 @@ from ubismart.audit.logger import now_iso, read_records
 
 
 def _record(**overrides):
+    """用默认字段叠加覆盖项构造审计记录。"""
     base = {"ts": now_iso(), "kind": "tool_call", "thread_id": "t1"}
     return AuditRecord(**{**base, **overrides})
 
 
 def test_async_writer_persists_after_flush(tmp_path) -> None:
+    """异步写 flush 后落盘。"""
     logger = AuditLogger(tmp_path, async_write=True, queue_size=10)
     logger.write(_record(tool="shell_exec"))
     logger.flush()
@@ -26,9 +28,11 @@ def test_async_writer_persists_after_flush(tmp_path) -> None:
 
 
 def test_async_writer_surfaces_background_failure(tmp_path, monkeypatch) -> None:
+    """后台写失败在 flush/后续 write 显式抛出。"""
     logger = AuditLogger(tmp_path, async_write=True, queue_size=10)
 
     def fail(_record):
+        """模拟底层写盘失败。"""
         raise OSError("disk full")
 
     monkeypatch.setattr(logger, "_write_sync", fail)
@@ -40,10 +44,12 @@ def test_async_writer_surfaces_background_failure(tmp_path, monkeypatch) -> None
 
 
 def test_queue_full_is_an_explicit_failure(tmp_path, monkeypatch) -> None:
+    """队列满时显式报错，不静默丢弃。"""
     logger = AuditLogger(tmp_path, async_write=True, queue_size=1)
     gate = threading.Event()
 
     def blocked(_record):
+        """阻塞写入以填满队列。"""
         gate.wait(2)
 
     monkeypatch.setattr(logger, "_write_sync", blocked)

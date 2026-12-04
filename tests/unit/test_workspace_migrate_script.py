@@ -18,6 +18,7 @@ SCRIPT = ROOT / "scripts" / "migrate_workspaces.py"
 
 
 def _run(*args: str) -> subprocess.CompletedProcess:
+    """以子进程运行迁移脚本并返回结果。"""
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         capture_output=True,
@@ -30,6 +31,7 @@ def _run(*args: str) -> subprocess.CompletedProcess:
 
 
 def _db(tmp_path) -> str:
+    """建库并写入一条测试会话，返回数据库 URL。"""
     url = f"sqlite:///{tmp_path / 'control.db'}"
     upgrade(url)
     engine = create_engine(url, future=True)
@@ -47,6 +49,7 @@ def _db(tmp_path) -> str:
 
 
 def _workspace_ids(url: str) -> list[str]:
+    """查询并返回所有会话的工作区 id。"""
     engine = create_engine(url, future=True)
     try:
         with Session(engine) as session:
@@ -58,6 +61,7 @@ def _workspace_ids(url: str) -> list[str]:
 
 
 def test_default_is_dry_run(tmp_path) -> None:
+    """不带 --apply 只做预演：报告 created，但不写库。"""
     url = _db(tmp_path)
     result = _run("--url", url)
     assert result.returncode == 0, result.stderr
@@ -69,6 +73,7 @@ def test_default_is_dry_run(tmp_path) -> None:
 
 
 def test_apply_writes_workspace_id(tmp_path) -> None:
+    """--apply 才真正回填 workspace_id。"""
     url = _db(tmp_path)
     result = _run("--url", url, "--apply")
     assert result.returncode == 0, result.stderr
@@ -81,6 +86,7 @@ def test_apply_writes_workspace_id(tmp_path) -> None:
 
 
 def test_apply_is_idempotent_after_reset(tmp_path) -> None:
+    """已有 workspace 记录的会话复用旧记录（reused），不重复创建。"""
     url = _db(tmp_path)
     assert _run("--url", url, "--apply").returncode == 0
     engine = create_engine(url, future=True)
@@ -96,6 +102,7 @@ def test_apply_is_idempotent_after_reset(tmp_path) -> None:
 
 
 def test_missing_url_returns_two(monkeypatch) -> None:
+    """缺少数据库 URL 时以退出码 2 报错，并输出 JSON 错误。"""
     monkeypatch.delenv("AGENT_CONTROL_DB_URL", raising=False)
     result = _run()
     assert result.returncode == 2
@@ -103,6 +110,7 @@ def test_missing_url_returns_two(monkeypatch) -> None:
 
 
 def test_missing_schema_returns_two(tmp_path) -> None:
+    """目标库没有控制面表时退出码 2，并指明缺失的表名。"""
     url = f"sqlite:///{tmp_path / 'empty.db'}"
     result = _run("--url", url)
     assert result.returncode == 2

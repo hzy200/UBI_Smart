@@ -18,7 +18,10 @@ from ubismart.tools.knowledge import (
 
 
 class _FakeStore:
+    """记录调用参数的假知识库，用来验证工具把哪些字段传给了存储层。"""
+
     def __init__(self) -> None:
+        """初始化检索与读取记录列表。"""
         self.searches: list[dict[str, Any]] = []
         self.reads: list[dict[str, Any]] = []
 
@@ -31,6 +34,7 @@ class _FakeStore:
         kind: str = "all",
         **_kwargs: Any,
     ) -> list[dict[str, Any]]:
+        """记录检索参数并返回固定命中。"""
         self.searches.append(
             {"run_id": run_id, "query": query, "top_k": top_k, "kind": kind}
         )
@@ -46,6 +50,7 @@ class _FakeStore:
         ]
 
     def render_search(self, run_id: str, results: list[dict[str, Any]]) -> str:
+        """返回带命中数的检索摘要文本。"""
         return f"[知识检索] run={run_id} hits={len(results)}"
 
     def read(
@@ -57,6 +62,7 @@ class _FakeStore:
         selector: str = "",
         limit: int = 20,
     ) -> dict[str, Any]:
+        """记录读取参数并返回固定条目。"""
         self.reads.append(
             {
                 "run_id": run_id,
@@ -69,9 +75,11 @@ class _FakeStore:
 
 
 def _tools(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], _FakeStore]:
+    """注入假知识库与固定工作区，构建可调用的知识检索/读取工具。"""
     fake = _FakeStore()
 
     def _factory(sandbox: Any, root: str) -> _FakeStore:
+        """返回共享假知识库以替代真实构造。"""
         return fake
 
     monkeypatch.setattr(knowledge_module, "KnowledgeStore", _factory)
@@ -83,12 +91,14 @@ def _tools(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], _FakeStore]:
 
 
 def _invoke(tool: Any, args: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """调用工具并拆包出（文本, 结构产物）两部分。"""
     return unpack(tool.invoke(args))
 
 
 def test_search_requires_a_run_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """没有 run 上下文时，检索返回提示并把产物标为 skipped，且不碰存储层。"""
     tools, fake = _tools(monkeypatch)
     search = next(tool for tool in tools if tool.name == KNOWLEDGE_SEARCH)
 
@@ -102,6 +112,7 @@ def test_search_requires_a_run_context(
 def test_search_reads_the_current_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """在 run 上下文里检索时按当前 run 与参数调用存储层，并返回命中数。"""
     tools, fake = _tools(monkeypatch)
     search = next(tool for tool in tools if tool.name == KNOWLEDGE_SEARCH)
 
@@ -118,6 +129,7 @@ def test_search_reads_the_current_run(
 def test_read_passes_selector_and_artifact_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """读取工具把 kind、artifact_id 与 selector 原样透传给存储层。"""
     tools, fake = _tools(monkeypatch)
     read = next(tool for tool in tools if tool.name == KNOWLEDGE_READ)
 

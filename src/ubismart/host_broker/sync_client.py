@@ -34,6 +34,7 @@ from ubismart.host_broker.transport import (
 INTERACTIVE_TIMEOUT_S = 600.0
 
 
+# 只读 op 白名单，映射到 grant 动词 `read`；写/exec/install 见下。
 _READ_KINDS = frozenset(
     {
         "host.health",
@@ -65,6 +66,8 @@ _WRITE_KINDS = frozenset(
 
 
 def verb_for_kind(kind: str) -> str:
+    """把 op 名映射到本地 grant 动词；未知 op 返回空串（视为无授权）。"""
+
     if kind in _READ_KINDS:
         return "read"
     if kind in _WRITE_KINDS:
@@ -80,11 +83,15 @@ class GrantCache:
     """按 (workspace, verb) 缓存本地 grant，避免混用读写授权。"""
 
     def __init__(self, ttl_s: float = 1700.0) -> None:
+        """缓存寿命默认略短于 grant TTL，让过期由服务端判定而非本地先失效。"""
+
         self.ttl_s = float(ttl_s)
         self._items: dict[tuple[str, str], tuple[str, float]] = {}
         self._lock = threading.Lock()
 
     def get(self, workspace_id: str, verb: str = "") -> str:
+        """取缓存 grant；过期的顺手删除并返回空串。"""
+
         if not workspace_id:
             return ""
         key = (workspace_id, str(verb))
@@ -101,6 +108,8 @@ class GrantCache:
     def put(
         self, workspace_id: str, grant_id: str, verb: str = ""
     ) -> None:
+        """缓存可复用的 grant；exec/install 是一次性授权，不缓存。"""
+
         if not workspace_id or not grant_id:
             return
         if verb in {"exec", "install"}:
@@ -113,6 +122,8 @@ class GrantCache:
             )
 
     def clear(self, workspace_id: str, verb: str | None = None) -> None:
+        """清除某工作区的缓存；指定 verb 时只清该动词。"""
+
         with self._lock:
             if verb is None:
                 for key in [
@@ -125,6 +136,8 @@ class GrantCache:
                 self._items.pop((workspace_id, str(verb)), None)
 
     def clear_all(self) -> None:
+        """清空全部缓存；关闭连接时调用，防止跨会话复用。"""
+
         with self._lock:
             self._items.clear()
 
@@ -154,6 +167,7 @@ def call_with_grant(
     )
 
     def _send(current_grant: str, *, timeout: float | None = None):
+        """用当前 grant 发送一次请求，默认沿用请求超时。"""
         effective = timeout or send_timeout
         return run(
             client.request(
@@ -170,6 +184,7 @@ def call_with_grant(
     try:
         frame = _send(grant_id)
         # 缓存的 grant 过期/被撤销/动词或 scope 不匹配时清掉并重试一次。
+        # 只重试一次，避免在失效授权上来回打转。
         if grant_id and frame.error_code in {
             GRANT_EXPIRED,
             GRANT_REVOKED,
@@ -183,6 +198,7 @@ def call_with_grant(
     except HostBrokerError as exc:
         raise BrokerOpError(exc.code, exc.message) from exc
     if frame.error_code == GRANT_REQUIRED:
+        # 由 A2L 回传所需 scope/verbs；这里只发起本地授权闭环，不能自批。
         data = dict(frame.data or {})
         scope = data.get("scope")
         verbs = data.get("verbs")
@@ -220,6 +236,12 @@ def call_with_grant(
 
 
 class SyncHostCaller:
+    """同步外观：后台事件循环线程持有 A2L 连接，供同步工具层调用。
+
+    连接/握手在首次 `call()` 时懒启动；断线后再次 `call()` 会尝试重连。
+    授权缓存在本对象内，`close()` 会清空，避免跨会话复用旧 grant。
+    """
+
     def __init__(
         self,
         url: str,
@@ -235,6 +257,7 @@ class SyncHostCaller:
         device_fingerprint: str = "",
         require_encrypted: bool = False,
     ) -> None:
+        """保存连接参数；真正的连接在首次调用时懒启动。"""
         self.url = str(url or "")
         self.client_id = str(client_id or "")
         self.security_tier = str(security_tier or "lowpriv")
@@ -258,6 +281,8 @@ class SyncHostCaller:
         self._started = False
 
     def start(self) -> None:
+        """启动后台循环并完成首次连接；失败时清理线程并抛出。"""
+
         with self._lock:
             if self._started:
                 return
@@ -270,6 +295,8 @@ class SyncHostCaller:
             self._started = True
 
     async def _connect(self) -> None:
+        """建立传输（默认 TCP/TLS）并完成握手，缓存客户端对象。"""
+
         transport = self._transport
         if transport is None:
             transport = await connect_tcp(self.url, tls=self.tls)
@@ -295,6 +322,12 @@ class SyncHostCaller:
         payload: dict[str, Any],
         grant_id: str = "",
     ) -> dict[str, Any]:
+        """同步发起一次 typed op；必要时自动启动、补授权并重试。
+
+        返回响应 `data`；失败抛 `BrokerOpError`（含协议错误码），
+        离线抛 `GATEWAY_OFFLINE`，绝不假装 host 可用。
+        """
+
         if not self._started:
             self.start()
         client = self._client
@@ -319,6 +352,8 @@ class SyncHostCaller:
         )
 
     def close(self) -> None:
+        """关闭客户端、清空授权缓存、停止并回收后台事件循环线程。"""
+
         with self._lock:
             client = self._client
             self._client = None
@@ -336,6 +371,8 @@ class SyncHostCaller:
                 self._loop.close()
 
     def _run(self, coro, *, timeout: float | None = None):
+        """把协程投递到后台循环并阻塞等待结果；超时/异常按调用方处理。"""
+
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result(
             timeout=timeout or (self.request_timeout_s + 5)

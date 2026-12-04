@@ -46,12 +46,21 @@ _SECRET_PATTERNS = (
 
 
 def sanitize(text: str) -> str:
+    """对文本做基本密钥脱敏。
+
+    覆盖 `sk-` 前缀、`Bearer` 令牌、以及 `api_key/token/secret = ...` 形态。
+    这是模式匹配而非内容识别，自定义凭据格式可能漏网。
+    """
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
 
 
 def _tail(path: Path) -> bytes:
+    """读取文件末尾至多 `MAX_LOG_BYTES` 字节；不可读返回空 bytes。
+
+    用 seek 只读尾部，避免把超大日志整体载入内存。
+    """
     try:
         with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
@@ -63,6 +72,11 @@ def _tail(path: Path) -> bytes:
 
 
 def _wsl_info(config: LauncherConfig) -> str:
+    """汇总发行版列表、`wsl --version`、HOME 与内核/数据目录探测信息。
+
+    每一步探测都单独兜底：某项失败只记录一行错误，不中断整个诊断包。
+    返回前统一经 `sanitize` 脱敏。
+    """
     lines = [f"configured distro: {config.distro}"]
     try:
         lines.append("distros: " + ", ".join(list_distros()))
@@ -107,6 +121,19 @@ def _wsl_info(config: LauncherConfig) -> str:
 def collect_diagnostics(
     config: LauncherConfig, *, now: datetime | None = None
 ) -> Path:
+    """生成诊断 zip 并返回其路径。
+
+    Args:
+        config: 启动器配置，写入 summary 与 launcher.json。
+        now: 用于文件名时间戳（测试可注入固定时间）。
+
+    Returns:
+        写好的 zip 路径（位于 `app_home()/diagnostics/`）。
+
+    Side effects:
+        创建目录并写 zip；日志尾部与 WSL 概况都经 `sanitize` 脱敏。
+        不读取工作区源码，也不包含 API Key。
+    """
     target_dir = app_home() / "diagnostics"
     target_dir.mkdir(parents=True, exist_ok=True)
     stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")

@@ -93,6 +93,10 @@ def _parent(path: str) -> str:
 
 
 def _value(stdout: str, key: str) -> str:
+    """从 `KEY=VALUE` 行里取值；找不到或格式不对返回空串。
+
+    只取第一个匹配项，且按键名精确比较，避免把 `HOME=` 误当成 `ME=`。
+    """
     for line in stdout.splitlines():
         head, sep, rest = line.partition("=")
         if sep and head.strip() == key:

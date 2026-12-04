@@ -34,6 +34,7 @@ _CONFIDENCE_ORDER = {"low": 0, "med": 1, "high": 2}
 
 
 def _percentile(values: list[int], fraction: float) -> int:
+    """线性插值分位数；空样本返回 0（调用方再回落到规则先验）。"""
     if not values:
         return 0
     ordered = sorted(values)
@@ -49,6 +50,7 @@ def _percentile(values: list[int], fraction: float) -> int:
 
 
 def _as_int(value: Any) -> int:
+    """把值转为非负整数；非法值返回 0。"""
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
@@ -56,12 +58,14 @@ def _as_int(value: Any) -> int:
 
 
 def _sample_tokens(sample: Mapping[str, Any]) -> int:
+    """一条历史样本的输入+输出 token 总量。"""
     return _as_int(sample.get("input_tokens")) + _as_int(
         sample.get("output_tokens")
     )
 
 
 def _sample_wall_ms(sample: Mapping[str, Any]) -> int:
+    """一条历史样本的墙钟毫秒；缺 duration 时退化为 llm+tool 之和。"""
     duration = _as_int(sample.get("duration_ms"))
     if duration > 0:
         return duration
@@ -82,11 +86,13 @@ class EstimationStore:
         enabled: bool = True,
         max_bytes: int = 8 * 1024 * 1024,
     ) -> None:
+        """保存历史样本文件路径与启用状态。"""
         self.path = Path(path) if path else None
         self.enabled = bool(enabled and self.path)
         self.max_bytes = max(0, int(max_bytes or 0))
 
     def _append(self, sample: Mapping[str, Any]) -> None:
+        """追加一条样本并按上限轮转历史文件。"""
         if not self.enabled or self.path is None:
             return
         try:
@@ -113,9 +119,11 @@ class EstimationStore:
             note_silent_failure("estimation_store_append")
 
     def record(self, sample: Mapping[str, Any]) -> None:
+        """追加一条样本；写失败静默降级（只影响估准度）。"""
         self._append(sample)
 
     def load(self) -> list[dict[str, Any]]:
+        """读出全部样本；文件缺失或单行损坏时跳过，不抛异常。"""
         if not self.enabled or self.path is None:
             return []
         try:
@@ -139,6 +147,13 @@ class EstimationStore:
 
 
 class Estimator:
+    """S5 预估器：规则先验 + 历史分桶，产出 Estimation Card。
+
+    对每个任务按 `task_type × role × model` 取历史样本；样本不足阈值时
+    用角色先验的 0.8×/2.0× 作 P50/P90。只有历史/分支/人工卡点等信号会
+    降低置信度，聚合结果用于决定 gate（检查点粒度、watchdog、隔离档位）。
+    """
+
     def __init__(
         self,
         *,
@@ -148,6 +163,7 @@ class Estimator:
         long_task_s: float = 120.0,
         total_tokens: int = 0,
     ) -> None:
+        """配置估算器阈值、样本下限与 token 预算。"""
         self.store = store
         self.min_samples = max(1, int(min_samples or 1))
         self.short_task_s = max(1.0, float(short_task_s or 60.0))
@@ -158,6 +174,7 @@ class Estimator:
 
     @classmethod
     def from_settings(cls, settings: Any, *, store: EstimationStore | None = None) -> Estimator:
+        """从 `Settings` 装配默认 store 与阈值；显式 `store` 优先。"""
         return cls(
             store=store
             or EstimationStore(
@@ -191,6 +208,7 @@ class Estimator:
         role: str,
         model: str,
     ) -> list[Mapping[str, Any]]:
+        """按任务类型、角色与模型筛出精确匹配的历史样本。"""
         exact = [
             item
             for item in history
@@ -217,6 +235,13 @@ class Estimator:
         history: Iterable[Mapping[str, Any]] = (),
         role_models: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
+        """给整张任务图生成 Estimation Card。
+
+        参数：`tasks` 为已归一化的任务列表，`task_type`/`model` 为分桶维度，
+        `role_models` 允许按角色覆盖实际模型名（用于精确分桶）。返回含
+        P50/P90 步数/工具/token/墙钟、置信度、长尾原因、`recommended` 与
+        `gate` 的字典；不调用模型、不 IO。
+        """
         history = list(history)
         p50_tokens = 0
         p90_tokens = 0
@@ -332,6 +357,11 @@ def _gate_for(
     task_count: int,
     probe_required: bool,
 ) -> dict[str, Any]:
+    """按 `recommended` 档位给出检查点粒度、watchdog、阶段门与隔离档位。
+
+    `auto`/`notice` 不开阶段门；`confirm`/`split` 走 fine 粒度、开启阶段
+    门，并用 P90 墙钟/任务数推导单任务 watchdog 下限（60s）。
+    """
     if recommended in {"auto"}:
         return {
             "checkpoint_granularity": "coarse",

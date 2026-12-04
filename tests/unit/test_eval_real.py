@@ -29,6 +29,7 @@ IDS = [task.id for task in ALL_TASKS]
 
 
 def _write(root: Path, files: dict[str, str]) -> None:
+    """把 {相对路径: 内容} 逐个写入 root，按需创建父目录。"""
     for relpath, content in files.items():
         target = root / relpath
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -36,10 +37,12 @@ def _write(root: Path, files: dict[str, str]) -> None:
 
 
 def _write_seed(task, root: Path) -> None:
+    """写入任务的种子源码、可见测试与隐藏测试，复现“注入回归后”的整棵工程。"""
     _write(root, {**task.sources, **task.tests, **task.hidden_tests})
 
 
 def _judge(root: Path) -> subprocess.CompletedProcess:
+    """在 root 下跑 unittest discover，退出码作为“通过/失败”判定依据。"""
     return subprocess.run(
         [sys.executable, "-m", "unittest", "discover", "-v"],
         cwd=root,
@@ -53,12 +56,14 @@ def _judge(root: Path) -> subprocess.CompletedProcess:
 
 
 def test_real_ids_are_unique_and_prefixed() -> None:
+    """real 任务数量够用、ID 唯一且都带 `real/` 前缀，便于按套件筛选。"""
     assert len(ALL_TASKS) >= 14
     assert len(set(IDS)) == len(IDS)
     assert all(task_id.startswith("real/") for task_id in IDS)
 
 
 def test_real_tasks_use_real_code_and_small_regressions() -> None:
+    """种子必须来自真实大文件，且相对参考解只注入 1~8 行的小范围回归。"""
     for task in ALL_TASKS:
         assert task.category in {REAL_CODE, REAL_SPEC, REAL_MULTI}
         assert task.tier == DEEP
@@ -86,6 +91,7 @@ def test_real_tasks_use_real_code_and_small_regressions() -> None:
 
 @pytest.mark.parametrize("task", ALL_TASKS, ids=IDS)
 def test_real_files_are_valid_python(task) -> None:
+    """源码与判定文件都必须是合法 Python，避免种子本身带有语法错误。"""
     for relpath, content in {
         **task.sources,
         **task.judge_files,
@@ -100,6 +106,7 @@ def test_real_files_are_valid_python(task) -> None:
 
 @pytest.mark.parametrize("task", ALL_TASKS, ids=IDS)
 def test_real_seed_is_unsolved(task, tmp_path: Path) -> None:
+    """种子状态必须失败（退出码 1 且输出 FAILED），否则注入的回归没有生效。"""
     _write_seed(task, tmp_path)
     proc = _judge(tmp_path)
     output = proc.stdout + proc.stderr
@@ -111,6 +118,7 @@ def test_real_seed_is_unsolved(task, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("task", ALL_TASKS, ids=IDS)
 def test_real_reference_passes(task, tmp_path: Path) -> None:
+    """覆写参考解后必须整体通过，证明任务可满足、注入回归正是唯一障碍。"""
     _write_seed(task, tmp_path)
     _write(tmp_path, task.reference)
     proc = _judge(tmp_path)
@@ -122,6 +130,7 @@ def test_real_reference_passes(task, tmp_path: Path) -> None:
 
 
 def test_real_tasks_have_hidden_tests() -> None:
+    """每个 real 任务都要有隐藏测试，且隐藏测试与可见测试文件不重叠。"""
     for task in ALL_TASKS:
         assert task.hidden_tests, f"{task.id} 没有隐藏测试"
         assert set(task.tests).isdisjoint(task.hidden_tests)

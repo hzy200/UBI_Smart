@@ -11,27 +11,37 @@ from ubismart.web.routes.ops import OpsDeps, register_ops_routes
 
 
 class _Leases:
+    """记录强制释放调用的租约桩，用于断言用户作用域键。"""
+
     def __init__(self) -> None:
+        """初始化强制释放记录。"""
         self.released: list[str] = []
 
     def force_release(self, key: str) -> bool:
+        """记录被强制释放的键并返回成功。"""
         self.released.append(key)
         return True
 
     def purge_expired(self) -> int:
+        """返回固定回收条数。"""
         return 2
 
 
 class _Idem:
+    """幂等表桩：purge 返回固定条数以核对汇总。"""
+
     def purge_expired(self) -> int:
+        """返回固定回收条数以核对汇总。"""
         return 3
 
 
 async def _noop(*_args, **_kwargs) -> None:
+    """异步空操作，供 sweep 等回调占位。"""
     return None
 
 
 def _client(leases: _Leases, idem: _Idem) -> TestClient:
+    """注册运维路由并注入认证用户，返回测试客户端。"""
     app = FastAPI()
     register_ops_routes(
         app,
@@ -58,6 +68,7 @@ def _client(leases: _Leases, idem: _Idem) -> TestClient:
 
 
 def test_force_release_uses_user_scoped_key() -> None:
+    """维护端点释放租约时拼上当前用户前缀，不能只按裸 thread id 释放。"""
     leases = _Leases()
     client = _client(leases, _Idem())
     response = client.post("/api/ops/leases/t1/release")
@@ -67,6 +78,7 @@ def test_force_release_uses_user_scoped_key() -> None:
 
 
 def test_purge_reports_counts() -> None:
+    """清理端点把租约与幂等表的回收条数分别汇总返回。"""
     client = _client(_Leases(), _Idem())
     response = client.post("/api/ops/maintenance/purge")
     assert response.status_code == 200

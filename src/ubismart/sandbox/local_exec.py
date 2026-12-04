@@ -37,6 +37,7 @@ class LocalExecError(RuntimeError):
 
 
 def _truncate(text: str, limit: int) -> str:
+    """按字符上限做 head+tail 截断；`limit<=0` 表示不限制。"""
     if limit <= 0 or len(text) <= limit:
         return text
     head = limit // 2
@@ -45,7 +46,12 @@ def _truncate(text: str, limit: int) -> str:
 
 
 class LocalLinuxSandbox:
-    """在 Linux 内直接执行 bash 的沙箱后端。"""
+    """在 Linux 内直接执行 bash 的沙箱后端。
+
+    与 `WslSandbox` 保持同一接口，省掉每条命令一次 `wsl.exe` 启动。
+    安全语义不变：命令以 `bash -l -s` 从 stdin 读脚本，环境用最小集合，
+    `AGENT_SHELL_SANDBOX=bwrap` 时不可用就**拒绝执行**，绝不静默降级。
+    """
 
     def __init__(
         self,
@@ -53,6 +59,10 @@ class LocalLinuxSandbox:
         *,
         slots: SyncLeasePool | None = None,
     ) -> None:
+        """初始化槽位、探测缓存与在飞进程集合。
+
+        `slots` 由 runtime 注入时是共享 governor；否则按配置自建。
+        """
         self.settings = settings or get_settings()
         self._slots = slots or SyncLeasePool(
             "local",
@@ -74,36 +84,49 @@ class LocalLinuxSandbox:
 
     @property
     def command_count(self) -> int:
+        """本实例启动过多少次 bash（评测/调试统计）。"""
         with self._stats_lock:
             return self._command_count
 
     def _bump_command_count(self) -> None:
+        """在锁内把本实例的 bash 启动计数加一。"""
         with self._stats_lock:
             self._command_count += 1
 
     def close(self) -> None:
+        """本地后端没有常驻会话，无需清理；保留接口供调用方统一调用。"""
         return
 
     def circuit_state(self) -> str:
+        """本地执行没有 WSL 传输层，熔断器恒为 closed。"""
         return "closed"
 
     def health(self, *, force: bool = False) -> bool:
+        """本地后端始终可用；`force` 仅为与 WSL 接口保持一致。"""
         return True
 
     def cached_probe(self, key: str, producer: Callable[[], _T]) -> _T:
+        """缓存一次探测结果，避免并发工具重复执行 `producer`。"""
         with self._probe_lock:
             if key not in self._probe_cache:
                 self._probe_cache[key] = producer()
             return cast(_T, self._probe_cache[key])
 
     def forget_probe(self, key: str) -> None:
+        """丢弃一条探测缓存，使下一次访问重新计算。"""
         with self._probe_lock:
             self._probe_cache.pop(key, None)
 
     def home(self) -> str:
+        """当前进程的 `$HOME`（缓存后只算一次）。"""
         return self.cached_probe("home", lambda: self._home)
 
     def add_extra_bind(self, path: str) -> None:
+        """把仓库外的宿主管理路径加入 bwrap 可写绑定。
+
+        非法路径静默忽略：这是附加能力，不应因为一个坏配置阻断主流程；
+        off 模式下该集合不生效。
+        """
         try:
             normalized = normalize_root(path)
         except Exception:  # noqa: BLE001 - 非法路径不加入绑定
@@ -112,16 +135,23 @@ class LocalLinuxSandbox:
             self._extra_binds.add(normalized)
 
     def ensure_directory(self, path: str) -> None:
+        """在本机创建目录（含父目录），用于宿主初始化的状态目录。"""
         normalized = normalize_root(path)
         os.makedirs(normalized, exist_ok=True)
 
     def bwrap_available(self) -> bool:
+        """本机是否找到 `bwrap` 可执行文件（结果缓存）。
+
+        只探 PATH，不验证 user namespace 是否被禁用；真正执行失败会由
+        `run` 的 fail-closed 分支报告。
+        """
         if self._bwrap_ok is None:
             self._bwrap_ok = shutil.which("bwrap") is not None
         return self._bwrap_ok
 
     @property
     def limits(self) -> ResourceLimits:
+        """从 settings 组装内层 `ulimit` 上限；0 表示该项不限制。"""
         settings = self.settings
         return ResourceLimits(
             cpu_seconds=settings.shell_cpu_seconds,
@@ -132,9 +162,11 @@ class LocalLinuxSandbox:
 
     @property
     def capture_limit(self) -> int:
+        """单路 stdout/stderr 捕获上限；0 表示不限制。"""
         return max(0, int(getattr(self.settings, "max_capture_bytes", 0) or 0))
 
     def _env(self) -> dict[str, str]:
+        """构造最小执行环境：固定 PATH/LANG/TERM，只放行显式白名单变量。"""
         env = {
             "HOME": self._home,
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -164,6 +196,14 @@ class LocalLinuxSandbox:
         timeout: int | None = None,
         capture_limit: int | None = None,
     ) -> ExecResult:
+        """在本机执行一条 bash 命令并返回结构化结果。
+
+        - 脚本经 stdin 交给 `bash -l -s`，不拼接 argv，避免引号二次解释；
+        - `timeout` 缺省取 `shell_timeout`，内层再套 `timeout` + `ulimit`；
+        - `capture_limit` 只用于用户命令；内部协议的 stdout 截断会破坏数据；
+        - `AGENT_SHELL_SANDBOX=bwrap` 且 bwrap 不可用时抛
+          `LocalExecError`，**不降级**到无隔离执行。
+        """
         wall = timeout if timeout is not None else self.settings.shell_timeout
         limit = 0 if capture_limit is None else max(0, int(capture_limit))
         workdir = cwd or self.settings.wsl_workspace or self.home()
@@ -192,6 +232,7 @@ class LocalLinuxSandbox:
         )
         self._bump_command_count()
         started = time.perf_counter()
+        # 槽位获取也有超时：本地并发饱和时不能把工具线程无限拖住。
         lease_timeout = (wall or 60) + OUTER_TIMEOUT_GRACE
         with self._slots.lease(timeout=lease_timeout):
             try:

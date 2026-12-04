@@ -29,14 +29,19 @@ from sqlalchemy import (
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-CONTROL_SCHEMA_VERSION = "21"
+# 应用侧 schema 版本号；真正的迁移状态以 alembic_version 为准，两者需同步维护。
+CONTROL_SCHEMA_VERSION = "22"
 
 
 class Base(DeclarativeBase):
+    """所有控制面模型的声明基类；共用一份 MetaData 便于 `create_all` 与诊断。"""
+
     metadata = MetaData()
 
 
 class ControlMeta(Base):
+    """schema 版本/元信息的键值表；`alembic_version` 是迁移的权威标记。"""
+
     __tablename__ = "control_meta"
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -804,4 +809,68 @@ class ControlShareLink(Base):
             "thread_id",
         ),
         Index("ix_control_share_links_expires", "expires_at"),
+    )
+
+
+class ControlSkill(Base):
+    """管理员托管技能：目录级元数据；删除只写 tombstone。"""
+
+    __tablename__ = "control_skills"
+
+    skill_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), default="", unique=True)
+    description: Mapped[str] = mapped_column(String(200), default="")
+    # active | disabled | deleted
+    status: Mapped[str] = mapped_column(
+        String(16), default="active", index=True
+    )
+    current_version: Mapped[str] = mapped_column(String(32), default="")
+    # v1 固定 global；预留租户级技能。
+    scope: Mapped[str] = mapped_column(
+        String(32), default="global", index=True
+    )
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[str] = mapped_column(String(32), default="")
+    updated_at: Mapped[str] = mapped_column(String(32), default="")
+
+
+class ControlSkillVersion(Base):
+    """技能包的不可变版本；包字节在共享只读卷，这里只存元数据。"""
+
+    __tablename__ = "control_skill_versions"
+
+    skill_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[str] = mapped_column(String(32), primary_key=True)
+    sha256: Mapped[str] = mapped_column(String(64), default="", index=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    unpacked_size: Mapped[int] = mapped_column(Integer, default=0)
+    file_count: Mapped[int] = mapped_column(Integer, default=0)
+    manifest_json: Mapped[str] = mapped_column(
+        Text().with_variant(LONGTEXT, "mysql"), default="{}"
+    )
+    storage_key: Mapped[str] = mapped_column(String(128), default="")
+    uploaded_by: Mapped[str] = mapped_column(
+        String(128), default="", index=True
+    )
+    uploaded_at: Mapped[str] = mapped_column(String(32), default="")
+    # pending | approved | rejected
+    approval_status: Mapped[str] = mapped_column(
+        String(16), default="pending", index=True
+    )
+    approved_by: Mapped[str] = mapped_column(String(128), default="")
+    approved_at: Mapped[str] = mapped_column(String(32), default="")
+    reject_reason: Mapped[str] = mapped_column(String(500), default="")
+    # inactive | active | superseded
+    state: Mapped[str] = mapped_column(
+        String(16), default="inactive", index=True
+    )
+    activated_at: Mapped[str] = mapped_column(String(32), default="")
+    superseded_at: Mapped[str] = mapped_column(String(32), default="")
+
+    __table_args__ = (
+        Index(
+            "ix_control_skill_versions_skill_state",
+            "skill_id",
+            "state",
+        ),
     )

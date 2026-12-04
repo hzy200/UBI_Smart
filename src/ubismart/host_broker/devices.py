@@ -29,10 +29,11 @@ _FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class DeviceRegistryError(RuntimeError):
-    pass
+    """设备台账操作错误：非法 a2l_id/指纹、登记冲突、版本不符等。"""
 
 
 def default_registry_path() -> Path:
+    """返回设备台账文件路径；支持用环境变量覆盖。"""
     override = os.environ.get(
         "AGENT_HOST_BROKER_DEVICE_REGISTRY", ""
     ).strip()
@@ -47,6 +48,11 @@ def default_registry_path() -> Path:
 
 
 def fingerprint_from_cert(path: str | Path) -> str:
+    """从 PEM 证书计算 DER 的 SHA-256 指纹（64 位小写 hex）。
+
+    与 `transport.peer_cert_fingerprint()` 的算法保持一致，便于预登记时用
+    同一套指纹比对。
+    """
     import ssl
 
     pem = Path(path).read_text(encoding="ascii")
@@ -55,10 +61,12 @@ def fingerprint_from_cert(path: str | Path) -> str:
 
 
 def _now() -> str:
+    """返回当前 UTC 时间的 ISO 字符串（台账字段统一格式）。"""
     return datetime.now(UTC).isoformat()
 
 
 def _parse_time(value: str) -> datetime | None:
+    """解析 ISO 时间；空串/非法或带 `Z` 后缀都做兼容处理，失败返回 None。"""
     text = str(value or "").strip()
     if not text:
         return None
@@ -74,6 +82,11 @@ def _parse_time(value: str) -> datetime | None:
 
 
 def normalize_fingerprint(value: str) -> str:
+    """规整证书指纹为 64 位小写 hex；格式不符抛 `DeviceRegistryError`。
+
+    接受带冒号的分组写法（如 `AA:BB:...`），统一去掉分隔符再校验，避免
+    同一指纹因写法不同被当成不同设备。
+    """
     text = str(value or "").strip().lower().replace(":", "")
     if not _FINGERPRINT_RE.fullmatch(text):
         raise DeviceRegistryError("证书指纹必须是 64 位 hex")
@@ -81,6 +94,7 @@ def normalize_fingerprint(value: str) -> str:
 
 
 def normalize_a2l_id(value: str) -> str:
+    """校验 a2l_id 只含 `[A-Za-z0-9._-]` 且 1-64 字符，防止注入/路径串。"""
     text = str(value or "").strip()
     if not _A2L_ID_RE.fullmatch(text):
         raise DeviceRegistryError(f"非法 a2l_id：{value!r}")
@@ -88,6 +102,7 @@ def normalize_a2l_id(value: str) -> str:
 
 
 def normalize_public_key(value: str) -> str:
+    """规整设备公钥为规范 base64；空串表示“不做设备证明”。"""
     text = str(value or "").strip()
     if not text:
         return ""
@@ -102,6 +117,12 @@ def normalize_public_key(value: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DeviceRecord:
+    """台账中的一条设备登记：身份、证书指纹、可选证明公钥与生命周期字段。
+
+    `public_key` 为空表示不要求设备证明；非空则接入时必须能对 nonce 验签。
+    `status` 只有 active/revoked，吊销后不再授权（见 `authorize`）。
+    """
+
     a2l_id: str
     fingerprint: str
     public_key: str = ""
@@ -114,6 +135,7 @@ class DeviceRecord:
     last_seen_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        """序列化成可写入台账 JSON 的字典。"""
         return {
             "a2l_id": self.a2l_id,
             "fingerprint": self.fingerprint,
@@ -129,6 +151,7 @@ class DeviceRecord:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> DeviceRecord:
+        """从台账字典反序列化；对 a2l_id/指纹/公钥做规范化与校验。"""
         return cls(
             a2l_id=normalize_a2l_id(str(payload.get("a2l_id") or "")),
             fingerprint=normalize_fingerprint(
@@ -151,18 +174,28 @@ class DeviceRecord:
 
 @dataclass(frozen=True, slots=True)
 class DeviceDecision:
+    """接入判定结果：是否允许、拒绝原因、命中的登记记录。"""
+
     allowed: bool
     reason: str = ""
     record: DeviceRecord | None = None
 
 
 class DeviceRegistry:
+    """A3 本地设备台账：预登记、吊销、接入校验与证明核验。
+
+    文件是本地 JSON，保存证书指纹与公钥，**不保存私钥**。`enforce=False`
+    用于宽松开发档（恒允许）；生产应 `enforce=True`，任何加载/校验失败都
+    按拒绝处理（fail closed）。
+    """
+
     def __init__(
         self,
         path: str | Path | None = None,
         *,
         enforce: bool = True,
     ) -> None:
+        """加载设备台账并记录文件 mtime/size 以支持热重载。"""
         self.path = Path(path or default_registry_path())
         self.enforce = bool(enforce)
         self._lock = threading.Lock()
@@ -174,6 +207,7 @@ class DeviceRegistry:
 
     @property
     def load_error(self) -> str:
+        """最近一次加载失败的原因；空串表示加载正常。"""
         with self._lock:
             return self._load_error
 
@@ -181,6 +215,12 @@ class DeviceRegistry:
     # 文件
     # ------------------------------------------------------------------
     def reload(self, *, force: bool = False) -> bool:
+        """按 mtime/size 判断是否需要重读台账，返回加载是否成功。
+
+        文件缺失视为空台账（返回 True）；解析/版本错误会把 `_devices` 清空
+        并记录 `_load_error`，后续 `authorize` 会据此拒绝所有连接（fail
+        closed）。
+        """
         try:
             stat = self.path.stat()
         except FileNotFoundError:
@@ -231,9 +271,15 @@ class DeviceRegistry:
         return True
 
     def reload_if_changed(self) -> bool:
+        """仅在文件变化时重载；供 acceptor 周期巡检调用。"""
         return self.reload(force=False)
 
     def _save_locked(self) -> None:
+        """原子写回台账（临时文件 + `os.replace`），并刷新 mtime/size 缓存。
+
+        调用方必须已持有 `self._lock`。非 Windows 上尽力 `chmod 0600`，
+        减少其他本地用户读取设备公钥/指纹的机会。
+        """
         payload = {
             "version": REGISTRY_VERSION,
             "devices": [
@@ -269,6 +315,7 @@ class DeviceRegistry:
         self._load_error = ""
 
     def save(self) -> None:
+        """加锁后把当前内存台账写回磁盘。"""
         with self._lock:
             self._save_locked()
 
@@ -276,18 +323,21 @@ class DeviceRegistry:
     # 查询/管理
     # ------------------------------------------------------------------
     def list(self) -> list[DeviceRecord]:
+        """按 a2l_id 排序返回全部登记记录。"""
         with self._lock:
             return sorted(
                 self._devices.values(), key=lambda item: item.a2l_id
             )
 
     def get(self, a2l_id: str) -> DeviceRecord | None:
+        """按 a2l_id 查询单条记录；不存在返回 None。"""
         with self._lock:
             return self._devices.get(str(a2l_id or ""))
 
     def find_by_fingerprint(
         self, fingerprint: str
     ) -> DeviceRecord | None:
+        """按规范化后的证书指纹查找记录；指纹非法会抛错。"""
         wanted = normalize_fingerprint(fingerprint)
         with self._lock:
             for record in self._devices.values():
@@ -306,6 +356,11 @@ class DeviceRegistry:
         expires_at: str = "",
         replace_existing: bool = False,
     ) -> DeviceRecord:
+        """登记或更新一台设备并落盘。
+
+        已存在同 a2l_id 且指纹/状态不同时，除非 `replace_existing=True`
+        （CLI `--force`），否则报错，防止误覆盖现有登记。新登记状态为 active。
+        """
         a2l_id = normalize_a2l_id(a2l_id)
         fingerprint = normalize_fingerprint(fingerprint)
         public_key = normalize_public_key(public_key)
@@ -339,6 +394,11 @@ class DeviceRegistry:
             return record
 
     def revoke(self, identifier: str) -> DeviceRecord | None:
+        """按 a2l_id 或指纹吊销设备；找不到返回 None。
+
+        吊销设为终态 `revoked`，之后的 `authorize` 一律拒绝；acceptor 的
+        巡检任务会据此断开在线连接。
+        """
         text = str(identifier or "").strip()
         if not text:
             return None
@@ -370,6 +430,11 @@ class DeviceRegistry:
         *,
         now: datetime | None = None,
     ) -> DeviceDecision:
+        """判定某 a2l_id + 证书指纹此刻能否接入。
+
+        依次检查：是否强制、加载是否出错、指纹格式、登记存在、未吊销、指纹
+        匹配、未过期；任一失败即拒绝。通过时刷新 `last_seen_at`。
+        """
         if not self.enforce:
             return DeviceDecision(allowed=True)
         if self._load_error:
@@ -415,6 +480,11 @@ class DeviceRegistry:
         nonce: str,
         evidence: dict[str, Any],
     ) -> DeviceDecision:
+        """核验设备证明：要求证明类型与登记一致，且签名能通过登记公钥验证。
+
+        未登记公钥表示不要求证明，直接放行；登记了公钥则必须提供正确类型
+        的签名，类型不符或验签失败都拒绝。
+        """
         if not record.public_key:
             return DeviceDecision(allowed=True, record=record)
         from ubismart.host_broker.attestation import (
@@ -452,6 +522,7 @@ class DeviceRegistry:
 # CLI
 # ----------------------------------------------------------------------
 def _print_devices(records: list[DeviceRecord], *, as_json: bool) -> None:
+    """以 JSON 或制表符文本打印设备记录。"""
     if as_json:
         print(
             json.dumps(
@@ -472,6 +543,7 @@ def _print_devices(records: list[DeviceRecord], *, as_json: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """设备台账管理 CLI：register/revoke/list/show，返回进程退出码。"""
     parser = argparse.ArgumentParser(
         description="UBISmart A2L 设备台账"
     )

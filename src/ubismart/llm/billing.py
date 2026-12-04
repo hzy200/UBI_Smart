@@ -22,6 +22,12 @@ from ubismart.config import Settings
 
 @dataclass
 class BillingTarget:
+    """一个 provider 的账单端点配置（由 `billing_targets` 从设置推导）。
+
+    `kind` 决定解析方式：`openai_costs` 走 OpenAI 兼容的汇总结构，其它值按
+    通用 JSON 处理。`api_key` 为账单专用密钥，与 LLM 调用密钥分开。
+    """
+
     provider: str
     kind: str
     url: str
@@ -34,6 +40,12 @@ class BillingTarget:
 
 @dataclass
 class BillingResult:
+    """单个 provider 的一次账单拉取结果。
+
+    `error` 非空表示该 provider 拉取失败，但失败已被捕获、不影响其它 provider。
+    数值字段在失败时保持默认 0，调用方应结合 `error` 判断是否可信。
+    """
+
     provider: str
     cost_usd: float = 0.0
     input_tokens: int = 0
@@ -43,6 +55,11 @@ class BillingResult:
 
 
 def _lookup(payload: Any, path: str) -> Any:
+    """按点路径从嵌套 JSON 取值，例如 `data.0.amount.value`。
+
+    路径段命中 dict 时按键取，命中 list 时按整数下标取；任一层无法继续
+    （类型不符、下标越界、非数字下标）返回 `None`，不抛异常。
+    """
     value = payload
     for part in [item for item in str(path or "").split(".") if item]:
         if isinstance(value, dict):
@@ -58,6 +75,7 @@ def _lookup(payload: Any, path: str) -> Any:
 
 
 def _as_float(value: Any) -> float:
+    """宽松转 float；`None`、空串、非法值一律归零（账单响应不可信）。"""
     try:
         return float(value or 0.0)
     except (TypeError, ValueError):
@@ -65,6 +83,11 @@ def _as_float(value: Any) -> float:
 
 
 def _parse_provider_specs(settings: Settings) -> list[dict[str, Any]]:
+    """解析 `AGENT_LLM_PROVIDERS`；空值或非法 JSON 返回空列表。
+
+    只保留 dict 元素，非 dict 项被静默丢弃 —— 账单是诊断功能，配置写坏时
+    应降级为“无目标”而不是让整个流程报错。
+    """
     raw = str(settings.llm_providers or "").strip()
     if not raw:
         return []
@@ -77,6 +100,11 @@ def _parse_provider_specs(settings: Settings) -> list[dict[str, Any]]:
 
 
 def billing_targets(settings: Settings) -> list[BillingTarget]:
+    """从 provider 配置中提取启用的账单目标。
+
+    未配置 `billing` 段或 `enabled=false` 的 provider 跳过；`openai_costs`
+    会补全默认 base_url 与分桶参数，其它 kind 用显式 `url`，缺失 url 同样跳过。
+    """
     targets: list[BillingTarget] = []
     for index, spec in enumerate(_parse_provider_specs(settings)):
         billing = spec.get("billing")
@@ -125,6 +153,10 @@ def billing_targets(settings: Settings) -> list[BillingTarget]:
 def _fetch_openai_costs(
     target: BillingTarget, start_ts: float, end_ts: float, timeout: float
 ) -> BillingResult:
+    """调用 `/organization/costs`，累加所有桶内 `amount.value` 得到总成本。
+
+    时间戳转为整数秒；`limit` 固定 31 是 openai_costs 接口允许的最大桶数。
+    """
     params = {
         **target.params,
         "start_time": str(int(start_ts)),
@@ -152,6 +184,10 @@ def _fetch_openai_costs(
 def _fetch_json(
     target: BillingTarget, start_ts: float, end_ts: float, timeout: float
 ) -> BillingResult:
+    """通用账单端点：按 `cost_path` / `token_path` 用点路径取值。
+
+    token 段缺失或结构不符时保持 0，不影响成本字段。
+    """
     params = {
         **target.params,
         "start_time": str(int(start_ts)),
@@ -177,6 +213,10 @@ def _fetch_json(
 def _get_json(
     target: BillingTarget, params: dict[str, str], timeout: float
 ) -> dict[str, Any]:
+    """发 GET 请求并解析 JSON；响应体非 dict 时归一为 `{}`。
+
+    网络/HTTP/解析异常向上抛出，由 `fetch_billing` 按 provider 分别捕获。
+    """
     url = target.url
     if params:
         url += ("&" if "?" in url else "?") + urlencode(params)
@@ -193,7 +233,12 @@ def _get_json(
 def fetch_billing(
     settings: Settings, start_ts: float, end_ts: float
 ) -> list[BillingResult]:
-    """拉取配置中的账单端点；单个 provider 失败不影响其它 provider。"""
+    """拉取配置中的账单端点；单个 provider 失败不影响其它 provider。
+
+    未启用账单（`billing_enabled=False`）时直接返回空列表。每个 provider 的
+    异常被收敛进 `BillingResult.error`，保证对账失败不拖垮 run。返回结果与
+    `billing_targets` 顺序对齐，便于调用方逐项展示。
+    """
     if not settings.billing_enabled:
         return []
     results: list[BillingResult] = []

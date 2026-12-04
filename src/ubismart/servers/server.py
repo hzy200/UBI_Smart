@@ -2,6 +2,9 @@
 
 Windows 只负责打开浏览器/WebView 并传入 token；AgentRuntime、工具、沙箱、
 审计、checkpoint 都在这个进程里。默认只绑 loopback。
+
+这是**单进程合并形态**：HTTP 网关与 A3/A4 同进程，供桌面/单机使用；
+企业拆分部署走 `control_server`（A2）与 `agent_server`（A3）。
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from ubismart.web.auth import AuthConfig
 
 
 def _parser() -> argparse.ArgumentParser:
+    """构造命令行参数解析器（host/port/workspace/token 等）。"""
     parser = argparse.ArgumentParser(description="UBISmart WSL/Linux server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -42,12 +46,19 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _free_port(host: str) -> int:
+    """让内核分配一个空闲 TCP 端口（bind 后立即释放，存在极小的竞争窗口）。"""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
 
 
 def main() -> None:
+    """启动单进程 Agent Server，并向父进程打印握手 JSON。
+
+    token 来源优先级：`--token` > `AGENT_SERVER_TOKEN` > `--token-stdin` >
+    随机生成；端口为 0 时自动选择空闲端口。启动后把 `app.state.shutdown`
+    接到 uvicorn 的 `should_exit`，供桌面 launcher 优雅关窗。
+    """
     args = _parser().parse_args()
     settings = get_settings()
     if args.workspace:

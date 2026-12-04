@@ -30,6 +30,7 @@ _PROBE_TIMEOUT_S = 5.0
 
 
 def workspace_mode(workspace: str) -> str:
+    """判定工作区挂载形态：`native`（WSL 原生）/ `mnt`（Windows 盘）/ `other`。"""
     text = str(workspace or "").strip()
     if not text.startswith("/"):
         return "other"
@@ -39,6 +40,7 @@ def workspace_mode(workspace: str) -> str:
 
 
 def _run(python: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+    """跑一次短超时探测命令；任何 OSError/超时都归一为 None，不向外抛。"""
     try:
         return subprocess.run(
             [python, *args],
@@ -52,6 +54,7 @@ def _run(python: str, *args: str) -> subprocess.CompletedProcess[str] | None:
 
 
 def _version(python: str) -> str:
+    """读取解释器版本号；无法执行时返回空串。`--version` 可能写 stdout 或 stderr。"""
     proc = _run(python, "--version")
     if proc is None or proc.returncode != 0:
         return ""
@@ -60,11 +63,13 @@ def _version(python: str) -> str:
 
 
 def _has_pytest(python: str) -> bool:
+    """探测该解释器能否 `import pytest`，决定自动验证是否可用。"""
     proc = _run(python, "-c", "import pytest")
     return proc is not None and proc.returncode == 0
 
 
 def _find_python(root: Path) -> tuple[str, str]:
+    """优先返回项目虚拟环境里的 `(python 路径, 环境标签)`；找不到则回退系统 python3。"""
     for rel, label in _VENVS:
         candidate = root / rel
         if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -74,6 +79,7 @@ def _find_python(root: Path) -> tuple[str, str]:
 
 
 def _package_manager(root: Path) -> tuple[str, str]:
+    """按锁文件优先级推断包管理器，返回 `(管理器名, 命中的文件名)`。"""
     checks = (
         ("uv.lock", "uv"),
         ("poetry.lock", "poetry"),

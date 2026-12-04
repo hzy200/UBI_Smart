@@ -17,6 +17,7 @@ def test_snapshot_ids_are_monotonic() -> None:
 
 
 def test_snapshot_id_has_microsecond_timestamp_and_sequence() -> None:
+    """id 的时间戳精确到微秒并带十六进制序号，保证同秒内仍可稳定排序。"""
     timestamp, sep, suffix = _new_snapshot_id().partition("-")
     assert sep == "-"
     # YYYYmmdd(8) + T(1) + HHMMSS(6) + ffffff(6) + seq(3) = 24

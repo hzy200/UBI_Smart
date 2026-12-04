@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+# 同时需要仓库源码与 tests/eval 下的 doc_metrics 辅助模块。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "eval"))
 
@@ -32,6 +33,7 @@ from ubismart.tools.registry import build_tools  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
+    """构造命令行解析器；`--file` 可重复，给出一个或多个待读文档。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--file", action="append", default=[], help="工作区内的文档路径，可重复"
@@ -49,6 +51,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 async def _run(args: argparse.Namespace) -> dict:
+    """跑一轮文档阅读并返回过程指标字典。
+
+    强制开启全量覆盖/映射-归约开关；工具以只读方式构建，访问真实沙箱与模型。
+    """
     settings = get_settings().model_copy(
         update={
             "deep_workflows_enabled": True,
@@ -99,6 +105,7 @@ async def _run(args: argparse.Namespace) -> dict:
 
 
 def main() -> int:
+    """CLI 入口：缺少 `--file` 返回 2，正常结束返回 0。"""
     args = _parser().parse_args()
     if not args.file:
         print("至少需要一个 --file", file=sys.stderr)

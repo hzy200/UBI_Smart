@@ -33,6 +33,8 @@ _SEVERITY = {1: "error", 2: "warning", 3: "info", 4: "hint"}
 
 
 class CodeIntelInput(BaseModel):
+    """LSP 查询参数；路径限定为工作区内相对路径，行/列从 1 开始。"""
+
     action: Literal["definition", "references", "diagnostics"]
     path: str = Field(description="工作区内相对路径")
     line: int = Field(default=1, ge=1)
@@ -46,12 +48,20 @@ def build_code_intel_tool(
     *,
     allow_lsp: bool = True,
 ) -> BaseTool:
+    """构造 LSP 语义查询工具。
+
+    工具延迟启动语言服务器，仅在配置了 `AGENT_LSP_COMMAND` 且
+    `allow_lsp=True`（非只读会话）时可用；否则返回 `skipped=True` 的产物，
+    而不是假装“查无结果”。LSP 客户端在首次查询时创建，查询失败会禁用并关闭，
+    避免一个坏进程拖垮后续调用。
+    """
     root = resolve_workspace(settings, sandbox)
     lock = threading.Lock()
     client: LspClient | None = None
     disabled = not allow_lsp
 
     def _client() -> LspClient | None:
+        """按需创建或重建 LSP 客户端；不可用时返回 None。"""
         nonlocal client, disabled
         if disabled:
             return None
@@ -71,6 +81,7 @@ def build_code_intel_tool(
         column: int = 1,
         reason: str = "",
     ) -> str:
+        """执行代码智能查询并返回打包文本；不可用时返回跳过结果。"""
         nonlocal client, disabled
         if not allow_lsp:
             return pack(
@@ -141,6 +152,7 @@ def build_code_intel_tool(
 
 
 def _render_locations(locations: list[tuple[str, int, int]]) -> str:
+    """把 LSP 位置列表渲染成 `path:line:column` 行文本。"""
     if not locations:
         return "未找到位置。"
     return "\n".join(
@@ -149,6 +161,7 @@ def _render_locations(locations: list[tuple[str, int, int]]) -> str:
 
 
 def _render_diagnostics(diagnostics: list[dict]) -> str:
+    """把 LSP 诊断（0 基行号）渲染成含严重级别的一行一条文本。"""
     if not diagnostics:
         return "没有诊断。"
     lines: list[str] = []

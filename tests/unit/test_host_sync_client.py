@@ -11,19 +11,25 @@ from ubismart.host_broker.sync_client import (
 
 
 class _Client:
+    """记录每次 RPC 的请求超时，用来断言不同 kind 的超时策略。"""
+
     def __init__(self) -> None:
+        """初始化超时记录列表。"""
         self.timeouts: list[float] = []
 
     def request(self, _kind, **kwargs):
+        """记录本次请求超时并返回成功响应帧。"""
         self.timeouts.append(float(kwargs["timeout"]))
         return Frame(type="response", data={"ok": True})
 
 
 def _call(kind: str) -> tuple[list[float], list[float], dict]:
+    """用假 client/run 驱动一次 `call_with_grant`，返回请求与运行超时。"""
     client = _Client()
     run_timeouts: list[float] = []
 
     def run(coro, *, timeout=None):
+        """记录外层运行超时并原样返回协程结果。"""
         run_timeouts.append(float(timeout or 0))
         return coro
 
@@ -41,6 +47,7 @@ def _call(kind: str) -> tuple[list[float], list[float], dict]:
 
 
 def test_workspace_register_has_interactive_timeout() -> None:
+    """目录选择是人工操作：工作区注册用交互式长超时，外层 run 等待更长。"""
     request_timeouts, run_timeouts, result = _call("host.workspace.register")
     assert result == {"ok": True}
     assert request_timeouts[0] >= INTERACTIVE_TIMEOUT_S
@@ -48,17 +55,22 @@ def test_workspace_register_has_interactive_timeout() -> None:
 
 
 def test_normal_ops_keep_short_timeout() -> None:
+    """普通 RPC 保持短超时（30s），run 比 request 略长以容纳开销。"""
     request_timeouts, run_timeouts, _ = _call("host.read_text")
     assert request_timeouts == [30.0]
     assert run_timeouts == [35.0]
 
 
 class _GrantClient:
+    """首次请求回 GRANT_REQUIRED，申请到 grant 后带 g1 才能成功。"""
+
     def __init__(self) -> None:
+        """初始化授权 id 记录与申请计数。"""
         self.grant_ids: list[str] = []
         self.grant_requests = 0
 
     def request(self, _kind, **kwargs):
+        """无 grant 时回 GRANT_REQUIRED，带 g1 时返回成功响应。"""
         grant_id = str(kwargs.get("grant_id") or "")
         self.grant_ids.append(grant_id)
         if grant_id == "g1":
@@ -74,18 +86,22 @@ class _GrantClient:
         )
 
     def request_grant(self, **_kwargs):
+        """发放 g1 授权并累计申请次数。"""
         self.grant_requests += 1
         return Frame(type="grant.granted", grant_id="g1", payload={})
 
 
 def test_grant_is_cached_for_workspace() -> None:
+    """同一工作区的授权被缓存，第二次调用直接复用而不重复申请。"""
     client = _GrantClient()
     grants = GrantCache()
 
     def run(value, *, timeout=None):
+        """同步运行桩：原样返回传入值。"""
         return value
 
     def call() -> dict:
+        """以固定工作区/载荷驱动一次 call_with_grant。"""
         return call_with_grant(
             run,
             client,  # type: ignore[arg-type]

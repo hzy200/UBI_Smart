@@ -41,7 +41,11 @@ def host_executor() -> ThreadPoolExecutor:
 async def run_blocking(
     fn: Callable[..., T], /, *args: Any, **kwargs: Any
 ) -> T:
-    """在宿主 IO 池里执行同步函数，并复制当前 contextvars。"""
+    """在宿主 IO 池里执行同步函数，并复制当前 contextvars。
+
+    显式复制上下文而不是依赖线程默认值：线程池线程被复用，若不在提交时
+    捕获，`request_id` 等 ContextVar 会串到别的请求上。
+    """
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     return await loop.run_in_executor(

@@ -30,6 +30,7 @@ FORBIDDEN = ("ubismart.tools", "ubismart.sandbox")
 
 
 def _modules(package: str) -> list[Path]:
+    """列出某包（可含子目录）下所有 .py 文件；包不存在时返回空。"""
     directory = SRC / package
     if not directory.exists():
         return []
@@ -89,11 +90,16 @@ def _violations(imported: set[str]) -> list[str]:
 
 
 def _imported_modules(path: Path) -> set[str]:
+    """解析文件并返回其导入模块集合。"""
     return _imports(path.read_text(encoding="utf-8"), _package_of(path))
 
 
 @pytest.mark.parametrize("package", UI_PACKAGES)
 def test_ui_does_not_import_capability_or_sandbox(package: str) -> None:
+    """UI 包（tui/web/desktop）不得直接导入 tools 或 sandbox 能力层。
+
+    这是安全属性：直连能力层会长出绕过命令分级与审批的第二条执行路径。
+    """
     for path in _modules(package):
         offenders = _violations(_imported_modules(path))
         assert not offenders, (
@@ -130,6 +136,7 @@ _LEGITIMATE = [
 
 @pytest.mark.parametrize("source", _BYPASS_SPELLINGS)
 def test_every_spelling_of_a_forbidden_import_is_caught(source: str) -> None:
+    """绝对导入、from-import、导入子模块、相对导入等各种写法都必须被识别。"""
     found = _imports(source, "ubismart.tui")
     assert _violations(found), f"逃过扫描：{source!r} → 只抽出 {sorted(found)}"
 
@@ -157,10 +164,12 @@ def test_tui_reaches_capabilities_only_through_runtime() -> None:
 # ---------------- A1–A4 分层边 ----------------
 
 def _has_prefix(imported: set[str], prefix: str) -> bool:
+    """导入集合里是否存在 `prefix` 本身或其子模块。"""
     return any(name == prefix or name.startswith(f"{prefix}.") for name in imported)
 
 
 def test_agent_server_depends_on_neutral_protocol_not_a2() -> None:
+    """A3 的 agent server 只依赖中立协议，不依赖 A2 的 control/web。"""
     paths = [
         SRC / "servers" / "agent_server.py",
         *_modules("servers/agent_server_routes"),
@@ -175,6 +184,7 @@ def test_agent_server_depends_on_neutral_protocol_not_a2() -> None:
 
 
 def test_agent_core_does_not_import_a2_or_web() -> None:
+    """编排核心（runtime/graph/orchestrator）不得反向依赖 A2 或 Web 层。"""
     paths = [*_modules("runtime"), *_modules("graph"), *_modules("orchestrator")]
     for path in paths:
         imported = _imported_modules(path)
@@ -183,6 +193,7 @@ def test_agent_core_does_not_import_a2_or_web() -> None:
 
 
 def test_a4_does_not_import_a2_or_web() -> None:
+    """执行面（execution/tools/sandbox）不得依赖 A2 或 Web 层。"""
     for package in ("execution", "tools", "sandbox"):
         for path in _modules(package):
             imported = _imported_modules(path)
@@ -191,6 +202,7 @@ def test_a4_does_not_import_a2_or_web() -> None:
 
 
 def test_control_does_not_import_agent_core() -> None:
+    """A2 控制面不依赖编排核心或执行面，避免控制面与执行面耦合。"""
     forbidden = (
         "ubismart.runtime",
         "ubismart.graph",
@@ -225,7 +237,23 @@ def test_cli_sandbox_import_is_limited_to_platform_adapter() -> None:
     )
 
 
+def test_web_does_not_import_execution_layer() -> None:
+    """A2 不执行工具，也不直接依赖 A4 的执行契约。
+
+    只读文件访问（`LocalFileAccess`）已下沉到 `workspace/`；A2 要读工作区
+    内容应经中立的 workspace 浏览层或 A3 代理，而不是 import `execution`。
+    这条边压平后，A2 就多了一条绕过 `ExecutionService` 直接触达执行面的路径。
+    """
+    for path in _modules("web"):
+        imported = _imported_modules(path)
+        assert not _has_prefix(imported, "ubismart.execution"), (
+            f"{path.relative_to(SRC)} 导入了 A4 执行层；"
+            f"请改用 workspace/ 的只读浏览能力，或经 A3 代理。imported={sorted(imported)}"
+        )
+
+
 def test_shared_modules_stay_neutral() -> None:
+    """跨层共享模块（协议/事件传输/工作区浏览）不依赖任何具体层，保持中立。"""
     forbidden = (
         "ubismart.control",
         "ubismart.web",
@@ -233,7 +261,12 @@ def test_shared_modules_stay_neutral() -> None:
         "ubismart.tools",
         "ubismart.sandbox",
     )
-    for rel in ("agent_protocol.py", "protocol/event_transport.py", "workspace/browse.py"):
+    for rel in (
+        "agent_protocol.py",
+        "protocol/event_transport.py",
+        "workspace/browse.py",
+        "workspace/local_access.py",
+    ):
         imported = _imported_modules(SRC / rel)
         assert not any(_has_prefix(imported, item) for item in forbidden), rel
 
@@ -250,6 +283,7 @@ _ROOT_ALLOWED = {
 
 
 def test_root_modules_are_allowlisted() -> None:
+    """根目录只允许入口/契约文件；出现新模块或旧模块迁走都要更新白名单。"""
     actual = {path.name for path in SRC.glob("*.py")}
     assert actual == _ROOT_ALLOWED, (
         f"根目录模块与白名单不一致：新增={sorted(actual - _ROOT_ALLOWED)}，"
@@ -274,6 +308,7 @@ _KNOWN_CYCLIC_MODULES: set[str] = set()
 
 
 def _all_modules() -> dict[str, Path]:
+    """所有项目内模块的 全限定名 → 路径 映射（排除 __pycache__）。"""
     return {
         ".".join(
             ["ubismart", *path.relative_to(SRC).with_suffix("").parts]
@@ -297,6 +332,7 @@ def _module_graph() -> dict[str, set[str]]:
 
 
 def _reachable(start: str, goal: str, graph: dict[str, set[str]]) -> bool:
+    """广度优先判断 start 能否沿依赖边走到 goal。"""
     seen = {start}
     queue = [start]
     while queue:
@@ -312,6 +348,7 @@ def _reachable(start: str, goal: str, graph: dict[str, set[str]]) -> bool:
 
 def _cyclic_modules(graph: dict[str, set[str]]) -> set[str]:
     """处在某个环上的模块（含自环）。"""
+    # 判定方式：对每条边检查能否从 target 沿依赖边走回 node；自环直接算环。
     cyclic: set[str] = set()
     for node, targets in graph.items():
         for target in targets:
@@ -370,6 +407,7 @@ _FROZEN_CLI_EDGES = {
 
 
 def test_cli_cross_layer_imports_are_frozen() -> None:
+    """CLI 的跨层导入冻结在已知集合内：新增边即失败，修好的边要从基线删除。"""
     actual: set[tuple[str, str]] = set()
     for path in _modules("cli"):
         imported = _imported_modules(path)

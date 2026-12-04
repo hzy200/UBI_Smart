@@ -102,10 +102,12 @@ class WorkspaceQuotaExceeded(WorkspaceError):
 
 def _now() -> str:
     # revision 的保留顺序依赖 created_at；用微秒避免同一秒内插入无法排序。
+    """返回微秒级 UTC 时间戳，保证 revision 插入顺序可排。"""
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 def _new_id() -> str:
+    """生成新的 UUID 字符串。"""
     return str(uuid.uuid4())
 
 
@@ -122,6 +124,7 @@ class WorkspacePolicy:
     allow_git_clone: bool = False
 
     def __post_init__(self) -> None:
+        """校验导入模式、扫描 provider 与保留数量。"""
         if self.import_mode not in IMPORT_MODES:
             raise WorkspaceError(
                 f"未知导入模式：{self.import_mode!r}（copy|mount）"
@@ -135,6 +138,7 @@ class WorkspacePolicy:
 
     @classmethod
     def from_settings(cls, settings: Any) -> WorkspacePolicy:
+        """从 Settings 读取并构造策略，非法挂载根抛错。"""
         raw_roots = str(
             getattr(settings, "workspace_mount_roots", "") or ""
         )
@@ -171,6 +175,7 @@ class WorkspacePolicy:
 
 
 def _segment(value: str, label: str) -> str:
+    """校验并返回路径片段，拒绝空串、`.`、`..` 与非法字符。"""
     text = str(value or "").strip()
     if (
         not text
@@ -193,6 +198,7 @@ def slugify(name: str) -> str:
 
 
 def proposed_slug(name: str, workspace_id: str) -> str:
+    """由显示名推导 slug；推导结果不合法时退化为 `workspace-<id前8位>`。"""
     base = slugify(name) or "workspace"
     if _SLUG_RE.fullmatch(base):
         return base
@@ -285,6 +291,7 @@ def realpath_within(path: str, root: str) -> str:
 
 
 def check_transition(current: str, target: str) -> str:
+    """校验状态机迁移是否合法，返回目标状态；非法迁移抛 `WorkspaceStatusError`。"""
     if current not in WORKSPACE_STATUSES:
         raise WorkspaceStatusError(f"未知工作区状态：{current!r}")
     if target not in WORKSPACE_STATUSES:
@@ -297,6 +304,7 @@ def check_transition(current: str, target: str) -> str:
 
 
 def _row(workspace: Workspace) -> dict[str, Any]:
+    """把 Workspace 模型转成公开字典。"""
     return {
         "workspace_id": workspace.workspace_id,
         "tenant": workspace.tenant,
@@ -322,6 +330,7 @@ def _row(workspace: Workspace) -> dict[str, Any]:
 
 
 def _revision_row(revision: WorkspaceRevision) -> dict[str, Any]:
+    """把 revision 模型转成公开字典。"""
     return {
         "revision_id": revision.revision_id,
         "workspace_id": revision.workspace_id,
@@ -340,6 +349,7 @@ def _revision_row(revision: WorkspaceRevision) -> dict[str, Any]:
 
 
 def _acl_row(row: ControlWorkspaceAcl) -> dict[str, Any]:
+    """把 ACL 行转成公开字典。"""
     return {
         "id": row.id,
         "tenant": row.tenant,
@@ -379,6 +389,7 @@ class WorkspaceStore:
     """
 
     def __init__(self, engine: Engine, policy: WorkspacePolicy) -> None:
+        """保存数据库引擎与工作区策略。"""
         self.engine = engine
         self.policy = policy
 
@@ -401,6 +412,13 @@ class WorkspaceStore:
         legacy: bool = False,
         workspace_id: str | None = None,
     ) -> dict[str, Any]:
+        """创建一条工作区记录（默认 provisioning），返回元数据视图。
+
+        路径策略：sandbox 由 A2 按 `<root>/<tenant>/<owner>/<slug>` 生成并做
+        词法越界校验；host 只接受 `root_handle`，拒绝 A2 侧 `root_path`。
+        `legacy` 来源只能由回填脚本内部创建，外部调用被拒。slug 冲突时
+        退化为带 id 前缀的备选 slug 重试一次。
+        """
         if source not in WORKSPACE_SOURCES:
             raise WorkspacePathError(f"未知来源：{source!r}")
         if source == "legacy":
@@ -476,11 +494,13 @@ class WorkspaceStore:
         raise WorkspaceError("工作区创建失败")  # pragma: no cover
 
     def get(self, workspace_id: str) -> dict[str, Any] | None:
+        """按 id 读取工作区元数据；不存在返回 None（含已删除状态）。"""
         with Session(self.engine) as session:
             row = session.get(Workspace, str(workspace_id))
             return _row(row) if row is not None else None
 
     def require(self, workspace_id: str) -> dict[str, Any]:
+        """读取工作区，缺失或已删除抛 `WorkspaceNotFound`。"""
         row = self.get(workspace_id)
         if row is None:
             raise WorkspaceNotFound(f"工作区不存在：{workspace_id}")
@@ -496,6 +516,7 @@ class WorkspaceStore:
         include_deleted: bool = False,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
+        """按租户键（owner 用户名）列出工作区，可按 owner 过滤、默认隐藏已删。"""
         statement = select(Workspace).where(
             Workspace.tenant == str(tenant)
         )
@@ -558,6 +579,7 @@ class WorkspaceStore:
     def acl_revoke(
         self, tenant: str, workspace_id: str, grantee: str
     ) -> bool:
+        """撤销只读授权；不存在返回 False。`tenant` 是被授权人的账号租户。"""
         with Session(self.engine) as session, session.begin():
             result = session.execute(
                 delete(ControlWorkspaceAcl).where(
@@ -572,6 +594,7 @@ class WorkspaceStore:
     def acl_list(
         self, tenant: str, workspace_id: str
     ) -> list[dict[str, Any]]:
+        """列出某工作区在该租户下的全部授权，按授予时间排序。"""
         statement = (
             select(ControlWorkspaceAcl)
             .where(
@@ -589,6 +612,7 @@ class WorkspaceStore:
     def acl_granted(
         self, tenant: str, workspace_id: str, grantee: str
     ) -> bool:
+        """判断某用户是否对该工作区有 `read` 授权。"""
         with Session(self.engine) as session:
             return (
                 session.scalar(
@@ -604,6 +628,7 @@ class WorkspaceStore:
             )
 
     def _owner_in_tenant(self, owner: str, tenant: str) -> bool:
+        """owner（工作区用户名键）是否是给定账号租户下的真实账号。"""
         with Session(self.engine) as session:
             return (
                 session.scalar(
@@ -695,6 +720,7 @@ class WorkspaceStore:
         return None
 
     def set_status(self, workspace_id: str, target: str) -> dict[str, Any]:
+        """按状态机迁移状态；`deleted` 是 tombstone 终态，之后不可再迁移。"""
         now = _now()
         with Session(self.engine) as session, session.begin():
             row = session.get(Workspace, str(workspace_id))
@@ -716,6 +742,7 @@ class WorkspaceStore:
         used_bytes: int | None = None,
         file_count: int | None = None,
     ) -> dict[str, Any]:
+        """部分更新可写字段；数值字段夹到 >=0，未传的字段保持不变。"""
         now = _now()
         with Session(self.engine) as session, session.begin():
             row = session.get(Workspace, str(workspace_id))
@@ -820,6 +847,11 @@ class WorkspaceStore:
         status: str = "active",
         pinned: bool = False,
     ) -> dict[str, Any]:
+        """登记一条 revision 元数据（归档字节由 A4 管理）。
+
+        新增 `active` revision 时，把同工作区其它 active 置 superseded，
+        保证任一时刻只有一个 active；已清理/pruned 的不能复活。
+        """
         if source not in REVISION_SOURCES:
             raise WorkspaceError(f"非法 revision 来源：{source!r}")
         if scan_status not in {"clean", "warn", "failed", "skipped"}:
@@ -863,6 +895,7 @@ class WorkspaceStore:
     def list_revisions(
         self, workspace_id: str, *, limit: int = 50
     ) -> list[dict[str, Any]]:
+        """按创建时间倒序列出 revision 元数据。"""
         statement = (
             select(WorkspaceRevision)
             .where(WorkspaceRevision.workspace_id == str(workspace_id))
@@ -898,11 +931,13 @@ class WorkspaceStore:
         return candidates[limit:]
 
     def get_revision(self, revision_id: str) -> dict[str, Any] | None:
+        """按 id 读取 revision 元数据；不存在返回 None。"""
         with Session(self.engine) as session:
             row = session.get(WorkspaceRevision, str(revision_id))
             return _revision_row(row) if row is not None else None
 
     def mark_revision_pruned(self, revision_id: str) -> dict[str, Any]:
+        """把 revision 标为 pruned（只改状态，物理删除归档字节由 A4 负责）。"""
         with Session(self.engine) as session, session.begin():
             row = session.get(WorkspaceRevision, str(revision_id))
             if row is None:
@@ -917,6 +952,7 @@ class WorkspaceStore:
     def set_revision_pinned(
         self, revision_id: str, pinned: bool
     ) -> dict[str, Any]:
+        """设置 pin：pinned revision 永不自动清理，也不占用保留名额。"""
         with Session(self.engine) as session, session.begin():
             row = session.get(WorkspaceRevision, str(revision_id))
             if row is None:

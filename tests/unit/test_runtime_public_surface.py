@@ -9,6 +9,7 @@ from __future__ import annotations
 
 
 def test_runtime_public_symbols_are_importable() -> None:
+    """拆包后这些公开符号仍可从 ubismart.runtime 导入且行为不变。"""
     from ubismart.runtime import (
         AgentRuntime,
         HistoryMessage,

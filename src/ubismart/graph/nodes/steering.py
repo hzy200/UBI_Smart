@@ -41,6 +41,7 @@ _PAUSE_MESSAGE = "运行已暂停；/resume 继续，/cancel 取消。"
 
 
 def _thread_id(config: RunnableConfig | None) -> str:
+    """从 RunnableConfig 提取 thread_id；缺失时返回空串（控制器按空线程处理）。"""
     return str((((config or {}).get("configurable")) or {}).get("thread_id", ""))
 
 
@@ -114,6 +115,11 @@ def _stop_updates(
     *,
     stop_actions: set[str],
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """处理 cancel/abort/rollback：把 pending 任务标记取消，并置停止标志。
+
+    返回 `(updates, applied)`。同批里非停止类指令一律记为“未执行”，因为停止
+    是终态，不再允许追加或重规划。rollback 的步数解析失败时按 1 处理。
+    """
     updates: dict[str, Any] = {}
     applied: list[dict[str, str]] = []
     status = dict(state.get("task_status") or {})
@@ -174,6 +180,11 @@ def _add_application(
     plan: list[str],
     plan_kinds: list[str],
 ) -> tuple[bool, bool, dict[str, str]]:
+    """把一条 /add 落到编排任务列表或 direct 计划。
+
+    返回 `(task_added, step_added, applied_entry)`；收尾或当前阶段不允许追加
+    时两者都为 False，只产出说明。direct 模式的 role 映射成 plan kind。
+    """
     if final:
         return False, False, {
             "action": "add",
@@ -370,6 +381,7 @@ def make_steering_plan_node(
     async def steering_plan(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """消费规划后、派发前的指令；本入口忽略 replan。"""
         commands = await _take(controller, _thread_id(config))
         updates, applied = _apply_commands(
             commands, state, settings, allow_replan=False
@@ -388,6 +400,7 @@ def make_steering_dispatch_node(
     async def steering_dispatch(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """批次边界消费指令；cancel/abort/rollback 会阻止后续派发。"""
         commands = await _take(controller, _thread_id(config))
         updates, applied = _apply_commands(
             commands, state, settings, allow_replan=True
@@ -406,6 +419,7 @@ def make_steering_step_node(
     async def steering_step(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """direct 模式一步完成后、replan 前消费指令。"""
         commands = await _take(controller, _thread_id(config))
         updates, applied = _apply_commands(
             commands, state, settings, allow_replan=True
@@ -433,6 +447,7 @@ def make_steering_cancel_node(
     async def steering_cancel(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """act/tools 之间的轻量检查点：只在有停止指令时才消费。"""
         thread_id = _thread_id(config)
         stop_actions = {"cancel", "abort", "rollback"}
         queued = await asyncio.to_thread(controller.peek, thread_id)
@@ -471,6 +486,7 @@ def make_steering_final_node(
     async def steering_final(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """所有进入 respond 之前的最后消费点；取消后不再接受 pause。"""
         # 已经取消的收尾不再接受 pause：用户取消后不该又停在半路。
         commands = await _take(
             controller,

@@ -21,21 +21,26 @@ from sqlalchemy.engine import make_url
 
 @dataclass(frozen=True)
 class BackupResult:
+    """一次备份的结果：文件路径、数据库类型（`sqlite`/`mysql`）与字节数。"""
+
     path: str
     kind: str
     bytes: int
 
 
 def default_backup_dir() -> Path:
+    """备份目录：优先 `AGENT_CONTROL_BACKUP_DIR`，否则用当前目录下 `backups/`。"""
     env = os.environ.get("AGENT_CONTROL_BACKUP_DIR", "").strip()
     return Path(env) if env else Path.cwd() / "backups"
 
 
 def _stamp() -> str:
+    """备份文件名用的 UTC 时间戳 `YYYYMMDD-HHMMSS`。"""
     return datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
 
 
 def _sqlite_checkpoint(source: Path) -> None:
+    """对 SQLite 源库执行 WAL checkpoint，确保复制到的是完整已落盘内容。"""
     engine = create_engine(
         f"sqlite:///{source.as_posix()}", future=True
     )
@@ -47,6 +52,12 @@ def _sqlite_checkpoint(source: Path) -> None:
 
 
 def _mysqldump(parsed: Any, path: Path) -> None:
+    """用 `mysqldump` 导出一个 MySQL 库到 `path`。
+
+    密码经 `MYSQL_PWD` 环境变量传入，不出现在命令行/进程列表。使用
+    `--single-transaction` 取得一致性快照而不锁表。失败时删除半截文件
+    并抛 `RuntimeError`，避免留下不可用的备份。
+    """
     exe = shutil.which("mysqldump")
     if not exe:
         raise RuntimeError(
@@ -88,6 +99,10 @@ def _mysqldump(parsed: Any, path: Path) -> None:
 
 
 def _mysql_restore(parsed: Any, source: Path) -> None:
+    """用 `mysql` 客户端把 SQL 备份灌回目标库；密码同样经 `MYSQL_PWD` 传入。
+
+    退出码非零抛 `RuntimeError`。它不负责版本对齐，调用方应在恢复后跑迁移。
+    """
     exe = shutil.which("mysql")
     if not exe:
         raise RuntimeError("未找到 mysql 客户端；无法恢复 MySQL 备份")
@@ -121,6 +136,7 @@ def _mysql_restore(parsed: Any, source: Path) -> None:
 
 
 def _prune(directory: Path, prefix: str, keep: int) -> None:
+    """按修改时间保留最新 `keep` 个备份，删除其余；`keep<=0` 时不动。"""
     if keep <= 0:
         return
     files = sorted(
@@ -140,6 +156,15 @@ def backup(
     prefix: str = "control",
     prune: bool = False,
 ) -> BackupResult:
+    """备份 A2 业务数据库并返回 `BackupResult`。
+
+    `url` 是 SQLAlchemy 数据库 URL，后端按 SQLite/MySQL 分派：SQLite 先做
+    WAL checkpoint 再复制文件，MySQL 走 `mysqldump`。`target_dir` 缺省用
+    `default_backup_dir()`；不支持的后端抛 `RuntimeError`。
+
+    旧备份属于持久数据：只有显式 `prune=True` 才按 `keep` 轮换删除，
+    默认只新增不删除。
+    """
     parsed = make_url(str(url))
     directory = Path(target_dir) if target_dir else default_backup_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -172,6 +197,12 @@ def restore(
     backup_current: bool = True,
     target_dir: str | Path | None = None,
 ) -> str:
+    """从 `source` 备份文件恢复数据库，返回源文件路径。
+
+    `backup_current=True`（默认）会在覆盖前先备份当前库，保证恢复本身可回退。
+    SQLite 直接覆盖目标文件；MySQL 通过 `mysql` 客户端灌回。恢复后通常还需
+    跑迁移对齐 schema 版本。失败抛 `RuntimeError`。
+    """
     parsed = make_url(str(url))
     source_path = Path(source)
     if not source_path.is_file():

@@ -24,9 +24,17 @@ WRITE_GATE = "write_gate"
 def make_write_gate_node(
     settings: Settings,
 ) -> Callable[[AgentState, RunnableConfig], dict[str, Any]]:
+    """装配一次性的写计划审批节点。
+
+    返回的节点在 scheduler 启动前，把整批 implement 的 `write_scope` 一次性
+    展示给用户，批准/拒绝后再进入并发执行——不在并发区弹审批。审批关闭、
+    非写工作流或没有待启动 implement 时直接放行（返回空增量）。
+    """
+
     def write_gate(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """一次性审批待启动 implement 的写范围，返回新的 task_status 增量。"""
         if not settings.orchestrator_write_plan_approval:
             return {}
         if state.get("workflow") not in {
@@ -61,7 +69,7 @@ def make_write_gate_node(
         if not isinstance(answers, dict):
             answers = {}
 
-        # fail closed：缺失/无法解析的答复按拒绝处理。
+        # fail closed：缺失/无法解析的答复按拒绝处理，未获批的 implement 标 cancelled。
         for task in implement:
             task_id = str(task.get("id", ""))
             if not answers.get(f"plan:{task_id}"):

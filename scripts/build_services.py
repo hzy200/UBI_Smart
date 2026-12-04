@@ -51,6 +51,11 @@ EXCLUDES = (
 
 
 def build(target: str) -> int:
+    """按 ``target``（agent/control）用 PyInstaller 打对应服务目录。
+
+    缺 PyInstaller 返回 2；打包失败返回其退出码；成功返回 0。control
+    目标会额外带上 Alembic 迁移脚本，否则首次启动迁移会缺文件。
+    """
     try:
         import PyInstaller.__main__
     except ImportError:
@@ -109,6 +114,7 @@ def build(target: str) -> int:
 
 
 def main() -> int:
+    """CLI 入口：解析 ``--target`` 并委托给 ``build``。"""
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--target",

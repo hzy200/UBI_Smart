@@ -205,6 +205,8 @@ Web 页面上一个按钮就能跳过命令分级。这条约束是安全属性�
 | `review_watermark` | 已审过的最大快照 id | **只由 planner 归零**；advance / repair 都不许碰（见下方不变量 19） |
 | `retry` | 当前步骤的修复次数 | planner / advance 清零，repair 递增。**verify 与 review 共用这一份预算** |
 | `same_failure_count` / `last_failure_signature` | 连续同一失败签名的次数与签名 | verify 写入；repair 与 replan 都刻意不清；只有 planner / advance（换步骤）归零 |
+| `scenario` / `scenario_source` / `scenario_signals` / `scenario_prompt` | 场景画像、解析来源（user/rule/llm/fallback/invalid）与注入的短提示 | runtime 每轮 `run()` 注入；显式或高置信才注入提示 |
+| `shell_mutated_paths` | 经 shell 修改、无快照的路径 | runtime 每轮置空；tools 检测追加；review 产生告警 |
 | `repo_profile` / `delegation_allowed` / `delegation_budget` | 仓库画像与本次运行的委派预算 | runtime 在 `run()` 时注入；planner / advance 不动 |
 | `session_brief` | 从 checkpoint 抽取的有界会话约束摘要 | runtime 每次 `run()` 重新生成；不写回 `messages` |
 | `transient_retries` | 节点内瞬时错误重试次数 | runtime 每轮归零；节点写入，runtime 累加后写进 `run_end` 审计 |
@@ -243,7 +245,7 @@ checkpoint 保存；未消费指令与 pause 标记由 `SteeringController` 原�
 | 9 | **路径校验做两次**（词法 + realpath） | 词法挡不住"先建符号链接再穿透" | `test_symlink_escape_is_rejected` |
 | 10 | **审批结果跨挂起/恢复仍带调用参数** | 挂起与恢复是两次 `_stream`；配对表若只活在局部，恢复后审计会丢掉参数——偏偏是最高风险的 L2/L3 调用。进程重启后从 checkpoint 尾部的 tool_calls 恢复 | `test_approved_tool_call_keeps_args_across_resume`、`test_pending_call_args_survive_a_process_restart` |
 | 11 | **悬空符号链接也按目标解析**（`-e` 或 `-L` 都触发） | 悬空链接的 `-e` 为假，只判存在性会顺着链接写到工作区外 | `test_dangling_symlink_escape_is_rejected` |
-| 12 | **只读命令的参数越界升级到人工确认** | 命令名只读 ≠ 参数安全（`cat ~/.ssh/id_rsa`） | `test_external_access_is_escalated_to_confirmation` |
+| 12 | **只读命令的参数越界或本机指纹读取升级到人工确认** | 命令名只读 ≠ 参数安全（`cat ~/.ssh/id_rsa`），也 ≠ 无隐私风险（`hostname -I`、`uname -a`、`free`、`df`）；后者一律 L3，L2 会被 `approve` 自动放行 | `test_external_access_is_escalated_to_confirmation`、`test_system_and_network_info_reads_are_danger`、`test_process_substitution_cannot_hide_info_reads` |
 | 13 | **引号内的字面量不当命令** | 危险模式匹配全文会把 `grep "rm -rf"` 误判；但 `$()` / `sh -c` 里的内容仍要扫 | `test_quoted_literals_are_not_dangerous` |
 | 14 | **读取的大小上限在读取之前生效** | 读完再拒等于先把整份文件物化进内存，上限形同虚设 | `test_fs_oversized_file_is_not_read_in_shell` |
 | 15 | **改了就要验证**：`dirty` 覆盖 shell 变更 | 只按工具名判定会漏掉经 shell 的修改（`sed -i`），verify 被跳过 | `test_shell_mutation_marks_dirty` |
@@ -320,9 +322,10 @@ checkpoint 保存；未消费指令与 pause 标记由 `SteeringController` 原�
 ### 为什么 review 的「改动前」用快照，不另建基线
 
 文件工具每次落盘前都留了底（不变量 8），所以「这次改了什么」本来就有权威记录，
-不需要再加一套影子存储。代价说清楚：**经 shell 改的文件（`sed -i`）没有留底，
-会完全逃过审查** —— 这条质量关不是安全边界，「禁止用 shell 改源码」只是系统
-提示里的软约束。
+不需要再加一套影子存储。经 shell 改的文件（`sed -i`）没有留底，仍然**没有
+逐行快照可审**；P1 起会在写会话里用宿主固定的 `git status --porcelain` 检测
+到它们，并让 review 产生 `shell-mutation-unreviewed` 告警（而不是报告 clean）。
+这条质量关仍不是安全边界，「禁止用 shell 改源码」只是系统提示里的软约束。
 
 ### 为什么 nudge 后的实现步强制一次工具动作
 
@@ -346,7 +349,8 @@ checkpoint 保存；未消费指令与 pause 标记由 `SteeringController` 原�
 ### 为什么自动 verify 不走审批
 
 区别在**谁决定执行什么**：verify 只能跑**命令文本由宿主写死**的命令
-（`cargo test` / `go test` / `pytest`），模型影响不了跑什么；
+（`cargo test` / `go test` / `pytest` / `jest` / `mvn test` / `dotnet test` /
+`cmake` 等，见 `tools/verify_adapters/`），模型影响不了跑什么；
 模型主动调 `run_tests` 才走 L2 审批。
 
 **这条线划过一次位置。** 早先的写法是「跑的是宿主从项目清单推导出的固定命令」——
@@ -354,7 +358,8 @@ checkpoint 保存；未消费指令与 pause 标记由 `SteeringController` 原�
 文件模型用 `file_write` 就写得到（`--write` 下是自动放行的 L1）。于是
 「写个恶意 Makefile → 下一次脏写自动执行」就成了一条**不过审批的执行路径**，
 把命令分级整个绕开。现在自动 verify 传 `allow_manifest=False`，manifest 派生的
-命令只留给走审批的 `run_tests`（见 `tools/testrun.py::_detect`）。
+命令（`npm/pnpm/yarn test`、`make test`、`./mvnw`、`./gradlew`）只留给走审批的
+`run_tests`；适配器与安全口径见 ADR-0045 和 `tools/verify_adapters/`。
 探测本身也用 `python -I` 执行：隔离 cwd/PYTHONPATH/用户 site，避免工作区里的
 同名模块（`pytest.py`、`ast.py`）被自动导入执行。
 
@@ -411,6 +416,8 @@ START ─ route_entry ─┬─ direct → planner → act ...
   artifact 路径，主 agent 可按需回读；每个结果带 `[已验证]`/`[仅摘要]`
   来源标记，只有宿主校验过的引用/合并/验证才算已验证；大工具结果与
   fan-in 长结果只回灌摘要 + artifact，最终答复做确定性 grounding；
+  可选语义核对（`AGENT_ANSWER_JUDGE_ENABLED`）与严格证据重写
+  （`AGENT_ANSWER_STRICT_GROUNDING`）默认关闭，只对最终答复调用一次；
   `handoff` 能完整映射时 planner 直接
   产出计划，跳过二次规划 LLM，映射不完整才回退；
 - `orchestrator/scheduling.py` / `merge_queue.py`：限流退避、token 预算与
@@ -534,6 +541,22 @@ A1 上传/列表/搜索自测
 - 子编排器只读、预算由父切片、`suppress_events=True`，不推前端卡片；
   审批仍只在 Root。
 - 控制检查点与 LangGraph 恢复 checkpoint 分开存：前者不存全量消息。
+
+### 8.4 管理员托管技能包（RFC-0012，P1 控制面 + P2 消费面 + P3 管理端页面已落地）
+
+技能包是 A2 的控制面资产，不提供用户自助导入，也不从工作区发现：
+
+- 内置技能随 wheel 发布；管理员技能由 owner/admin 上传、approver 四眼批准后
+  激活，同名覆盖内置版本且可回滚；
+- MySQL 只存 `control_skills` / `control_skill_versions` 元数据；包字节写入
+  共享只读卷 `AGENT_SKILLS_REPO`，按 `sha256` 内容寻址、版本不可变；
+- A2 写包与 `index.json`（临时文件 + rename）；A3/A4 只读挂载，A3 校验
+  哈希后加载；
+- A3 只把技能**索引**注入提示词，正文由 L0 只读工具 `skill_read` 按需读取；
+  包内脚本只是文件，运行仍走 `shell_exec` / `run_tests` 与既有审批；
+- 删除只做 tombstone，版本与审计保留。详见 [SKILLS.md](SKILLS.md)、
+  [RFC-0012](rfc/0012-admin-managed-skill-packages.md) 与
+  [ADR-0043](adr/0043-admin-managed-skill-packages.md)。
 
 ## 9. 并发与进程模型
 
@@ -801,9 +824,11 @@ P2/P3 核心（写/快照/AppContainer exec）已落地；revision、企业分�
   A2 只持有 `grant_id`/`a2l_id`/`root_handle` 引用；grant scope、verbs/TTL 与
   host 绝对路径 **不上云**。A2L 断线时 A4 只能走 `sandbox`。
 - **MySQL 只属于 A2**：企业账号/角色/会话、租户、会话目录、运行/审批索引、
-  每日用量与配额、Provider 档案、设置、上传元数据。**不存** checkpoint、
-  文件内容、明文 API Key、运行状态。企业模式的上游 provider Key 只存
-  AES-256-GCM 密文与后四位（ADR-0021）。
+  每日用量与配额、Provider 档案、设置、上传元数据、技能包版本与审批状态。
+  **不存** checkpoint、文件内容、明文 API Key、运行状态。企业模式的上游
+  provider Key 只存 AES-256-GCM 密文与后四位（ADR-0021）。
+- **技能包字节**：在 A2 可写、A3/A4 只读的共享卷 `AGENT_SKILLS_REPO`，
+  按 `sha256` 内容寻址；不属于任何工作区，不随工作区快照/回滚（RFC-0012）。
 - **企业账号与计量**：`control_users` / `control_auth_sessions` /
   `control_user_quotas` / `control_user_usage_daily` / `control_usage_events`
   长期驻留 MySQL；`/admin` 是独立静态 SPA，只调用 `/api/admin/*`。用量以

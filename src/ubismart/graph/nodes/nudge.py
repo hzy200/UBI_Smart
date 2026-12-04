@@ -38,6 +38,12 @@ from ubismart.graph.state import AgentState
 
 
 def nudge(state: AgentState) -> dict[str, Any]:
+    """给一个零改动步骤一次重做机会。
+
+    写 `empty_step_nudged=True` 并重置本步 `tool_rounds`/`budget_exhausted`，
+    让 act 带着新预算重来一轮。只执行一次：`empty_step_nudged` 已为真时路由
+    不会再回到本节点。本节点不判断步骤类型，是否借此真正落笔由模型和工具层决定。
+    """
     return {
         "empty_step_nudged": True,
         # 上一步的轮次可能已经用光 —— 不给新预算的话 act 会立刻以"预算耗尽"收尾，

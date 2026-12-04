@@ -14,6 +14,7 @@ from langchain_core.messages import ToolMessage
 
 from ubismart.protocol.messages import text_of
 
+# 从答复/工具结果里识别“像引用”的片段；全部是纯正则，不访问文件系统。
 _FILE_REF_RE = re.compile(
     r"(?<![\w/.-])"
     r"((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|java|kt|"
@@ -30,6 +31,12 @@ _MAX_REPORTED = 5
 
 
 def _normalize_path(value: Any) -> str:
+    """把路径文本归一成用于比对的形式。
+
+    去掉包裹的引号/括号/中文标点，反斜杠转正斜杠，去掉前导 `./` 与末尾 `/`；
+    非以 `/` 开头且含冒号时截断到首个冒号之前（去掉 `:line`）。只做字符串
+    规整，不访问文件系统。
+    """
     text = str(value or "").strip().strip("`\"'()[]{}，。；;,")
     text = text.replace("\\", "/")
     while text.startswith("./"):
@@ -39,6 +46,7 @@ def _normalize_path(value: Any) -> str:
 
 
 def _add_path(paths: set[str], value: Any) -> None:
+    """归一后非空则加入证据集合（空值/纯标点直接忽略）。"""
     text = _normalize_path(value)
     if text:
         paths.add(text)
@@ -82,6 +90,11 @@ def collect_evidence(state: dict[str, Any]) -> tuple[set[str], set[str]]:
 
 
 def _covered(path: str, evidence: set[str]) -> bool:
+    """判断引用路径是否被证据覆盖。
+
+    精确命中即可；否则允许一端是另一端的路径后缀（`a/b.py` 与 `b.py` 互认），
+    以容忍绝对/相对路径混用。这是展示口径，不做安全判定。
+    """
     if path in evidence:
         return True
     return any(
@@ -104,6 +117,7 @@ def _answer_refs(
     seen: set[str] = set()
 
     def _push(shown: str, covered: bool) -> None:
+        """去重后追加一条（展示文本, 是否有证据）。"""
         if shown in seen:
             return
         seen.add(shown)

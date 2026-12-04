@@ -41,14 +41,18 @@ _IMAGE_MIME = {
 
 
 def _image_mime(path: Path) -> str:
+    """按扩展名返回图片 MIME；非图片扩展名返回空串。"""
     return _IMAGE_MIME.get(path.suffix.lower(), "")
 
 
 class BrowseError(ValueError):
+    """浏览请求非法（越界、非目录、不可读等）；消息可直接展示给前端。"""
+
     pass
 
 
 def _root(workspace: str) -> Path:
+    """解析并校验工作区根目录；不存在或不可用抛 BrowseError。"""
     try:
         root = Path(workspace).resolve()
     except (OSError, RuntimeError) as exc:
@@ -59,6 +63,7 @@ def _root(workspace: str) -> Path:
 
 
 def _resolve(root: Path, rel: str) -> Path:
+    """把工作区相对路径解析为真实路径，越界（含 `..`/符号链接）抛 BrowseError。"""
     text = str(rel or "").strip().replace("\\", "/")
     if "\x00" in text or text.startswith("/"):
         raise BrowseError("路径必须是工作区内的相对路径")
@@ -77,10 +82,16 @@ def _resolve(root: Path, rel: str) -> Path:
 
 
 def _relative(root: Path, target: Path) -> str:
+    """转为相对 root 的 posix 路径；root 自身返回空串。"""
     return "" if target == root else target.relative_to(root).as_posix()
 
 
 def list_directory(workspace: str, rel: str = "") -> dict:
+    """列出目录内容（目录优先，名称不区分大小写排序）。
+
+    跳过 `_SKIP_DIRS`，最多 `MAX_ENTRIES` 条并用 `truncated` 标记是否截断。
+    返回 {path, entries, truncated}。
+    """
     root = _root(workspace)
     target = _resolve(root, rel)
     if not target.is_dir():
@@ -121,6 +132,11 @@ def list_directory(workspace: str, rel: str = "") -> dict:
 
 
 def read_text_file(workspace: str, rel: str) -> dict:
+    """读取文本或小图片用于预览。
+
+    文本最多 `MAX_READ_BYTES`；图片最多 `MAX_IMAGE_BYTES`，够小则内联为
+    `data_url`。含 NUL 的二进制内容不回填 `content`，仅置 `binary=True`。
+    """
     root = _root(workspace)
     target = _resolve(root, rel)
     if not target.is_file():
@@ -234,6 +250,7 @@ def search_workspace(
 
 
 def _git(root: Path, *args: str, timeout: float = 10.0):
+    """在 root 下执行只读 git 子命令（列表参数、不经 shell、禁用交互提示）。"""
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
@@ -251,6 +268,7 @@ def _git(root: Path, *args: str, timeout: float = 10.0):
 
 
 def _parse_branch(line: str) -> tuple[str, int, int]:
+    """解析 `git status --branch` 的 `## ...` 行，返回 (分支名, ahead, behind)。"""
     match = _BRANCH_RE.match(line)
     if not match:
         return "", 0, 0
@@ -269,6 +287,12 @@ def _parse_branch(line: str) -> tuple[str, int, int]:
 def git_summary(
     workspace: str, *, diff: bool = False, log_limit: int = 20
 ) -> dict:
+    """返回 Git 状态摘要：分支、ahead/behind、变更与近期提交。
+
+    非仓库返回 {is_repo: False, error}。`diff=True` 时额外返回未暂存/已暂存
+    diff（超时或错误只降级为空串并附 `diff_error`，不影响状态面板）。
+    `log_limit` 夹在 1–100。
+    """
     root = _root(workspace)
     try:
         probe = _git(root, "rev-parse", "--is-inside-work-tree")

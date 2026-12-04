@@ -24,11 +24,18 @@ class EmbeddingError(RuntimeError):
 
 
 class EmbeddingProvider(Protocol):
+    """记忆向量化 provider 的结构化协议。
+
+    实现需声明稳定的 `name`/`model`/`dimension`，三者共同决定向量旁路文件
+    是否有效（任一不匹配即视为旧向量失效）；`embed` 返回与输入等长的向量。
+    """
+
     name: str
     model: str
     dimension: int
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        """把一批文本转为向量；数量必须与输入一致。"""
         ...
 
 
@@ -38,10 +45,12 @@ class HashEmbedder:
     name = "hash"
 
     def __init__(self, dimension: int = 256) -> None:
+        """设置维度（至少 16）并生成模型名。"""
         self.dimension = max(16, int(dimension))
         self.model = f"hash-{self.dimension}"
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        """逐条做带符号的特征哈希并 L2 归一化；确定性但无语义能力。"""
         vectors: list[list[float]] = []
         for text in texts:
             vector = [0.0] * self.dimension
@@ -72,6 +81,7 @@ class LocalFastEmbedProvider:
         dimension: int = 512,
         cache_dir: str = "",
     ) -> None:
+        """校验可选依赖并保存模型、维度与缓存目录。"""
         if importlib.util.find_spec("fastembed") is None:
             raise EmbeddingError(
                 "未安装 fastembed；请运行 pip install -e \".[embeddings]\""
@@ -82,6 +92,7 @@ class LocalFastEmbedProvider:
         self._model: Any = None
 
     def _ensure_model(self) -> Any:
+        """首次调用时才加载/下载 ONNX 模型，之后复用同一实例。"""
         if self._model is not None:
             return self._model
         try:
@@ -100,6 +111,7 @@ class LocalFastEmbedProvider:
         return self._model
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        """调用本地模型；维度与配置不一致时抛 EmbeddingError 由上层回退。"""
         model = self._ensure_model()
         try:
             vectors = [
@@ -152,6 +164,7 @@ class RemoteOpenAIEmbeddingProvider:
         timeout_s: float = 10.0,
         batch_size: int = 64,
     ) -> None:
+        """校验 base_url 并保存密钥、模型与批处理参数。"""
         base_url = str(base_url or "").strip().rstrip("/")
         if not base_url:
             raise EmbeddingError("远程 embedding 缺少 base_url")
@@ -166,9 +179,11 @@ class RemoteOpenAIEmbeddingProvider:
 
     @property
     def url(self) -> str:
+        """拼接 OpenAI-compatible `/embeddings` 端点。"""
         return f"{self.base_url}/embeddings"
 
     def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """单批请求：校验 HTTP 状态、data 结构、数量与维度，任一不符即抛错。"""
         response = _post_json(
             self.url,
             {"model": self.model, "input": texts},
@@ -218,6 +233,7 @@ class RemoteOpenAIEmbeddingProvider:
         return vectors
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        """按 `batch_size` 分批请求并拼接结果；网络/解析错误统一转 EmbeddingError。"""
         texts = list(texts)
         vectors: list[list[float]] = []
         try:

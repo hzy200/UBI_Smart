@@ -83,9 +83,11 @@ class RequestIdMiddleware:
     """
 
     def __init__(self, app: ASGIApp) -> None:
+        """保存下游 ASGI 应用。"""
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """为 HTTP 请求注入/透传 request id 并记录慢请求与错误。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -97,6 +99,7 @@ class RequestIdMiddleware:
         started = time.monotonic()
 
         async def send_with_headers(message: Message) -> None:
+            """在响应开始时写回 request id 并记录状态码。"""
             nonlocal status
             if message["type"] == "http.response.start":
                 status = int(message["status"])
@@ -128,9 +131,11 @@ class ControlWriteConfirmationMiddleware:
     """
 
     def __init__(self, app: ASGIApp) -> None:
+        """保存下游 ASGI 应用。"""
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """在已认证 HTTP 请求内建立控制面写确认上下文。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -148,17 +153,20 @@ class HttpMetricsMiddleware:
     """按路由模板与状态类计数；不把原始路径/ID 当标签。"""
 
     def __init__(self, app: ASGIApp) -> None:
+        """保存下游 ASGI 应用。"""
         self.app = app
 
     async def __call__(
         self, scope: Scope, receive: Receive, send: Send
     ) -> None:
+        """按路由模板与状态类统计 HTTP 请求。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         status = 0
 
         async def send_with_status(message: Message) -> None:
+            """记录响应状态码后转发消息。"""
             nonlocal status
             if message["type"] == "http.response.start":
                 status = int(message["status"])
@@ -192,6 +200,7 @@ class ApiVersionRewriteMiddleware:
         current: str = "v1",
         deprecated: str = "v0",
     ) -> None:
+        """保存下游应用与当前/弃用版本号。"""
         self.app = app
         self.current = current
         self.deprecated = deprecated
@@ -199,6 +208,7 @@ class ApiVersionRewriteMiddleware:
     async def __call__(
         self, scope: Scope, receive: Receive, send: Send
     ) -> None:
+        """重写 `/api/v1/*` 到 `/api/*` 并标注版本。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -223,6 +233,7 @@ class ApiVersionRewriteMiddleware:
         scope["state"] = state
 
         async def send_with_version(message: Message) -> None:
+            """在响应头写入 `X-API-Version` 与弃用标记。"""
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers.setdefault("X-API-Version", version)
@@ -241,10 +252,12 @@ class FrontendVersionMiddleware:
     """
 
     def __init__(self, app: ASGIApp, *, minimum: str) -> None:
+        """保存下游应用与最低前端版本。"""
         self.app = app
         self.minimum = minimum
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """拒绝过旧或非法版本的前端 API 请求（426）。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -277,16 +290,26 @@ class FrontendVersionMiddleware:
 
 
 class SecurityHeadersMiddleware:
+    """注入 CSP 与一组安全响应头，并按路径设置 Cache-Control。
+
+    用 `setdefault` 写入，允许下游覆盖；CSP 禁止 inline script/style 与外部
+    连接，`report-uri/report-to` 指向 `/api/client-errors` 收集违规摘要。
+    HTTPS（或显式 `hsts`）时才加 HSTS，避免在明文端口上误设。
+    """
+
     def __init__(self, app: ASGIApp, *, hsts: bool = False) -> None:
+        """保存下游应用与是否强制 HSTS。"""
         self.app = app
         self.hsts = hsts
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """注入安全响应头后转发请求。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
         async def send_with_headers(message: Message) -> None:
+            """在响应开始时写入 CSP、缓存与可选 HSTS 头。"""
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers.setdefault("Content-Security-Policy", _CSP)
@@ -328,6 +351,7 @@ class BodySizeLimitMiddleware:
         upload_paths: tuple[str, ...] = (),
         workspace_upload_max_bytes: int | None = None,
     ) -> None:
+        """保存各类请求体上限与上传端点配置。"""
         self.app = app
         self.max_bytes = max(1, int(max_bytes or 1))
         self.upload_max_bytes = (
@@ -346,6 +370,7 @@ class BodySizeLimitMiddleware:
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """按 Content-Length 拒绝超限或 chunked 请求体。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -424,9 +449,11 @@ class AuditorReadOnlyMiddleware:
     """
 
     def __init__(self, app: ASGIApp) -> None:
+        """保存下游 ASGI 应用。"""
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """对 auditor 角色的非安全 `/api/*` 请求返回 403。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -471,10 +498,12 @@ class FixedWindowRateLimiter:
     """按 key 的 60 秒固定窗口限流（单进程、内存态）。"""
 
     def __init__(self, *, per_minute: int) -> None:
+        """保存每分钟额度并初始化计数桶。"""
         self.per_minute = max(1, int(per_minute or 1))
         self._events: dict[str, deque[float]] = {}
 
     def allow(self, key: str, *, now: float | None = None) -> bool:
+        """在 60 秒固定窗口内为该 key 记一次请求；超限返回 False。"""
         current = time.monotonic() if now is None else now
         bucket = self._events.setdefault(key, deque())
         cutoff = current - 60.0
@@ -486,6 +515,7 @@ class FixedWindowRateLimiter:
         return True
 
     def retry_after(self, key: str, *, now: float | None = None) -> int:
+        """返回该 key 距离窗口释放还需等待的秒数（至少 1）。"""
         current = time.monotonic() if now is None else now
         bucket = self._events.get(key)
         if not bucket:
@@ -506,15 +536,18 @@ class RedisFixedWindowRateLimiter:
         per_minute: int,
         prefix: str = "coding-agent:rate",
     ) -> None:
+        """保存 Redis 客户端、额度与 key 前缀。"""
         self.client = client
         self.per_minute = max(1, int(per_minute or 1))
         self.prefix = str(prefix or "coding-agent:rate")
 
     def _key(self, key: str, now: float) -> str:
+        """按分钟桶生成 Redis key，实现跨实例共享的固定窗口。"""
         bucket = int(now // 60)
         return f"{self.prefix}:{key}:{bucket}"
 
     def allow(self, key: str, *, now: float | None = None) -> bool:
+        """INCR 计数并首次设置过期；计数超限或 Redis 故障均拒绝（fail closed）。"""
         current = time.time() if now is None else now
         redis_key = self._key(key, current)
         try:
@@ -527,6 +560,7 @@ class RedisFixedWindowRateLimiter:
         return count <= self.per_minute
 
     def retry_after(self, key: str, *, now: float | None = None) -> int:
+        """返回 Redis key 剩余 TTL；读取失败按 60 秒保守估计。"""
         current = time.time() if now is None else now
         try:
             ttl = int(self.client.ttl(self._key(key, current)))

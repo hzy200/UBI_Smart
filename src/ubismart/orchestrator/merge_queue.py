@@ -21,7 +21,15 @@ Finalize = Callable[[dict[str, Any]], None]
 
 
 class MergeQueue:
+    """implement 补丁的待合并批次。
+
+    只负责“攒批 / 判断能否 flush / 丢弃”，真正的校验、留底与应用在
+    `merge.py`。合并必须串行且尽量按批原子完成，因此这里只保留内存中的
+    pending 列表；落盘对账交给 `MergeJournal`。
+    """
+
     def __init__(self, journal: MergeJournal | None = None) -> None:
+        """初始化空 pending 列表与可选落盘日志。"""
         self._pending: list[dict[str, Any]] = []
         # 落盘影子：合并开始前登记、收尾后清空。崩溃时它就是"合到哪了"的
         # 唯一证据（内存里的 results/status 一起没了）。
@@ -29,9 +37,11 @@ class MergeQueue:
 
     @property
     def pending(self) -> list[dict[str, Any]]:
+        """当前待合并批次的浅拷贝；调用方修改副本不会影响队列。"""
         return list(self._pending)
 
     def __bool__(self) -> bool:
+        """有等待合并记录时为 True。"""
         return bool(self._pending)
 
     def add(self, record: dict[str, Any]) -> None:

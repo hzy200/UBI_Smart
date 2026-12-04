@@ -22,10 +22,17 @@ from ubismart.control.store import _now
 
 
 class CredentialError(RuntimeError):
+    """上游密钥存储错误（主密钥缺失/格式错、解密失败、轮换中止）。"""
+
     pass
 
 
 def _decode_key(raw: str) -> bytes:
+    """把主密钥文本解码为 32 字节。
+
+    接受 64 位 hex 或 base64；空串返回 `b""`（表示未配置）。格式不符或
+    长度不是 32 字节时抛 `CredentialError`，绝不静默截断/补齐。
+    """
     text = str(raw or "").strip()
     if not text:
         return b""
@@ -48,6 +55,11 @@ def _decode_key(raw: str) -> bytes:
 def load_master_key(
     raw: str = "", path: str = ""
 ) -> bytes:
+    """按优先级解析主密钥：显式 `raw` → 文件 `path` → 环境变量。
+
+    都没有时返回 `b""`（未配置）。文件读取失败抛 `CredentialError`；内容
+    仍走 `_decode_key` 校验。主密钥不属于数据库，绝不能随备份落库。
+    """
     if raw:
         return _decode_key(raw)
     target = str(path or "").strip()
@@ -62,6 +74,13 @@ def load_master_key(
 
 
 class CredentialStore:
+    """上游 provider Key 的集中加密存储。
+
+    每条密文用 AES-256-GCM 加密，AAD 绑定 `(tenant, user, provider)`，使
+    密文无法跨用户/跨 provider 搬移；只额外保存后四位用于展示。主密钥
+    缺失时拒绝写入；解密失败 fail closed，不回退到 keyring 或明文。
+    """
+
     def __init__(
         self,
         engine: Any,
@@ -69,12 +88,14 @@ class CredentialStore:
         *,
         key_version: int = 1,
     ) -> None:
+        """绑定引擎与当前主密钥（可为空表示未配置）及其代次 `key_version`。"""
         self.engine = engine
         self.key = key
         self.key_version = max(1, int(key_version or 1))
 
     @classmethod
     def from_settings(cls, engine: Any, settings: Any) -> CredentialStore:
+        """从配置构造：主密钥走 `load_master_key`，版本号取自设置。"""
         key = load_master_key(
             getattr(settings, "secret_master_key", ""),
             getattr(settings, "secret_master_key_file", ""),
@@ -88,6 +109,7 @@ class CredentialStore:
         )
 
     def _require_key(self) -> bytes:
+        """返回主密钥；未配置时抛 `CredentialError`（写入前强制要求）。"""
         if not self.key:
             raise CredentialError(
                 "未配置 AGENT_SECRET_MASTER_KEY；无法保存上游模型 Key"
@@ -96,9 +118,15 @@ class CredentialStore:
 
     @staticmethod
     def _aad(tenant: str, user: str, provider: str) -> bytes:
+        """构造 GCM 附加认证数据，把密文绑定到三元组，阻止跨用户搬移。"""
         return f"{tenant}|{user}|{provider}".encode()
 
     def get(self, tenant: str, user: str, provider: str) -> str:
+        """解密并返回明文 Key；不存在返回空串，解密失败抛 `CredentialError`。
+
+        有密文但缺主密钥、或 AAD/密钥不匹配时都 fail closed，不返回任何
+        明文或占位值。
+        """
         with Session(self.engine) as session:
             row = session.get(
                 ControlProviderKey, (str(tenant), str(user), str(provider))
@@ -132,6 +160,11 @@ class CredentialStore:
         *,
         created_by: str = "",
     ) -> str:
+        """加密并 upsert 一条 provider Key，返回明文的末四位。
+
+        每次写入生成新的 12 字节 nonce；空值抛 `CredentialError`；缺主密钥
+        也会拒绝写入。明文不落库、不入日志。
+        """
         key = self._require_key()
         plain = str(value or "")
         if not plain:
@@ -205,6 +238,7 @@ class CredentialStore:
         return len(rows)
 
     def count(self) -> int:
+        """统计库中 provider Key 行数（含禁用行），用于运维核对。"""
         with Session(self.engine) as session:
             return int(
                 session.scalar(
@@ -214,6 +248,7 @@ class CredentialStore:
             )
 
     def delete(self, tenant: str, user: str, provider: str) -> None:
+        """删除指定三元组的 Key；不存在时静默返回。"""
         with Session(self.engine) as session, session.begin():
             row = session.get(
                 ControlProviderKey, (str(tenant), str(user), str(provider))
@@ -222,6 +257,7 @@ class CredentialStore:
                 session.delete(row)
 
     def has(self, tenant: str, user: str, provider: str) -> bool:
+        """是否已有启用且非空的密文（不触发解密）。"""
         with Session(self.engine) as session:
             row = session.get(
                 ControlProviderKey, (str(tenant), str(user), str(provider))
@@ -229,6 +265,7 @@ class CredentialStore:
             return bool(row is not None and row.ciphertext and row.enabled)
 
     def last4(self, tenant: str, user: str, provider: str) -> str:
+        """返回展示用末四位；不存在返回空串（无需解密）。"""
         with Session(self.engine) as session:
             row = session.get(
                 ControlProviderKey, (str(tenant), str(user), str(provider))
@@ -236,6 +273,7 @@ class CredentialStore:
             return str(row.last4 or "") if row is not None else ""
 
     def providers_for(self, tenant: str, user: str) -> list[str]:
+        """列出该用户已启用的 provider 名列表。"""
         with Session(self.engine) as session:
             return list(
                 session.scalars(
@@ -308,6 +346,7 @@ class ScopedSecretStore:
         tenant: str,
         user: str,
     ) -> None:
+        """保存凭据库、回退后端与租户/用户作用域。"""
         self.credentials = credentials
         self.fallback = fallback
         self.tenant = str(tenant)
@@ -315,6 +354,7 @@ class ScopedSecretStore:
         self._rows: dict[str, tuple[str, str, str, bool]] | None = None
 
     def _load(self) -> dict[str, tuple[str, str, str, bool]]:
+        """惰性一次性拉取该用户的全部密文行并缓存，避免逐个 provider 查询。"""
         if self._rows is not None:
             return self._rows
         with Session(self.credentials.engine) as session:
@@ -342,6 +382,7 @@ class ScopedSecretStore:
         return self._rows
 
     def _decrypt(self, name: str, row: tuple[str, str, str, bool]) -> str:
+        """解密单行密文；禁用/空密文返回空串，失败抛 `CredentialError`（fail closed）。"""
         ciphertext, nonce, _last4, enabled = row
         if not enabled or not ciphertext:
             return ""
@@ -362,6 +403,7 @@ class ScopedSecretStore:
         return plain.decode("utf-8")
 
     def get(self, name: str) -> str:
+        """DB 优先返回明文；未命中或为空时回退 `fallback`（keyring/环境）。"""
         row = self._load().get(str(name))
         if row is not None:
             value = self._decrypt(name, row)
@@ -370,22 +412,26 @@ class ScopedSecretStore:
         return self.fallback.get(name)
 
     def set(self, name: str, value: str) -> None:
+        """写入 DB 密文并失效缓存，使下次读取反映新值。"""
         self.credentials.set(
             self.tenant, self.user, name, value, created_by=self.user
         )
         self._rows = None
 
     def delete(self, name: str) -> None:
+        """同时删除 DB 密文与回退存储中的同名项，并失效缓存。"""
         self.credentials.delete(self.tenant, self.user, name)
         self.fallback.delete(name)
         self._rows = None
 
     def has(self, name: str) -> bool:
+        """DB 有启用密文，或回退存储中存在，即视为有该 provider 的 Key。"""
         row = self._load().get(str(name))
         if row is not None and row[3] and row[0]:
             return True
         return bool(self.fallback.has(name))
 
     def last4(self, name: str) -> str:
+        """返回该 provider 的展示用末四位；不存在返回空串。"""
         row = self._load().get(str(name))
         return row[2] if row is not None else ""

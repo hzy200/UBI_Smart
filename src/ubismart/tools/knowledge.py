@@ -26,6 +26,8 @@ KNOWLEDGE_SEARCH = "knowledge_search"
 
 
 class KnowledgeReadInput(BaseModel):
+    """知识产物读取参数；只接受产物 id/anchor，不接受文件路径。"""
+
     kind: Literal["doc", "claims", "arch", "brief", "contract"] = Field(
         default="doc", description="产物类型"
     )
@@ -40,6 +42,8 @@ class KnowledgeReadInput(BaseModel):
 
 
 class KnowledgeSearchInput(BaseModel):
+    """知识产物检索参数；mode 留空使用会话配置。"""
+
     query: str = Field(description="要检索的问题/关键词")
     kind: Literal[
         "doc", "claims", "arch", "brief", "contract", "all"
@@ -51,6 +55,7 @@ class KnowledgeSearchInput(BaseModel):
 
 
 def _no_context(tool: str) -> str:
+    """没有 run 级知识产物上下文时的统一回应（标 `skipped`，不算失败）。"""
     return pack(
         "当前运行没有知识产物上下文（未开启 deep workflows / knowledge artifacts，"
         "或不在编排运行中）。",
@@ -61,6 +66,11 @@ def _no_context(tool: str) -> str:
 def build_knowledge_tools(
     settings: Settings, sandbox: WslSandbox
 ) -> list[BaseTool]:
+    """构造 `knowledge_read` / `knowledge_search` 两个只读工具。
+
+    路径由宿主持有的 `KnowledgeStore` 拼装；模型无法传路径，也就无法越界
+    读工作区。没有当前 run id 时直接返回上下文缺失说明，不扫描任何目录。
+    """
     root = resolve_workspace(settings, sandbox)
     store = KnowledgeStore(sandbox, root)
     embedder, _embedding_error = make_knowledge_embedder(settings)
@@ -74,6 +84,7 @@ def build_knowledge_tools(
         selector: str = "",
         limit: int = 20,
     ) -> str:
+        """按类型/id/selector 读取当前 run 的知识产物（JSON 文本）。"""
         run_id = current_knowledge_run_id()
         if not run_id:
             return _no_context(KNOWLEDGE_READ)
@@ -102,6 +113,7 @@ def build_knowledge_tools(
         top_k: int = 8,
         mode: str = "",
     ) -> str:
+        """在当前 run 的知识产物里检索，返回带 `path#anchor` 的渲染结果。"""
         run_id = current_knowledge_run_id()
         if not run_id:
             return _no_context(KNOWLEDGE_SEARCH)
@@ -113,6 +125,12 @@ def build_knowledge_tools(
                 kind=kind,
                 embedder=embedder,
                 mode=mode or default_mode,
+                min_score=float(
+                    getattr(settings, "knowledge_search_min_score", 0.0)
+                ),
+                min_relative=float(
+                    getattr(settings, "knowledge_search_min_relative", 0.0)
+                ),
             )
             return pack(
                 store.render_search(run_id, results),
@@ -140,6 +158,7 @@ def build_knowledge_tools(
             description=(
                 "在当前运行的知识产物里检索最相关的 chunk/claim/架构条目"
                 "（含 path#anchor）。默认词法；配置后可走 vector/hybrid。"
+                "仅在问题确实依赖这些知识产物时调用；纯概念解释不要检索。"
             ),
             args_schema=KnowledgeSearchInput,
         ),

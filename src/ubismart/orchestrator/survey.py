@@ -69,6 +69,7 @@ def compact_repo_summary(
 
 
 def _compact_contract(contract: Any) -> dict[str, Any]:
+    """把 ChangeContract 裁剪为有界摘要（列表截断）。"""
     if not isinstance(contract, dict):
         return {}
     return {
@@ -101,6 +102,7 @@ def _compact_contract(contract: Any) -> dict[str, Any]:
 
 
 def _compact_impact(impact: Any) -> dict[str, Any]:
+    """把架构影响摘要裁剪为有界字段。"""
     if not isinstance(impact, dict):
         return {}
     return {
@@ -116,12 +118,14 @@ def _compact_impact(impact: Any) -> dict[str, Any]:
 def _collect_repo_sources(
     sandbox: WslSandbox, root: str, settings: Any, deep: bool
 ) -> tuple[dict[str, str], dict[str, Any]]:
+    """收集源码：deep 走多语言/抽样，否则只做 Python 源码。"""
     if deep:
         return collect_arch_sources(sandbox, root, settings)
     return collect_python_sources(sandbox, root), {}
 
 
 def _python_sources_only(sources: dict[str, str]) -> dict[str, str]:
+    """从混合源码中筛出 `.py`/`.pyi`，供 Python AST 索引使用。"""
     return {
         path: text
         for path, text in sources.items()
@@ -135,6 +139,7 @@ def _build_code_index(
     root: str,
     deep: bool,
 ) -> tuple[Any, dict[str, Any]]:
+    """构建 AST 代码索引，返回 `(index, 统计)`；无 Python 源返回 `(None, {})`。"""
     if not python_sources:
         return None, {}
     if bool(getattr(settings, "arch_incremental_index", True)):
@@ -150,6 +155,7 @@ def _resolve_dynamic_calls(
     sources: dict[str, str],
     arch: Any,
 ) -> None:
+    """可选地经 LSP 解析动态调用边并回填 `arch.calls`（默认关闭）。"""
     if not (
         bool(getattr(settings, "arch_lsp_resolution_enabled", False))
         and arch.dynamic_calls
@@ -191,6 +197,7 @@ def _save_arch_knowledge(
     brief: str,
     contract: dict[str, Any],
 ) -> bool:
+    """把架构索引/brief/变更契约落到知识产物目录，返回 arch 是否写成功。"""
     saved = knowledge_store.save(
         knowledge_run_id, "arch", "arch", arch.as_dict()
     )
@@ -216,6 +223,10 @@ def _populate_arch(
     knowledge_store: KnowledgeStore | None,
     knowledge_run_id: str,
 ) -> None:
+    """深工作流下生成架构 brief/影响分析/变更契约并写入 `result`。
+
+    可选经 LSP 补动态调用，并在配置了知识产物时落盘（`arch_index_id`）。
+    """
     arch = build_arch_index(sources, index=index, sample=sample_stats)
     _resolve_dynamic_calls(settings, root, sources, arch)
     brief = arch_brief(arch, max_chars=budget)
@@ -295,6 +306,7 @@ def build_repo_map_summary(
 
 
 def _survey_script(thread: str) -> str:
+    """生成一次取目录/文件/文档/图片/git 状态的 shell 脚本。"""
     upload_scan = (
         f"find .agent/uploads/{thread} -maxdepth 2 -type f 2>/dev/null "
         "| sort | head -50"
@@ -346,6 +358,7 @@ def _parse_survey_output(
     uploads: list[str],
     flags: dict[str, str],
 ) -> None:
+    """按 `AGENT_*` 分段标记解析 survey 脚本 stdout，原地填充各列表与 flags。"""
     section = ""
     markers = {
         "AGENT_DIRS",
@@ -376,6 +389,7 @@ def _parse_survey_output(
 
 
 def _detect_test_command(sandbox: WslSandbox, root: str) -> str:
+    """探测项目测试命令；探测失败返回空串，不阻断 survey。"""
     try:
         return detect_test_command(sandbox, root, allow_manifest=False)
     except Exception:  # noqa: BLE001
@@ -389,6 +403,7 @@ def _setup_knowledge(
     root: str,
     thread: str,
 ) -> tuple[str, KnowledgeStore | None]:
+    """按开关决定是否创建知识产物 run：返回 `(run_id, store)`，关闭时为空。"""
     deep = bool(getattr(settings, "deep_workflows_enabled", False))
     if not (
         deep and bool(getattr(settings, "knowledge_artifacts_enabled", False))
@@ -410,6 +425,7 @@ def _maybe_build_repo_map(
     knowledge_run_id: str,
     knowledge_store: KnowledgeStore | None,
 ) -> None:
+    """非 lazy 模式下立即构建并合并 repo_map/架构画像到 `summary`。"""
     # 默认立即构建（行为不变）；开启 lazy 后由 plan_tasks 在确认要编排时
     # 再付全仓 AST 扫描的成本。
     if bool(getattr(settings, "orchestrator_repo_map_lazy", False)):
@@ -432,7 +448,14 @@ def _maybe_build_repo_map(
 def make_survey_node(
     sandbox: WslSandbox, root: str, settings: Any = None
 ) -> Callable[[AgentState, RunnableConfig], dict[str, Any]]:
+    """构造仓库画像节点：一次 `host_run` 取目录/文件/文档/图片/git 状态。
+
+    结果写回 `repo_summary`；索引/架构画像（可选）由 `build_repo_map_summary`
+    补全并落知识产物。survey 失败只记录空画像，不阻断 run。
+    """
+
     def survey(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """执行仓库画像采集并返回 repo_summary 状态增量。"""
         summary = dict(state.get("repo_profile") or {})
         top_entries: dict[str, list[str]] = {"dirs": [], "files": []}
         documents: list[str] = []

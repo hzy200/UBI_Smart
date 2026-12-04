@@ -28,6 +28,7 @@ def _baseline(
     mechanism: dict[str, Any] | None = None,
     comparable: bool = True,
 ) -> dict[str, Any]:
+    """构造带噪声区间与任务判定的 baseline 报告。"""
     verdicts = verdicts or {"t1": "passed", "t2": "failed"}
     spread = max(rates) - min(rates) if len(rates) > 1 else 0.0
     return {
@@ -48,6 +49,7 @@ def _baseline(
 
 
 def test_delta_within_spread_refuses_conclusions() -> None:
+    """差值小于 spread 时判定在噪声内、拒绝结论。"""
     left = _baseline(rates=(0.5, 0.6))
     right = _baseline(rates=(0.55, 0.65))
 
@@ -60,6 +62,7 @@ def test_delta_within_spread_refuses_conclusions() -> None:
 
 
 def test_delta_beyond_spread_is_reported_as_outside_noise() -> None:
+    """差值超过 spread 时判为噪声外。"""
     left = _baseline(rates=(0.5, 0.6))
     right = _baseline(rates=(0.7, 0.8))
 
@@ -70,6 +73,7 @@ def test_delta_beyond_spread_is_reported_as_outside_noise() -> None:
 
 
 def test_single_run_cannot_report_a_verdict() -> None:
+    """单次运行重复不足，不给 verdict。"""
     report = compare(_baseline(rates=(0.5,)), _baseline(rates=(0.8,)))
 
     assert report["pass_rate"]["verdict"] == "insufficient_repeats"
@@ -77,6 +81,7 @@ def test_single_run_cannot_report_a_verdict() -> None:
 
 
 def test_different_task_sets_are_incomparable() -> None:
+    """任务集合不同判为不可比并给出告警。"""
     left = _baseline(verdicts={"t1": "passed"})
     right = _baseline(verdicts={"t2": "passed"})
 
@@ -87,6 +92,7 @@ def test_different_task_sets_are_incomparable() -> None:
 
 
 def test_different_suites_are_incomparable() -> None:
+    """套件不同判为不可比。"""
     left = _baseline(suite="default")
     right = _baseline(suite="long")
 
@@ -97,6 +103,7 @@ def test_different_suites_are_incomparable() -> None:
 
 
 def test_flip_that_also_happened_inside_an_arm_is_noise_suspect() -> None:
+    """臂内也翻过的任务标记 noise_suspect。"""
     left = _baseline(
         verdicts={"t1": "passed", "t2": "failed"}, flipped=["t1"]
     )
@@ -109,6 +116,7 @@ def test_flip_that_also_happened_inside_an_arm_is_noise_suspect() -> None:
 
 
 def test_clean_flip_is_not_marked_as_noise() -> None:
+    """干净翻转不标 noise_suspect。"""
     left = _baseline(verdicts={"t1": "passed", "t2": "failed"}, flipped=[])
     right = _baseline(verdicts={"t1": "failed", "t2": "passed"})
 
@@ -119,6 +127,7 @@ def test_clean_flip_is_not_marked_as_noise() -> None:
 
 
 def test_mechanism_deltas_include_worker_cost_and_parallelism() -> None:
+    """机制指标差值包含 worker 成本、并行度与冲突。"""
     left = _baseline(
         mechanism={
             "worker_input_tokens": 100,
@@ -148,6 +157,7 @@ def test_mechanism_deltas_include_worker_cost_and_parallelism() -> None:
 
 
 def test_non_comparable_side_is_surfaced_as_a_warning() -> None:
+    """一侧不可比时给出 comparable=false 告警。"""
     left = _baseline(comparable=False)
     right = _baseline()
 

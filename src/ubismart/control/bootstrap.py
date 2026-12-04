@@ -30,6 +30,11 @@ def create_first_admin(
     """创建租户下的第一个账号；已有任何账号时拒绝。
 
     失败一律抛 `AccountError`（`ValueError` 子类），调用方按普通业务错误处理。
+
+    从 `settings.control_db_url` 打开控制面库（遵循 `control_db_auto_create`），
+    在 `settings.web_account_tenant` 租户下建号，随后关闭引擎。`role` 默认
+    `owner`，便于首账号接管管理。副作用：可能自动建表（若允许 auto_create）
+    并写一条 `control_users`。
     """
     url = str(settings.control_db_url or "").strip()
     if not url:

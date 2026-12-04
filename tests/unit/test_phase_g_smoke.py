@@ -1,4 +1,7 @@
-"""Phase G：部署冒烟脚本入口。"""
+"""Phase G：部署冒烟脚本入口。
+
+只验证脚本能正常解析 `--help` 并列出 `--distro`/`--workspace`，
+完整部署演练需在真实环境中手动执行。"""
 
 from __future__ import annotations
 
@@ -11,6 +14,7 @@ SCRIPT = ROOT / "scripts" / "phase_g_smoke.py"
 
 
 def test_help() -> None:
+    """脚本 --help 正常退出，并列出发行版与工作区两个参数。"""
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--help"],
         capture_output=True,

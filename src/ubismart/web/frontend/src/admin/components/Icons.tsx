@@ -18,6 +18,7 @@ interface IconProps {
     | 'folder'
     | 'shield'
     | 'database'
+    | 'skills'
     | 'menu';
   className?: string;
 }
@@ -66,6 +67,11 @@ const PATHS: Record<IconProps['name'], string[]> = {
     'M3 12c0 1.7 4 3 9 3s9-1.3 9-3',
   ],
   menu: ['M4 6h16M4 12h16M4 18h16'],
+  skills: [
+    'M4 19.5A2.5 2.5 0 0 1 6.5 17H20',
+    'M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z',
+    'M9 7h7M9 11h7',
+  ],
 };
 
 export function Icon({ name, className = 'icon' }: IconProps) {

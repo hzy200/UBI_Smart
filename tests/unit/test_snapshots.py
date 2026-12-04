@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +24,16 @@ BACKUP_PREFIX = f"{ROOT}/.agent/backups/"
 
 
 class _Result:
+    """最小化的命令结果桩，供假沙箱返回 `find`/`rm` 输出。"""
+
     def __init__(self, stdout: str) -> None:
+        """保存命令输出并固定成功。"""
         self.ok = True
         self.stdout = stdout
         self.stderr = ""
 
     def render(self, limit: int = 500) -> str:
+        """原样返回命令输出。"""
         return self.stdout
 
 
@@ -36,9 +41,11 @@ class _FakeSandbox:
     """只为 `list()` 服务：把内存里的备份文件列成 `<snapshot_id>/<relpath>`。"""
 
     def __init__(self, files: dict[str, str]) -> None:
+        """保存内存备份文件表。"""
         self.files = files
 
     def run(self, script: str, **_: Any) -> _Result:
+        """模拟 find 列目录与 rm 删除备份。"""
         if script.startswith("rm -rf -- "):
             target = script[len("rm -rf -- "):].strip().strip("'")
             for path in list(self.files):
@@ -59,18 +66,22 @@ class _FakeFs:
     root = ROOT
 
     def __init__(self, files: dict[str, str]) -> None:
+        """保存内存文件表。"""
         self.files = files
 
     def write_text(self, path: str, content: str) -> int:
+        """写入文本并返回 UTF-8 字节数。"""
         self.files[path] = content
         return len(content.encode("utf-8"))
 
     def write_many(self, files: dict[str, str]) -> int:
+        """批量写入并返回总字节数。"""
         for path, content in files.items():
             self.write_text(path, content)
         return sum(len(value.encode("utf-8")) for value in files.values())
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """读取文本，缺失或超限时抛 SandboxFsError。"""
         if path not in self.files:
             raise SandboxFsError(f"文件不存在：{path}")
         if len(self.files[path]) > max_bytes:
@@ -78,6 +89,7 @@ class _FakeFs:
         return self.files[path]
 
     def stat(self, path: str) -> FileStat:
+        """按内存文件表返回文件状态。"""
         exists = path in self.files
         return FileStat(
             exists=exists,
@@ -87,9 +99,11 @@ class _FakeFs:
         )
 
     def resolve(self, path: str) -> str:
+        """原样返回路径，模拟已解析。"""
         return path
 
     def remove(self, path: str) -> bool:
+        """从内存文件表删除并返回是否删除。"""
         return self.files.pop(path, None) is not None
 
 
@@ -97,6 +111,7 @@ def _store(
     files: dict[str, str] | None = None,
     manifest_root: Path | None = None,
 ) -> tuple[SnapshotStore, dict[str, str]]:
+    """构造内存版快照存储，返回存储与文件表。"""
     files = files if files is not None else {}
     store = SnapshotStore(
         _FakeSandbox(files),  # type: ignore[arg-type]
@@ -121,6 +136,7 @@ def test_creating_a_file_leaves_a_snapshot() -> None:
 
 
 def test_save_many_writes_all_snapshots_in_one_batch() -> None:
+    """批量留底一次写完，已存在文件存原内容，新建文件留 `.absent` 标记。"""
     store, files = _store()
 
     ids = store.save_many(
@@ -147,6 +163,7 @@ def test_absent_marker_is_not_a_snapshot_entry() -> None:
 
 
 def test_overwrite_snapshot_is_not_marked_absent() -> None:
+    """覆盖已有文件的快照是真实内容，不能带 absent 标记。"""
     store, _ = _store()
     store.save(f"{ROOT}/a.py", "old\n")
 
@@ -207,6 +224,7 @@ def test_an_empty_file_is_restored_as_empty_not_deleted() -> None:
 
 
 def test_manifest_records_hashes_and_absent_flags(tmp_path: Path) -> None:
+    """每个快照落一份清单，记录内容 sha256 与 absent 标记。"""
     store, _ = _store(manifest_root=tmp_path)
     first = store.save(f"{ROOT}/a.py", "old")
     second = store.save(f"{ROOT}/new.py", "", existed=False)
@@ -226,6 +244,7 @@ def test_manifest_records_hashes_and_absent_flags(tmp_path: Path) -> None:
 
 
 def test_tampered_snapshot_is_rejected(tmp_path: Path) -> None:
+    """备份内容被改动后校验失败，且不覆盖当前文件。"""
     files = {f"{ROOT}/a.py": "current"}
     store, files = _store(files, manifest_root=tmp_path)
     snapshot_id = store.save(f"{ROOT}/a.py", "original")
@@ -241,6 +260,7 @@ def test_tampered_snapshot_is_rejected(tmp_path: Path) -> None:
 
 
 def test_manifest_absent_flag_survives_deleted_marker(tmp_path: Path) -> None:
+    """即使 `.absent` 标记文件丢失，manifest 仍能判定「当时不存在」。"""
     files: dict[str, str] = {}
     store, files = _store(files, manifest_root=tmp_path)
     snapshot_id = store.save(f"{ROOT}/new.py", "", existed=False)
@@ -262,10 +282,19 @@ def test_rolling_back_a_creation_twice_is_a_no_op() -> None:
     assert result.undo_snapshot_id is None
 
 
+def _snapshot_id(days_ago: int, suffix: str) -> str:
+    """按天数偏移生成符合格式的快照 id。"""
+    stamp = (datetime.now(UTC) - timedelta(days=days_ago)).strftime(
+        "%Y%m%dT%H%M%S%f"
+    )
+    return f"{stamp}000-{suffix}"
+
+
 def test_prune_keeps_newest_and_respects_age(tmp_path) -> None:
-    newest = "20261028T000000000000000-aaaaaa"
-    middle = "20261027T000000000000000-bbbbbb"
-    oldest = "20200101T000000000000000-cccccc"
+    """清理按「保底数量 + 最大保留天数」双重条件，且不误删非快照目录。"""
+    newest = _snapshot_id(1, "aaaaaa")
+    middle = _snapshot_id(2, "bbbbbb")
+    oldest = _snapshot_id(2000, "cccccc")
     files = {
         f"{BACKUP_PREFIX}{newest}/a.py": "1",
         f"{BACKUP_PREFIX}{middle}/a.py": "2",

@@ -66,6 +66,7 @@ def _settings(**overrides) -> Settings:
 
 
 def _require_runtime(settings: Settings) -> tuple[WslSandbox, SandboxFs]:
+    """构造真实运行环境；缺 API Key 或 WSL 发行版不可用时跳过用例。"""
     if not settings.deepseek_api_key:
         pytest.skip("未配置 DEEPSEEK_API_KEY")
     sandbox = WslSandbox(settings)
@@ -75,6 +76,7 @@ def _require_runtime(settings: Settings) -> tuple[WslSandbox, SandboxFs]:
 
 
 def _task(tasks, task_id: str):
+    """按 id 在评测任务列表里查找任务，找不到就断言失败。"""
     for task in tasks:
         if task.id == task_id:
             return task

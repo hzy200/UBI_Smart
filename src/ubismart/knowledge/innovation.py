@@ -39,6 +39,12 @@ _CONFIDENCE = {"low", "medium", "high"}
 
 
 class InnovationEvidence(BaseModel):
+    """一条可归属证据：`path#anchor` + 原文 claim/quote。
+
+    路径别名通过 `AliasChoices` 兼容模型可能给出的多种字段名，后续会被
+    归一化回给定 sources 中的真实路径；无法归属的证据会被丢弃。
+    """
+
     path: str = Field(
         default="",
         validation_alias=AliasChoices(
@@ -56,6 +62,8 @@ class InnovationEvidence(BaseModel):
 
 
 class InnovationCandidate(BaseModel):
+    """结构化创新候选；表达的是“可证伪的 idea”，不是已被证明的新颖性。"""
+
     title: str = ""
     gap: str = ""
     insight: str = ""
@@ -69,10 +77,14 @@ class InnovationCandidate(BaseModel):
 
 
 class InnovationSet(BaseModel):
+    """一次创新候选生成的结构化输出集合。"""
+
     candidates: list[InnovationCandidate] = Field(default_factory=list)
 
 
 class NoveltyReview(BaseModel):
+    """critic 对单个候选的复核结果；只能依据给定材料判断。"""
+
     title: str = ""
     supported: bool = False
     score: int = 0
@@ -81,6 +93,8 @@ class NoveltyReview(BaseModel):
 
 
 class NoveltyReviewSet(BaseModel):
+    """一次 critic 复核输出的集合。"""
+
     reviews: list[NoveltyReview] = Field(default_factory=list)
 
 
@@ -118,10 +132,12 @@ NOVELTY_PROMPT = """\
 
 
 def _normalize(text: str) -> str:
+    """压缩空白并去首尾空格，用于比较字段是否为空。"""
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
 def _render_matrix(matrix: list[dict[str, Any]]) -> str:
+    """把文档矩阵渲染成固定槽位文本，单槽内容截断到 500 字符。"""
     blocks: list[str] = []
     for entry in matrix or []:
         if not isinstance(entry, dict):
@@ -141,6 +157,7 @@ def _render_matrix(matrix: list[dict[str, Any]]) -> str:
 def _render_sources(
     sources: list[dict[str, Any]], limit: int = 60
 ) -> str:
+    """渲染可用证据（每条含 path#anchor 与截断的 claim/quote），去重并限量。"""
     lines: list[str] = []
     seen: set[str] = set()
     for source in sources or []:
@@ -164,6 +181,11 @@ def _render_sources(
 def _parse(
     payload: Any, schema: type
 ) -> tuple[Any | None, int, int]:
+    """从 with_json_output(include_raw=True) 的载荷取解析结果与 token 用量。
+
+    返回 `(对象或 None, input_tokens, output_tokens)`；解析失败按空结果处理，
+    不冒充成功，调用方据此记录 issue。
+    """
     if isinstance(payload, schema):
         return payload, 0, 0
     if not isinstance(payload, dict):
@@ -188,6 +210,7 @@ def _parse(
 def _source_refs(
     sources: list[dict[str, Any]],
 ) -> tuple[set[str], dict[str, str], dict[str, str]]:
+    """归纳证据来源：全部路径、`path#anchor`→path、basename→path。"""
     paths: set[str] = set()
     refs: dict[str, str] = {}
     by_name: dict[str, str] = {}
@@ -206,12 +229,14 @@ def _source_refs(
 
 
 def _alias(text: str) -> str:
+    """归一成别名键（仅小写字母数字与 CJK），用于标题/路径模糊匹配。"""
     return re.sub(
         r"[^0-9a-z\u4e00-\u9fff]+", "", str(text or "").lower()
     )
 
 
 def _title_aliases(matrix: list[dict[str, Any]]) -> dict[str, str]:
+    """由矩阵标题（含冒号前缀）生成 alias→path，首个占用者优先。"""
     aliases: dict[str, str] = {}
     for entry in matrix:
         if not isinstance(entry, dict):
@@ -233,6 +258,11 @@ def _resolve_evidence_path(
     by_name: dict[str, str],
     aliases: dict[str, str],
 ) -> str:
+    """把模型给出的证据路径归一到 sources 中的真实路径；无法唯一确定返回空。
+
+    依次尝试：完整路径、basename、去扩展名 stem、标题别名、唯一子串包含。
+    歧义时返回空而不是赌一个，避免把证据错误归属。
+    """
     candidate = str(path or "").strip()
     if candidate in paths:
         return candidate
@@ -257,6 +287,7 @@ def _resolve_evidence_path(
 
 
 def _candidate_valid(candidate: InnovationCandidate) -> tuple[bool, list[str]]:
+    """校验必填字段与 confidence 取值；返回 `(是否有效, 问题列表)`。"""
     issues: list[str] = []
     for key in _REQUIRED:
         if not _normalize(getattr(candidate, key, "")):
@@ -276,7 +307,14 @@ async def extract_innovations(
     min_score: int = 60,
     min_docs: int = 2,
 ) -> dict[str, Any]:
-    """生成创新候选 + critic 复核；返回候选、评分、token 与问题列表。"""
+    """生成创新候选 + critic 复核；返回候选、评分、token 与问题列表。
+
+    仅在深层工作流开关开启且调用方显式传入时使用（本函数不自带开关）。
+    单个候选必须字段齐全、证据可归属且去重后保留；`covered < min_docs` 时
+    对未覆盖文档做一次有界补充生成。critic 失败或无支持时保守判为未支持，
+    并以 `supported = review.supported and score >= min_score` 标记。从不宣称
+    外部新颖性，只相对给定材料判断。
+    """
     result: dict[str, Any] = {
         "candidates": [],
         "reviews": [],
@@ -325,6 +363,7 @@ async def extract_innovations(
     seen: set[str] = set()
 
     def _collect(items: InnovationSet) -> None:
+        """校验候选并解析证据路径，去重后写入 `valid`。"""
         for candidate in items.candidates:
             ok, issues = _candidate_valid(candidate)
             key = re.sub(

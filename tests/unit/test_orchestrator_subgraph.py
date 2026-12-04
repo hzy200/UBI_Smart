@@ -19,14 +19,18 @@ from ubismart.session.steering import SteeringController
 
 
 class _Structured:
+    """结构化 LLM 桩：固定返回预置结果并统计调用次数。"""
     def __init__(self, result: Any) -> None:
+        """保存预置返回值并清零调用计数。"""
         self.result = result
         self.calls = 0
 
     def with_retry(self, **_kwargs: Any) -> _Structured:
+        """重试配置桩：原样返回自身。"""
         return self
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """累计调用次数并返回预置结果。"""
         self.calls += 1
         return self.result
 
@@ -35,6 +39,7 @@ class _TaskGraphLLM:
     """按 schema 返回结构化结果；规则命中时工作流选择不会真正调用它。"""
 
     def with_structured_output(self, schema: Any, **_kwargs: Any) -> _Structured:
+        """按请求的 schema 返回对应的工作流/任务图结构。"""
         tasks = [
             TaskSpec(id="t1", role="explore", goal="定位入口"),
             TaskSpec(id="t2", role="explore", goal="定位测试"),
@@ -56,12 +61,16 @@ class _TaskGraphLLM:
 
 
 class _FakeSandbox:
+    """最小沙箱桩：按命令片段回放探测输出，不发真实 WSL 调用。"""
+
     def __init__(self) -> None:
+        """初始化已执行命令记录。"""
         self.commands: list[str] = []
 
     def run(
         self, command: str, *, cwd: str | None = None, timeout: int | None = None
     ) -> ExecResult:
+        """按命令片段回放目录/文件/git/工具链探测输出。"""
         self.commands.append(command)
         stdout = ""
         if "AGENT_DIRS" in command:
@@ -93,13 +102,16 @@ class _FakeSandbox:
         )
 
     def cached_probe(self, key: str, producer: Any) -> Any:
+        """直接执行 producer，跳过真实缓存。"""
         return producer()
 
     def forget_probe(self, key: str) -> None:
+        """空实现：本桩不维护探测缓存。"""
         return None
 
 
 async def _fake_worker(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+    """假 worker：按任务生成成功 WorkerResult，供子图跑通。"""
     return WorkerResult(
         task_id=str(task["id"]),
         role=str(task.get("role", "explore")),
@@ -115,6 +127,7 @@ async def _fake_worker(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
 
 
 def _settings(**overrides: Any) -> Settings:
+    """构造开启编排的最小配置，可覆盖个别字段。"""
     base = {
         "orchestrator_enabled": True,
         "orchestrator_min_files": 30,
@@ -126,6 +139,7 @@ def _settings(**overrides: Any) -> Settings:
 
 
 async def _run_subgraph(subgraph: Any) -> tuple[dict[str, Any], list[Any], list[str]]:
+    """以 updates+custom 流模式驱动子图，累积最终 state、自定义事件与节点名。"""
     states: dict[str, Any] = {}
     seen: list[Any] = []
     names: list[str] = []
@@ -153,6 +167,11 @@ async def _run_subgraph(subgraph: Any) -> tuple[dict[str, Any], list[Any], list[
 
 
 def test_subgraph_runs_inner_nodes_and_emits_worker_events() -> None:
+    """独立子图跑通内层节点、产出 worker_context 并上抛 worker 事件。
+
+    断言内层节点集合覆盖 survey→synthesize 全链路，且不再出现旧的 dispatch
+    节点；同时确认 fan-in 后的 worker_context 与两条以上的 worker 结果。
+    """
     subgraph = build_orchestrator_subgraph(
         llm=_TaskGraphLLM(),  # type: ignore[arg-type]
         settings=_settings(),

@@ -23,12 +23,15 @@
 | `same_failure_count` / `last_failure_signature` | 只有 planner / advance 归零（repair/replan 不清，这是刻意的） |
 | `approvals` | 用后即清（**安全属性**，不清会导致下一轮复用上一轮批准） |
 | `run_status` / `recovery_notice` / `transient_retries` / `run_deadline_at` | runtime 每轮注入 |
-| `run_dirty` / `file_dirty` / `write_expected` / `write_gate_nudged` | runtime 每轮归零；planner/replan 只保留不清。`file_dirty` 仅由文件内容工具或已合并补丁置真；shell 只置 `run_dirty`；`write_expected` 跨 replan 记住任务本来要写代码；`write_gate_nudged` 限制 `ensure_write` 只补一次 |
+| `run_dirty` / `file_dirty` / `code_dirty` / `require_code_write` / `write_expected` / `write_gate_nudged` | runtime 每轮归零；planner/replan 只保留不清。`file_dirty` 表示任意文件工具改动；`code_dirty` 只认代码/配置文件路径（写报告/文档不算）；`require_code_write` 在 ensure_write 补步期间拒绝非代码写入，code_dirty 变真后释放；shell 只置 `run_dirty`；`write_expected` 跨 replan 记住任务本来要写代码；`write_gate_nudged` 限制 `ensure_write` 只补一次 |
 | `contract*` / `plan` / `plan_kinds` / `step_idx` / `loop_abort` / `verification` / `review` / `last_verification` / `retry` 等 per-run 语义状态 | runtime 每轮 fresh run 显式归零（checkpoint 会保留未被覆盖的键） |
 
 `respond` 有两条确定性护栏：`file_dirty` 为假但计划多步时追加
 “没有文件工具改动”；`run_dirty` 为真但整轮没有 `last_verification` 时
 追加“有改动但未验证”。两者都不能只靠模型自觉。
+
+收尾前的 `ensure_write` 只补一次实现步；它会重置 per-step 的
+`budget_exhausted`/`tool_rounds`，但不动全局 token 与墙钟预算。
 
 ## 禁区
 

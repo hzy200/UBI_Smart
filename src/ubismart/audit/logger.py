@@ -7,6 +7,10 @@
   由 runtime 转成 `RunFailed` 事件。
 - **参数先脱敏再落库。** `file_write` 的 content 可能是整个文件，
   原样写进日志会让日志膨胀且泄露内容，因此统一截断。
+- **写入口只有 runtime。** 审计在宿主侧由 runtime 调用 `write` 产生，
+  前端只能读取，无法绕过或伪造；沙箱内的命令也改不到宿主审计目录。
+- **异步化不放松失败语义。** `async_write=True` 只是把阻塞移到一个有界队列
+  加专用写线程；队列满或后台出错时 `write`/`flush` 仍显式抛 `AuditError`。
 """
 
 from __future__ import annotations
@@ -71,6 +75,7 @@ class AuditError(RuntimeError):
 
 
 def _sanitize_value(value, max_chars: int):
+    """递归脱敏/截断参数值：字符串走 `truncate`，容器保持结构逐项处理。"""
     if isinstance(value, str):
         return truncate(value, max_chars)
     if isinstance(value, dict):
@@ -92,6 +97,7 @@ def sanitize_args(args: dict, max_chars: int = MAX_ARG_CHARS) -> dict:
 
 
 def truncate(text: str, max_chars: int = MAX_DETAIL_CHARS) -> str:
+    """先脱敏再按字符上限截断，并标注原长。"""
     text = redact_secrets(text)
     return (
         text
@@ -101,6 +107,10 @@ def truncate(text: str, max_chars: int = MAX_DETAIL_CHARS) -> str:
 
 
 def _canonical_record(record: AuditRecord) -> str:
+    """哈希入参的规范化序列化：固定键排序与分隔符，保证跨进程可复现。
+
+    改动字段顺序/序列化方式会使历史记录的哈希无法复算，等同破坏整条链。
+    """
     payload = record.model_dump(
         exclude={"prev_hash", "hash"}, exclude_none=True
     )
@@ -110,6 +120,7 @@ def _canonical_record(record: AuditRecord) -> str:
 
 
 def record_hash(record: AuditRecord, prev_hash: str) -> str:
+    """计算本条记录的链式哈希：`sha256(prev_hash + 规范化内容)`。"""
     material = f"{prev_hash}\n{_canonical_record(record)}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -137,6 +148,7 @@ def _read_last_hash(path: Path) -> str:
 
 
 def _previous_piece(path: Path) -> Path | None:
+    """轮转链上的前一片；首片或文件名不匹配时返回 None。"""
     match = _PIECE_RE.match(path.name)
     if match is None:
         return None
@@ -162,6 +174,41 @@ def _chain_head(path: Path) -> str:
     return ""
 
 
+def _check_record(
+    record: AuditRecord,
+    expected_prev: str,
+    *,
+    name: str,
+    lineno: int,
+    started: bool,
+) -> tuple[bool, str, str, str]:
+    """校验单条审计记录。
+
+    返回 `(ok, message, kind, expected_prev)`；`kind` 为 `"fail"` /
+    `"skip"`（legacy 无 hash，跳过）/ `"ok"`（已校验，链尾前移）。
+    """
+    if not record.hash:
+        if started:
+            return False, f"{name}:{lineno} 链中断：缺少 hash", "fail", expected_prev
+        return True, "", "skip", expected_prev
+    if record.prev_hash != expected_prev:
+        return (
+            False,
+            f"{name}:{lineno} 链中断：prev_hash 不匹配",
+            "fail",
+            expected_prev,
+        )
+    computed = record_hash(record, expected_prev)
+    if not _secrets.compare_digest(record.hash, computed):
+        return (
+            False,
+            f"{name}:{lineno} 内容哈希不匹配（可能被篡改）",
+            "fail",
+            expected_prev,
+        )
+    return True, "", "ok", record.hash
+
+
 def verify_audit_files(paths: list[Path]) -> tuple[bool, str]:
     """验证审计哈希链。
 
@@ -185,25 +232,17 @@ def verify_audit_files(paths: list[Path]) -> tuple[bool, str]:
                     record = AuditRecord.model_validate_json(text)
                 except ValueError:
                     return False, f"{path.name}:{lineno} 无法解析"
-                if not record.hash:
-                    if started:
-                        return (
-                            False,
-                            f"{path.name}:{lineno} 链中断：缺少 hash",
-                        )
+                ok, message, kind, expected_prev = _check_record(
+                    record,
+                    expected_prev,
+                    name=path.name,
+                    lineno=lineno,
+                    started=started,
+                )
+                if not ok:
+                    return False, message
+                if kind == "skip":
                     continue
-                if record.prev_hash != expected_prev:
-                    return (
-                        False,
-                        f"{path.name}:{lineno} 链中断：prev_hash 不匹配",
-                    )
-                computed = record_hash(record, expected_prev)
-                if not _secrets.compare_digest(record.hash, computed):
-                    return (
-                        False,
-                        f"{path.name}:{lineno} 内容哈希不匹配（可能被篡改）",
-                    )
-                expected_prev = record.hash
                 started = True
                 checked += 1
     if not started:
@@ -212,10 +251,12 @@ def verify_audit_files(paths: list[Path]) -> tuple[bool, str]:
 
 
 def now_iso() -> str:
+    """当前 UTC 时间的 ISO 字符串（秒精度），用作记录的 `ts`。"""
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _parse_syslog(address: str) -> tuple[str, int] | None:
+    """解析 `host:port` 形式的 syslog 地址；空值返回 None，格式非法抛 ValueError。"""
     text = str(address or "").strip()
     if not text:
         return None
@@ -252,6 +293,7 @@ class AuditLogger:
         async_write: bool = False,
         queue_size: int = 10_000,
     ) -> None:
+        """初始化日志目录、轮转上限与可选 syslog/webhook 输出。"""
         self.directory = Path(directory)
         self.enabled = enabled
         self.max_bytes = max_bytes
@@ -283,6 +325,7 @@ class AuditLogger:
         self._dir_ready = False
 
     def _day(self) -> str:
+        """当前 UTC 日期字符串，决定写入哪一天的分片。"""
         return datetime.now(UTC).strftime("%Y-%m-%d")
 
     @property
@@ -317,6 +360,7 @@ class AuditLogger:
         return target
 
     def _emit_syslog(self, line: str) -> None:
+        """尽力转发到 syslog；失败只计数，不影响已经落盘的本地审计。"""
         if self._syslog is None:
             return
         try:
@@ -331,6 +375,7 @@ class AuditLogger:
             )
 
     def _enqueue_webhook(self, line: str) -> None:
+        """把一行审计投递到 webhook 的有界队列；队列满只计数，不阻塞写盘。"""
         if not self.webhook_url:
             return
         if self._webhook_queue is None:
@@ -348,6 +393,7 @@ class AuditLogger:
             )
 
     def _webhook_loop(self) -> None:
+        """后台线程：串行消费 webhook 队列，消费失败由 `_deliver_webhook` 吞掉。"""
         while True:
             line = self._webhook_queue.get()  # type: ignore[union-attr]
             try:
@@ -356,6 +402,7 @@ class AuditLogger:
                 self._webhook_queue.task_done()  # type: ignore[union-attr]
 
     def _deliver_webhook(self, line: str) -> None:
+        """POST 一行审计到 SIEM webhook；任何异常都只计数，不阻断本地审计。"""
         headers = {"Content-Type": "application/json"}
         if self.webhook_token:
             headers["Authorization"] = f"Bearer {self.webhook_token}"
@@ -375,6 +422,7 @@ class AuditLogger:
             )
 
     def _writer_loop(self) -> None:
+        """后台写线程：逐条落盘；首个异常被记住，由 `write`/`flush` 抛给调用方。"""
         assert self._write_queue is not None
         while True:
             record = self._write_queue.get()
@@ -391,6 +439,7 @@ class AuditLogger:
                 self._write_queue.task_done()
 
     def _raise_pending_error(self) -> None:
+        """若后台写线程已出错则显式抛出，避免运行继续但审计已断链。"""
         error = self._write_error
         if error is not None:
             if isinstance(error, AuditError):
@@ -411,6 +460,11 @@ class AuditLogger:
         self._raise_pending_error()
 
     def write(self, record: AuditRecord) -> None:
+        """写入一条审计记录；失败抛 `AuditError`，绝不静默丢弃。
+
+        同步模式下直接落盘；异步模式下投递到有界队列。队列满或后台已出错时
+        立即抛出，确保调用方（runtime）能把它转成 `RunFailed`。
+        """
         if not self.enabled:
             return
         if not self.async_write:
@@ -432,6 +486,11 @@ class AuditLogger:
             ) from None
 
     def _write_sync(self, record: AuditRecord) -> None:
+        """实际落盘：选片 → 脱敏 → 接链算哈希 → 追加并 fsync。
+
+        选片与追加在同一文件锁内完成，避免多进程轮转判断交错；脱敏必须发生在
+        计算哈希之前，保证写进链的内容与日志内容一致。
+        """
         target: Path | None = None
         day = self._day()
         try:
@@ -505,6 +564,7 @@ def _iter_tail_lines(
 def _parse_audit_line(
     line: str, thread_id: str | None
 ) -> AuditRecord | None:
+    """解析一行并做可选 thread 过滤；坏行返回 None 而不是中断整个查询。"""
     try:
         record = AuditRecord.model_validate_json(line)
     except ValueError:

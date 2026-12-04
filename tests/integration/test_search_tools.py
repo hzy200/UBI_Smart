@@ -29,6 +29,7 @@ TXT = "classify 这个词出现在文本文件里\n"
 
 @pytest.fixture
 def workdir(require_wsl: WslSandbox) -> str:
+    """建一个带 pkg/ 与 docs/ 的临时工作区，用例结束后删除。"""
     root = f"{resolve_workspace(require_wsl.settings, require_wsl)}-search-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {shlex.quote(root)}/pkg {shlex.quote(root)}/docs")
     for rel, content in (("pkg/a.py", PY_A), ("pkg/b.py", PY_B), ("docs/note.txt", TXT)):
@@ -40,11 +41,13 @@ def workdir(require_wsl: WslSandbox) -> str:
 
 @pytest.fixture
 def tools(require_wsl: WslSandbox, workdir: str, settings) -> dict:
+    """按给定工作区构造检索工具，返回「工具名 → 工具」映射。"""
     scoped = settings.model_copy(update={"wsl_workspace": workdir})
     return {t.name: t for t in build_search_tools(scoped, require_wsl)}
 
 
 def _invoke(tool, **args) -> tuple[str, ShellArtifact]:
+    """调用工具并解包文本与产物，断言产物非空后转成 ShellArtifact。"""
     text, artifact = unpack(tool.invoke(args))
     assert artifact is not None
     return text, ShellArtifact.model_validate(artifact)
@@ -53,12 +56,14 @@ def _invoke(tool, **args) -> tuple[str, ShellArtifact]:
 # ---------------- 后端 ----------------
 
 def test_backend_is_reported(require_wsl: WslSandbox) -> None:
+    """后端探测只会返回 ripgrep 或 grep 两者之一。"""
     assert search_backend(require_wsl) in ("ripgrep", "grep")
 
 
 # ---------------- search_code ----------------
 
 def test_finds_matches_with_relative_paths(tools) -> None:
+    """命中结果用工作区相对路径展示，不泄露绝对路径。"""
     text, artifact = _invoke(tools[SEARCH_CODE], pattern="def classify", reason="找函数")
     assert artifact.ok
     assert "命中 2 条" in text
@@ -68,11 +73,13 @@ def test_finds_matches_with_relative_paths(tools) -> None:
 
 
 def test_reports_line_numbers(tools) -> None:
+    """输出带 `文件:行号`，便于模型定位。"""
     text, _ = _invoke(tools[SEARCH_CODE], pattern="def classify", reason="带行号")
     assert "pkg/a.py:1" in text
 
 
 def test_glob_filters_files(tools) -> None:
+    """glob 参数把搜索限定在匹配的文件上。"""
     text, _ = _invoke(
         tools[SEARCH_CODE], pattern="classify", reason="只看 python", glob="*.py"
     )
@@ -81,6 +88,7 @@ def test_glob_filters_files(tools) -> None:
 
 
 def test_pattern_can_match_non_python(tools) -> None:
+    """不设 glob 时，文本文件里的命中也会返回。"""
     text, _ = _invoke(tools[SEARCH_CODE], pattern="classify", reason="全类型")
     assert "note.txt" in text
 
@@ -94,6 +102,7 @@ def test_no_match_is_not_a_failure(tools) -> None:
 
 
 def test_max_results_truncates_and_says_so(tools) -> None:
+    """max_results 截断结果，并如实说明命中总数与显示数。"""
     text, _ = _invoke(
         tools[SEARCH_CODE], pattern="def ", reason="限量", max_results=1
     )
@@ -127,12 +136,14 @@ def test_ignore_case(tools) -> None:
 
 
 def test_path_narrows_the_search(tools) -> None:
+    """path 参数把搜索限定在子目录内。"""
     text, _ = _invoke(tools[SEARCH_CODE], pattern="classify", reason="只看 docs", path="docs")
     assert "note.txt" in text
     assert "pkg/a.py" not in text
 
 
 def test_path_escape_is_rejected(tools) -> None:
+    """搜索路径越出工作区时被拒绝。"""
     text, artifact = _invoke(tools[SEARCH_CODE], pattern="root", reason="越界", path="/etc")
     assert artifact.rejected is True
     assert "路径非法" in text
@@ -148,6 +159,7 @@ def test_pattern_with_quotes_does_not_break(tools) -> None:
 # ---------------- find_files ----------------
 
 def test_lists_files_by_pattern(tools) -> None:
+    """find_files 按通配符列出匹配的文件。"""
     text, artifact = _invoke(tools[FIND_FILES], pattern="*.py", reason="列出 py")
     assert artifact.ok
     assert "找到 2 个文件" in text
@@ -155,28 +167,33 @@ def test_lists_files_by_pattern(tools) -> None:
 
 
 def test_find_is_sorted_and_deterministic(tools) -> None:
+    """相同输入两次列举结果一致（排序确定）。"""
     first, _ = _invoke(tools[FIND_FILES], pattern="*", reason="全部")
     second, _ = _invoke(tools[FIND_FILES], pattern="*", reason="全部")
     assert first == second
 
 
 def test_find_limits_results(tools) -> None:
+    """max_results 限制列举数量并说明总数。"""
     text, _ = _invoke(tools[FIND_FILES], pattern="*", reason="限量", max_results=1)
     assert "找到 3 个文件，显示前 1 个" in text
 
 
 def test_find_no_match(tools) -> None:
+    """没有匹配文件不算失败，命中数为 0。"""
     text, artifact = _invoke(tools[FIND_FILES], pattern="*.rs", reason="没有")
     assert artifact.ok is True
     assert "找到 0 个文件" in text
 
 
 def test_find_scoped_to_subdirectory(tools) -> None:
+    """find_files 的 path 参数把列举限定到子目录。"""
     text, _ = _invoke(tools[FIND_FILES], pattern="*.py", reason="只看 pkg", path="pkg")
     assert "pkg/a.py" in text
 
 
 def test_find_rejects_path_escape(tools) -> None:
+    """find_files 的越界路径同样被拒绝。"""
     _, artifact = _invoke(tools[FIND_FILES], pattern="*", reason="越界", path="/etc")
     assert artifact.rejected is True
 
@@ -202,5 +219,6 @@ def test_heavy_directories_are_excluded(require_wsl, workdir, settings) -> None:
 
 
 def test_search_tools_are_read_only(tools) -> None:
+    """检索工具的命令等级是 L0 只读。"""
     _, artifact = _invoke(tools[SEARCH_CODE], pattern="def", reason="只读")
     assert artifact.level_label == "L0 只读"

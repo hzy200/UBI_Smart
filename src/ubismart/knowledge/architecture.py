@@ -30,6 +30,12 @@ _SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 
 @dataclass(slots=True)
 class ArchIndex:
+    """代码架构索引：文件、符号、import 边、测试拓扑、入口/热点与调用边。
+
+    纯确定性数据，可由 `as_dict` 序列化后落盘或进入提示；`calls`/`dynamic_calls`
+    是轻量解析结果，仅用于影响分析，不参与执行。
+    """
+
     files: list[str] = field(default_factory=list)
     symbols: dict[str, list[str]] = field(default_factory=dict)
     imports: dict[str, list[str]] = field(default_factory=dict)
@@ -54,6 +60,7 @@ class ArchIndex:
     dynamic_calls: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
+        """转成可 JSON 序列化的字典（落盘 / 进入规划提示前统一格式）。"""
         return {
             "files": self.files,
             "symbols": self.symbols,
@@ -75,6 +82,7 @@ class ArchIndex:
 
 
 def _entrypoints(sources: dict[str, str]) -> list[str]:
+    """按文件名约定或正文含 `__main__` 识别入口文件，返回排序结果。"""
     found: list[str] = []
     for path, text in sources.items():
         name = path.rsplit("/", 1)[-1]
@@ -84,6 +92,7 @@ def _entrypoints(sources: dict[str, str]) -> list[str]:
 
 
 def _hotspots(index: PythonIndex, sources: dict[str, str]) -> list[dict[str, Any]]:
+    """被最多模块 import 的文件（前 10），用于提示高风险改动点。"""
     counts: Counter[str] = Counter()
     for module, files in index.module_files.items():
         importers = index.importers_of({module})
@@ -225,6 +234,7 @@ def arch_brief(arch: ArchIndex, *, max_chars: int = 4_000) -> str:
 
 
 def _request_files(request: str) -> list[str]:
+    """从请求文本里抽出显式提到的文件路径（去重、统一斜杠）。"""
     found = []
     for raw in _FILE_RE.findall(request):
         path = raw.replace("\\", "/").lstrip("./")
@@ -234,6 +244,7 @@ def _request_files(request: str) -> list[str]:
 
 
 def _symbol_seeds(arch: ArchIndex, request: str) -> list[str]:
+    """请求里提到的符号 → 声明它的文件（作为影响分析种子）。"""
     tokens = set(_SYMBOL_RE.findall(request))
     if not tokens:
         return []
@@ -253,6 +264,7 @@ def _symbol_seeds(arch: ArchIndex, request: str) -> list[str]:
 
 
 def _symbol_name(raw: str) -> str:
+    """把 `def foo(...)` / `class Bar:` / `macro baz` 归一成纯符号名。"""
     text = str(raw).strip()
     for prefix in ("async def ", "def ", "class ", "macro "):
         if text.startswith(prefix):
@@ -262,6 +274,7 @@ def _symbol_name(raw: str) -> str:
 
 
 def _normalize_path(path: str) -> str:
+    """统一路径分隔符并去掉前缀 `./`、尾部 `/`，用于与波次表比较。"""
     text = str(path or "").strip().replace("\\", "/")
     while text.startswith("./"):
         text = text[2:]
@@ -271,6 +284,7 @@ def _normalize_path(path: str) -> str:
 def _contract_interfaces(
     arch: ArchIndex, request: str, seed_files: list[str]
 ) -> list[dict[str, Any]]:
+    """从种子文件挑公共符号（非下划线）并附上其调用方，最多 40 条。"""
     tokens = set(_SYMBOL_RE.findall(request))
     interfaces: list[dict[str, Any]] = []
     for path in seed_files:
@@ -418,12 +432,14 @@ def build_change_contract(
 def layers_should_add_seed(
     waves: list[dict[str, Any]], seed_files: list[str]
 ) -> bool:
+    """首波为空但有种子文件时，是否应把种子文件补进第 0 波。"""
     return not waves and bool(seed_files)
 
 
 def _build_stage_maps(
     waves: list[dict[str, Any]], cap: int
 ) -> tuple[dict[str, int], dict[str, int]]:
+    """把波次表摊平成「文件→stage」「模块→stage」，stage 夹到 `[0, cap-1]`。"""
     file_stage: dict[str, int] = {}
     module_stage: dict[str, int] = {}
     for wave in waves:
@@ -443,6 +459,7 @@ def _scope_stages(
     file_stage: dict[str, int],
     module_stage: dict[str, int],
 ) -> list[int]:
+    """一个 write_scope 命中的全部 stage：精确文件、目录前缀、模块前缀。"""
     normalized = _normalize_path(str(scope))
     if not normalized:
         return []
@@ -465,6 +482,7 @@ def _task_stage(
     module_stage: dict[str, int],
     cap: int,
 ) -> int | None:
+    """任务所有 write_scope 命中的最晚 stage；未命中返回 None（不改动）。"""
     matched: list[int] = []
     for scope in task.get("write_scope") or []:
         matched.extend(_scope_stages(scope, file_stage, module_stage))
@@ -510,6 +528,7 @@ def _expand_import_closure(
     affected_modules: set[str],
     limit: int,
 ) -> None:
+    """沿反向 import 边逐层扩散，直到模块数达到 `limit`；原地更新集合。"""
     frontier = set(seed_modules)
     while frontier and len(affected_modules) < limit:
         next_frontier: set[str] = set()
@@ -549,6 +568,7 @@ def _seed_symbol_names(
 def _callers_by_symbol(
     calls: list[dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
+    """按被调符号（dst_symbol）索引调用边，便于反向查调用方。"""
     mapping: dict[str, list[dict[str, Any]]] = {}
     for edge in calls:
         mapping.setdefault(str(edge.get("dst_symbol", "")), []).append(edge)
@@ -589,6 +609,7 @@ def _affected_tests(
     affected_files: set[str],
     affected_modules: set[str],
 ) -> list[str]:
+    """受影响测试 = 路径桩命中受影响文件的，或 import 了受影响模块的。"""
     affected_tests: list[str] = []
     for test in arch.tests:
         if any(stem in test for stem in affected_files):
@@ -607,6 +628,7 @@ def _affected_tests(
 def _lsp_callers_by_file(
     calls: list[dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
+    """按目标文件索引 LSP 边（文件级 definition，无具体符号名）。"""
     mapping: dict[str, list[dict[str, Any]]] = {}
     for edge in calls:
         if edge.get("kind") == "lsp" and not edge.get("dst_symbol"):
@@ -643,6 +665,7 @@ def _nearby_dynamic_calls(
     seeds: list[str],
     affected_files: set[str],
 ) -> list[dict[str, Any]]:
+    """种子/受影响文件里尚未解析的动态调用，用于提示影响面不确定。"""
     return [
         item
         for item in arch.dynamic_calls
@@ -659,6 +682,7 @@ def _fallback_reason(
     sampled_incomplete: bool,
     nearby_dynamic: list[dict[str, Any]],
 ) -> tuple[bool, str]:
+    """综合无法建图/抽样不全/附近动态调用，给出 `(fallback, 原因)`。"""
     fallback = bool(
         arch.unparsed
         or arch.dynamic

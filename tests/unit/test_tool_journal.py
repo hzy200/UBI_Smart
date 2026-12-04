@@ -12,6 +12,7 @@ from ubismart.session.tool_journal import (
 
 
 def test_started_without_finished_is_unknown(tmp_path) -> None:
+    """只有 started 没有 finished 时记录仍是 started，表示结果未知。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     journal.begin("t1", "c1", "shell_exec", {"command": "rm x"})
 
@@ -22,6 +23,7 @@ def test_started_without_finished_is_unknown(tmp_path) -> None:
 
 
 def test_finished_result_can_be_replayed(tmp_path) -> None:
+    """finish 更新索引，重放产物标记 replayed 且保留原结果。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     journal.begin("t1", "c1", "shell_exec", {"command": "touch x"})
     # 先查一次建立索引，再验证 finish 会更新同一份索引。
@@ -46,6 +48,7 @@ def test_finished_result_can_be_replayed(tmp_path) -> None:
 
 
 def test_calls_are_scoped_by_thread_and_call_id(tmp_path) -> None:
+    """查询按 thread 与 call_id 双键隔离。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     journal.finish(
         "t1", "c1", "shell_exec", ok=True, content="one", artifact=None
@@ -60,6 +63,7 @@ def test_calls_are_scoped_by_thread_and_call_id(tmp_path) -> None:
 
 
 def test_disabled_journal_is_a_noop(tmp_path) -> None:
+    """关闭日志后不落盘且查询为空。"""
     journal = ToolJournal(tmp_path / "journal.jsonl", enabled=False)
     journal.begin("t1", "c1", "shell_exec", {})
 
@@ -68,12 +72,14 @@ def test_disabled_journal_is_a_noop(tmp_path) -> None:
 
 
 def test_unknown_artifact_is_explicitly_not_a_success() -> None:
+    """结果未知的产物 ok=None，并显式标记 interrupted。"""
     artifact = unknown_result_artifact("shell_exec")
     assert artifact["ok"] is None
     assert artifact["interrupted"] is True
 
 
 def test_finish_records_args_sha_for_lookup(tmp_path) -> None:
+    """finish 记录参数哈希，可按工具与参数精确查回。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     args = {"path": "a.py", "content": "x"}
     journal.begin("t1", "c1", "file_write", args)
@@ -119,6 +125,7 @@ def test_lookup_rejects_a_reused_call_id_with_different_args(tmp_path) -> None:
 
 
 def test_lookup_rejects_a_different_tool(tmp_path) -> None:
+    """同一 call_id 但工具不同时拒绝命中。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     args = {"path": "a.py"}
     journal.finish(
@@ -162,6 +169,7 @@ def test_lookup_legacy_finished_record_falls_back_to_tool_match(tmp_path) -> Non
 
 
 def test_finished_journal_redacts_secrets(tmp_path) -> None:
+    """日志正文与产物中的密钥在落盘前脱敏，重放仍可解析。"""
     path = tmp_path / "journal.jsonl"
     journal = ToolJournal(path)
     secret = "sk-" + "a" * 32

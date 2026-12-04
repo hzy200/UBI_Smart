@@ -34,6 +34,7 @@ _MAX_NOTICE_FILES = 10
 
 
 def _now() -> str:
+    """当前 UTC 时间的秒级 ISO 串，用于登记批次开始时间。"""
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
@@ -41,11 +42,13 @@ class MergeJournal:
     """`MergeQueue` 的落盘影子；无沙箱/无 root 时整体降级为 no-op。"""
 
     def __init__(self, sandbox: Any, root: str) -> None:
+        """保存沙箱与工作区根；缺少任一项时日志读写降级为 no-op。"""
         self._sandbox = sandbox
         self._root = str(root or "")
 
     @property
     def enabled(self) -> bool:
+        """是否有沙箱与工作区根；缺任一项时所有读写都降级为 no-op。"""
         return self._sandbox is not None and bool(self._root)
 
     def open_batch(self, records: list[dict[str, Any]]) -> None:

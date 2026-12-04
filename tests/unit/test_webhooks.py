@@ -24,6 +24,7 @@ GLOBAL_IP_URL = "https://93.184.216.34/hook"
 
 
 def _settings(tmp_path: Path) -> Settings:
+    """构造使用临时控制库与数据目录的测试配置。"""
     return Settings(
         _env_file=None,
         deepseek_api_key="sk-test",
@@ -36,6 +37,7 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 def test_validate_webhook_url_rejects_unsafe_targets() -> None:
+    """只允许 https + 公网 IP；明文、回环/内网、带凭据、非默认端口一律拒绝。"""
     assert validate_webhook_url(GLOBAL_IP_URL) == GLOBAL_IP_URL
     for bad in (
         "http://93.184.216.34/hook",
@@ -49,6 +51,7 @@ def test_validate_webhook_url_rejects_unsafe_targets() -> None:
 
 
 def test_webhook_events_are_validated() -> None:
+    """事件名去重保序后返回；未知事件名直接报错而非静默忽略。"""
     assert normalize_events(["run_finished", "approval_requested"]) == (
         "run_finished",
         "approval_requested",
@@ -58,6 +61,7 @@ def test_webhook_events_are_validated() -> None:
 
 
 def test_webhook_store_hides_secret_and_signs(tmp_path) -> None:
+    """列表接口不暴露 secret，投递路径才拿得到，签名以 sha256= 开头。"""
     store = ControlStore(_settings(tmp_path).control_db_url)
     try:
         webhooks = WebhookStore(store.engine)
@@ -79,6 +83,7 @@ def test_webhook_store_hides_secret_and_signs(tmp_path) -> None:
 
 
 def test_webhook_service_records_delivery(tmp_path, monkeypatch) -> None:
+    """投递带事件头与签名头，并把状态码与发送时间回写到记录。"""
     store = ControlStore(_settings(tmp_path).control_db_url)
     try:
         webhooks = WebhookStore(store.engine)
@@ -88,15 +93,20 @@ def test_webhook_service_records_delivery(tmp_path, monkeypatch) -> None:
         captured: list = []
 
         class Response:
+            """模拟 urlopen 返回的 200 响应上下文。"""
+
             status = 200
 
             def __enter__(self):
+                """返回自身供 with 使用。"""
                 return self
 
             def __exit__(self, *args):
+                """不吞异常，正常退出上下文。"""
                 return False
 
         def fake_urlopen(request, timeout=5):
+            """记录请求并返回固定 200 响应。"""
             captured.append(request)
             return Response()
 
@@ -116,6 +126,7 @@ def test_webhook_service_records_delivery(tmp_path, monkeypatch) -> None:
 
 
 def test_webhook_api_create_and_delete(tmp_path) -> None:
+    """创建时回一次性 secret，列表不回显；不安全的 URL 在 API 层被拒为 422。"""
     client = TestClient(web_app.create_app(_settings(tmp_path)))
     created = client.post(
         "/api/webhooks",

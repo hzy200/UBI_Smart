@@ -24,12 +24,22 @@ MAX_ARTIFACT_CHARS = 200_000
 
 
 def _safe_name(value: str) -> str:
+    """把任意 id 变成可安全落盘的文件名片段。
+
+    保留字母/数字/`_.-`，其余替换为 `_` 并截断到 40 字符；再拼一段 sha1
+    前缀，避免不同原文截断/替换后撞名，导致 artifact 互相覆盖。
+    """
     text = re.sub(r"[^A-Za-z0-9_.-]", "_", value)[:40]
     digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
     return f"{text}-{digest}" if text else digest
 
 
 def make_run_id(thread_id: str, started_at: str) -> str:
+    """生成一次运行的 artifact 目录名。
+
+    `started_at` 通常取 `%Y%m%dT%H%M%S` 墙钟；与 thread 一并哈希，保证
+    同一会话多次运行落到不同 run 目录，不会互相覆盖。
+    """
     return _safe_name(f"{thread_id or 'run'}-{started_at}")
 
 
@@ -61,7 +71,15 @@ def _compact(value: Any, *, text_limit: int, list_limit: int) -> Any:
 
 
 class ArtifactStore:
+    """把 fan-in 的完整 worker 结果落到工作区 `.agent/artifacts/`。
+
+    所有写入都经 `SandboxFs`（A4 执行面），路径相对 `root` 固定，因此
+    沙箱侧与宿主侧看到的都是工作区内的同一份 artifact；读写失败只降级
+    为“无 artifact”，由调用方按可追溯性缺失处理。
+    """
+
     def __init__(self, sandbox: WslSandbox, root: str, run_id: str) -> None:
+        """绑定沙箱、工作区根与 run id；构造过程本身不落盘、不 IO。"""
         self._fs = SandboxFs(sandbox, root)
         self._root = root
         self._run = _safe_name(run_id)

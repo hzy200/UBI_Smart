@@ -23,6 +23,7 @@ TOKEN = "tok"
 
 
 def _settings(tmp_path) -> Settings:
+    """构造测试用 Settings，隔离审计、检查点与数据根目录。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -34,6 +35,7 @@ def _settings(tmp_path) -> Settings:
 
 
 def _headers(workspace: str = "/tmp/ws") -> dict[str, str]:
+    """生成带 Bearer 令牌与工作区上下文的认证头。"""
     return {
         "Authorization": f"Bearer {TOKEN}",
         "X-Agent-Context": AgentContext(workspace=workspace).to_header(),
@@ -41,6 +43,8 @@ def _headers(workspace: str = "/tmp/ws") -> dict[str, str]:
 
 
 class _Transport:
+    """共享事件传输桩：可控制最新序号、重放行并按需注入各类故障。"""
+
     def __init__(
         self,
         *,
@@ -50,6 +54,7 @@ class _Transport:
         fail_replay: bool = False,
         fail_publish: bool = False,
     ) -> None:
+        """保存各故障开关并初始化发布记录列表。"""
         self.latest = latest
         self.rows = rows or []
         self.fail_latest = fail_latest
@@ -58,25 +63,31 @@ class _Transport:
         self.published: list[tuple] = []
 
     def latest_seq(self, key: str) -> int:
+        """返回预置最新序号；故障开关开启时抛异常。"""
         if self.fail_latest:
             raise RuntimeError("redis down")
         return self.latest
 
     def replay(self, key: str, after: int):
+        """返回序号大于 after 的缓冲事件；故障开关开启时抛异常。"""
         if self.fail_replay:
             raise RuntimeError("redis down")
         return [(seq, payload) for seq, payload in self.rows if seq > after]
 
     def publish(self, key: str, seq: int, payload: str) -> None:
+        """记录发布内容；故障开关开启时抛异常。"""
         self.published.append((key, seq, payload))
         if self.fail_publish:
             raise RuntimeError("publish failed")
 
 
 class _Runtime:
+    """运行时桩：可回放指定事件、抛出异常、模拟暂停与各接口故障。"""
+
     def __init__(
         self, *, error: bool = False, events=None, paused: bool = False
     ) -> None:
+        """保存故障/事件/暂停状态并初始化操控记录。"""
         self.error = error
         self.events = events
         self.paused = paused
@@ -84,6 +95,7 @@ class _Runtime:
         self.steered: list[tuple] = []
 
     async def run(self, prompt: str, *, thread_id: str):
+        """按预置事件回放；error 开关开启时抛出。"""
         if self.error:
             raise RuntimeError("boom")
         for event in self.events or [
@@ -93,36 +105,44 @@ class _Runtime:
             yield event
 
     def is_paused(self, thread_id: str) -> bool:
+        """返回预置的暂停状态。"""
         return self.paused
 
     def steer(self, thread_id: str, action: str, **kwargs) -> None:
+        """记录操控请求；steer 故障开关开启时抛出。"""
         self.steered.append((thread_id, action, kwargs))
         if self.fail == "steer":
             raise RuntimeError("steer failed")
 
     async def resume_steering(self, thread_id: str):
+        """清除暂停状态并产出一帧恢复完成事件。"""
         self.paused = False
         yield RunFinished(thread_id=thread_id, answer="resumed")
 
     async def pending_approvals(self, thread_id: str):
+        """返回空的待审批列表；approvals 故障开关开启时抛出。"""
         if self.fail == "approvals":
             raise RuntimeError("approval store down")
         return []
 
     async def history(self, thread_id: str, *, limit=None, offset=0):
+        """返回一条样例历史；history 故障开关开启时抛出。"""
         if self.fail == "history":
             raise RuntimeError("history down")
         return [SimpleNamespace(role="user", text="hi")]
 
     async def compact_thread(self, thread_id: str, *, keep_recent: int = 6):
+        """返回线程 id 与保留条数拼成的占位结果。"""
         return f"{thread_id}:{keep_recent}"
 
     async def aclose(self) -> None:
+        """关闭运行时；error 开关开启时抛出。"""
         if self.error:
             raise RuntimeError("close failed")
 
 
 def _app(tmp_path, monkeypatch, transport: _Transport, runtime: _Runtime):
+    """用注入的传输与运行时工厂构建 agent 应用。"""
     monkeypatch.setattr(
         agent_server, "build_event_transport", lambda settings: transport
     )
@@ -136,6 +156,7 @@ def _app(tmp_path, monkeypatch, transport: _Transport, runtime: _Runtime):
 def test_transport_sse_replays_and_stops_on_terminal(
     tmp_path, monkeypatch
 ) -> None:
+    """从传输重放已缓冲事件，带 id 前缀；遇到终止事件后关闭流。"""
     payload = RunFinished(thread_id="t1", answer="done").model_dump_json()
     transport = _Transport(latest=3, rows=[(3, payload)])
     client = TestClient(_app(tmp_path, monkeypatch, transport, _Runtime()))
@@ -150,6 +171,7 @@ def test_transport_sse_replays_and_stops_on_terminal(
 def test_transport_sse_replay_failure_ends_stream(
     tmp_path, monkeypatch
 ) -> None:
+    """重放阶段出错时安静结束流，不向客户端抛异常。"""
     transport = _Transport(latest=2, fail_replay=True)
     client = TestClient(_app(tmp_path, monkeypatch, transport, _Runtime()))
 
@@ -161,6 +183,7 @@ def test_transport_sse_replay_failure_ends_stream(
 def test_stream_without_transport_returns_503(
     tmp_path, monkeypatch
 ) -> None:
+    """共享传输不可用时流接口返回 503，提示需要多实例事件通道。"""
     transport = _Transport(fail_latest=True)
     client = TestClient(_app(tmp_path, monkeypatch, transport, _Runtime()))
 
@@ -171,6 +194,7 @@ def test_stream_without_transport_returns_503(
 def test_stream_uses_transport_when_it_is_ahead(
     tmp_path, monkeypatch
 ) -> None:
+    """本地缓冲落后于传输时，优先从传输重放更新的序号。"""
     transport = _Transport(latest=0)
     client = TestClient(_app(tmp_path, monkeypatch, transport, _Runtime()))
 
@@ -191,6 +215,7 @@ def test_stream_uses_transport_when_it_is_ahead(
 
 
 def test_events_after_scans_only_the_tail() -> None:
+    """`_events_after` 从尾部倒查，只返回序号大于 after 的事件。"""
     events = deque(
         (seq, RunStarted(thread_id="t1")) for seq in range(1, 5001)
     )
@@ -210,6 +235,7 @@ def test_events_after_scans_only_the_tail() -> None:
 def test_buffer_limits_and_publish_failure_do_not_break_run(
     tmp_path, monkeypatch
 ) -> None:
+    """缓冲裁剪与发布失败都只影响事件留存，不打断本次运行。"""
     monkeypatch.setattr(agent_server, "_STREAM_BUFFER_MAX_EVENTS", 1)
     monkeypatch.setattr(agent_server, "_STREAM_BUFFER_MAX_CHARS", 1)
     transport = _Transport(fail_publish=True)
@@ -233,6 +259,7 @@ def test_buffer_limits_and_publish_failure_do_not_break_run(
 
 
 def test_runtime_error_becomes_run_failed(tmp_path, monkeypatch) -> None:
+    """运行中异常被消费端转成 run_failed 事件，不向上抛出。"""
     transport = _Transport()
     client = TestClient(
         _app(tmp_path, monkeypatch, transport, _Runtime(error=True))
@@ -251,6 +278,7 @@ def test_runtime_error_becomes_run_failed(tmp_path, monkeypatch) -> None:
 
 
 def test_relative_workspace_is_rejected(tmp_path, monkeypatch) -> None:
+    """上下文里的工作区必须是绝对路径，相对路径返回 400。"""
     transport = _Transport()
     client = TestClient(_app(tmp_path, monkeypatch, transport, _Runtime()))
 
@@ -264,6 +292,7 @@ def test_relative_workspace_is_rejected(tmp_path, monkeypatch) -> None:
 
 
 def test_stream_returns_204_when_caught_up(tmp_path, monkeypatch) -> None:
+    """没有新事件可重放（游标已追平）时返回 204。"""
     transport = _Transport(latest=0)
     client = TestClient(_app(tmp_path, monkeypatch, transport, _Runtime()))
 
@@ -281,6 +310,7 @@ def test_stream_returns_204_when_caught_up(tmp_path, monkeypatch) -> None:
 
 
 def test_invalid_last_event_id_is_ignored(tmp_path, monkeypatch) -> None:
+    """非数字的 Last-Event-ID 被忽略，不导致错误，退回 after 参数。"""
     transport = _Transport(latest=0)
     client = TestClient(_app(tmp_path, monkeypatch, transport, _Runtime()))
     client.post(
@@ -295,6 +325,7 @@ def test_invalid_last_event_id_is_ignored(tmp_path, monkeypatch) -> None:
 
 
 def test_resume_steering_requires_pause(tmp_path, monkeypatch) -> None:
+    """未暂停时恢复返回 409；暂停后恢复并返回事件流。"""
     runtime = _Runtime(paused=False)
     client = TestClient(
         _app(tmp_path, monkeypatch, _Transport(), runtime)
@@ -314,6 +345,7 @@ def test_resume_steering_requires_pause(tmp_path, monkeypatch) -> None:
 
 
 def test_approvals_history_and_compact(tmp_path, monkeypatch) -> None:
+    """审批/历史/压缩接口正常返回；底层依赖故障时返回 503。"""
     runtime = _Runtime()
     client = TestClient(
         _app(tmp_path, monkeypatch, _Transport(), runtime)
@@ -337,6 +369,7 @@ def test_approvals_history_and_compact(tmp_path, monkeypatch) -> None:
 
 
 def test_cancel_all_and_shutdown(tmp_path, monkeypatch) -> None:
+    """cancel_all 遍历挂起 run 并下发 cancel；shutdown 触发关闭回调。"""
     runtime = _Runtime(
         events=[ApprovalRequested(request_id="r1", tool="shell_exec")]
     )
@@ -364,6 +397,7 @@ def test_cancel_all_and_shutdown(tmp_path, monkeypatch) -> None:
 
 
 def test_steer_unknown_thread_returns_404(tmp_path, monkeypatch) -> None:
+    """对不存在的 thread 下 steering 命令返回 404。"""
     client = TestClient(
         _app(tmp_path, monkeypatch, _Transport(), _Runtime())
     )

@@ -11,18 +11,22 @@ from ubismart.memory.sessions import SessionIndex, format_table_rows
 
 
 def _write(logger: AuditLogger, **fields) -> None:
+    """补默认时间戳后写入一条审计记录。"""
     logger.write(AuditRecord(ts=fields.pop("ts", now_iso()), **fields))
 
 
 def test_empty_directory(tmp_path) -> None:
+    """空目录返回空会话列表。"""
     assert SessionIndex(tmp_path).list() == []
 
 
 def test_missing_directory(tmp_path) -> None:
+    """目录不存在时返回空而非报错。"""
     assert SessionIndex(tmp_path / "nope").list() == []
 
 
 def test_groups_by_thread(tmp_path) -> None:
+    """按 thread_id 归并会话。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_START, thread_id="a", detail="第一个会话的提问")
     _write(logger, kind=TOOL_CALL, thread_id="a", tool="shell_exec")
@@ -53,6 +57,7 @@ def test_title_comes_from_earliest_prompt(tmp_path) -> None:
 
 
 def test_counts_tool_calls_and_plans(tmp_path) -> None:
+    """统计工具调用数、计划数与提问数。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_START, thread_id="a", detail="干活")
     _write(logger, kind=PLAN, thread_id="a", steps=["一步"])
@@ -67,6 +72,7 @@ def test_counts_tool_calls_and_plans(tmp_path) -> None:
 
 
 def test_sorted_by_recent_activity(tmp_path) -> None:
+    """会话按最近活动时间倒序。"""
     logger = AuditLogger(tmp_path)
     _write(
         logger, kind=RUN_START, thread_id="old", detail="旧的", ts="2026-10-01T10:00:00+00:00"
@@ -84,6 +90,7 @@ def test_sorted_by_recent_activity(tmp_path) -> None:
 
 
 def test_limit(tmp_path) -> None:
+    """limit 截断返回条数。"""
     logger = AuditLogger(tmp_path)
     for i in range(5):
         _write(logger, kind=RUN_START, thread_id=f"t{i}", detail=f"问题 {i}",
@@ -102,24 +109,28 @@ def test_records_without_thread_id_are_skipped(tmp_path) -> None:
 
 
 def test_workspace_is_captured(tmp_path) -> None:
+    """会话记录工作区路径。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_START, thread_id="a", detail="x", workspace="/mnt/d/proj")
     assert SessionIndex(tmp_path).get("a").workspace == "/mnt/d/proj"
 
 
 def test_title_falls_back_to_run_end(tmp_path) -> None:
+    """无提问时标题回退到 run_end 文本。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_END, thread_id="a", detail="最终答复内容")
     assert SessionIndex(tmp_path).get("a").title == "最终答复内容"
 
 
 def test_title_is_normalized_to_one_line(tmp_path) -> None:
+    """多行标题被压成单行。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_START, thread_id="a", detail="多行\n\n提问   带空格")
     assert SessionIndex(tmp_path).get("a").title == "多行 提问 带空格"
 
 
 def test_title_is_truncated(tmp_path) -> None:
+    """过长标题被截断到上限。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_START, thread_id="a", detail="x" * 500)
     assert len(SessionIndex(tmp_path).get("a").title) <= 80
@@ -151,6 +162,7 @@ def test_lookback_is_counted_in_days_not_files(tmp_path) -> None:
 
 
 def test_lookback_days_excludes_older_sessions(tmp_path) -> None:
+    """回溯天数外更早的会话被排除。"""
     for piece in ("", ".1"):
         _piece(tmp_path / f"2026-09-01{piece}.jsonl", "old", "2026-09-01T10:00:00+00:00")
     _piece(tmp_path / "2026-09-02.jsonl", "new", "2026-09-02T10:00:00+00:00")
@@ -170,6 +182,7 @@ def test_pieces_of_one_day_are_all_scanned(tmp_path) -> None:
 
 
 def test_corrupt_lines_do_not_break_listing(tmp_path) -> None:
+    """坏行不影响其他会话列出。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_START, thread_id="a", detail="正常")
     with logger.path.open("a", encoding="utf-8") as handle:
@@ -180,6 +193,7 @@ def test_corrupt_lines_do_not_break_listing(tmp_path) -> None:
 
 
 def test_format_table_rows(tmp_path) -> None:
+    """表格行按 thread/提问数/工具数/标题排列。"""
     logger = AuditLogger(tmp_path)
     _write(logger, kind=RUN_START, thread_id="a", detail="干点活")
     _write(logger, kind=TOOL_CALL, thread_id="a", tool="shell_exec")

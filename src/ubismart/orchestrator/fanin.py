@@ -109,6 +109,7 @@ def _latest_results(
     results: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     # 同一任务可能重试多次：fan-in 只看最后一次尝试。
+    """按 task_id 取每个任务最后一次尝试的结果。"""
     latest: dict[str, dict[str, Any]] = {}
     for result in results:
         task_id = str(result.get("task_id", ""))
@@ -121,6 +122,7 @@ def _latest_results(
 
 
 def _merged_count(latest: dict[str, dict[str, Any]]) -> int:
+    """统计已成功合并的实现类任务数。"""
     return sum(
         1
         for result in latest.values()
@@ -131,6 +133,7 @@ def _merged_count(latest: dict[str, dict[str, Any]]) -> int:
 def _file_overlaps(
     latest: dict[str, dict[str, Any]],
 ) -> dict[str, list[str]]:
+    """找出被多个任务同时触碰的文件，供主 agent 注意潜在冲突。"""
     file_tasks: dict[str, list[str]] = {}
     for result in latest.values():
         for path in result.get("files") or []:
@@ -147,6 +150,7 @@ def _file_overlaps(
 def _unfinished_tasks(
     tasks: list[dict[str, Any]], status: dict[str, str]
 ) -> list[str]:
+    """仍处于 pending/blocked/cancelled 的任务 id（未被真正执行）。"""
     return [
         task["id"]
         for task in tasks
@@ -156,6 +160,7 @@ def _unfinished_tasks(
 
 
 def _artifact_key(result: dict[str, Any]) -> tuple[str, int]:
+    """返回 (task_id, attempt) 作为产物索引键。"""
     return (
         str(result.get("task_id", "")),
         max(1, int(result.get("attempt", 1) or 1)),
@@ -171,6 +176,7 @@ def _save_artifacts(
     config: RunnableConfig,
     ordered: list[dict[str, Any]],
 ) -> tuple[str, dict[tuple[str, int], str], list[dict[str, Any]]]:
+    """批量落盘 worker 结果，返回 run_id、`(task,attempt)→路径` 映射与卡片项。"""
     # 先落 artifact，再拼文本：文本里的「完整结果」路径必须指向已经存在
     # 的文件。落盘失败只影响可追溯性，不影响本次汇总。
     artifact_by_key: dict[tuple[str, int], str] = {}
@@ -202,6 +208,7 @@ def _save_artifacts(
 
 
 def _merge_note(result: dict[str, Any]) -> str:
+    """生成实现任务的合并状态说明。"""
     if result.get("role") != "implement":
         return ""
     if result.get("merged"):
@@ -214,6 +221,7 @@ def _merge_note(result: dict[str, Any]) -> str:
 
 
 def _render_sources(sources: list[Any]) -> str:
+    """把来源引用渲染为 path#anchor 列表。"""
     rendered = []
     for source in sources[:8]:
         if not isinstance(source, dict):
@@ -251,6 +259,7 @@ def _render_block(
     artifact_by_key: dict[tuple[str, int], str],
     per_task: int,
 ) -> str:
+    """渲染单个任务在汇总上下文中的文本块。"""
     task_id = result.get("task_id", "?")
     role = result.get("role", "")
     state_text = result.get("status", "")
@@ -301,6 +310,7 @@ def _build_head(
     artifact_items: list[dict[str, Any]],
     contract_note: str = "",
 ) -> list[str]:
+    """构造汇总上下文开头的说明与统计。"""
     head = [
         "[编排器汇总]\n"
         "注意：标“已验证”的条目有宿主校验过的引用/合并/验证结果；"
@@ -334,6 +344,10 @@ def _build_head(
 def _status_counts(
     status: dict[str, str],
 ) -> tuple[int, int, int, int]:
+    """返回 (success, partial, cancelled, failed/blocked/cancelled) 计数。
+
+    注意 `failed` 是失败/阻塞/取消的合计，取消又单列，避免两处口径不一。
+    """
     completed = sum(1 for value in status.values() if value == "success")
     partial = sum(1 for value in status.values() if value == "partial")
     cancelled_count = sum(
@@ -347,6 +361,7 @@ def _status_counts(
 
 
 def _budget_note(state: AgentState) -> str:
+    """摘要行里的 token 用量后缀；未设上限时为空串。"""
     budget_note = ""
     token_limit = int(state.get("token_budget_limit") or 0)
     token_spent = int(state.get("token_budget_spent") or 0)
@@ -360,6 +375,7 @@ def _budget_note(state: AgentState) -> str:
 def _token_budget(
     state: AgentState, token_limit: int, token_spent: int
 ) -> dict[str, Any]:
+    """结构化 handoff 里的 token 预算块；未设上限时返回空字典。"""
     if token_limit <= 0:
         return {}
     return {
@@ -386,6 +402,11 @@ def _build_handoff(
     token_spent: int,
     state: AgentState,
 ) -> dict[str, Any]:
+    """组装 `orchestration_handoff`：不随文本预算截断的结构化交接契约。
+
+    保留每个任务的稳定字段、契约/评审/预估/控制检查点/预算与计数；主
+    agent 能据此映射回计划或按 artifact 路径回读完整细节。
+    """
     return {
         "run_id": run_id,
         "tasks": [
@@ -427,9 +448,17 @@ def make_synthesize_node(
     root: str = "",
     artifacts: bool = False,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """构造确定性 fan-in 节点（不做 LLM 压缩）。
+
+    收尾工作：标记依赖 blocked 的 pending 任务、按最后 attempt 汇总、
+    落 artifact、拼出有预算上限的 `worker_context`/`worker_brief` 与结构化
+    `orchestration_handoff`。返回的状态更新由 LangGraph 合并回 `AgentState`。
+    """
+
     async def synthesize(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """汇总 worker 结果、冲突、未完成项与证据，返回状态更新与编排上下文。"""
         tasks = state.get("tasks") or []
         status = mark_blocked(tasks, state.get("task_status") or {})
         results = state.get("worker_results") or []
@@ -577,6 +606,7 @@ def make_fan_in_node(
     async def fan_in(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """在汇总上下文超限或失败时可选调用 LLM 压缩，返回可能被压缩的状态更新。"""
         result = await synthesize(state, config)
         context = str(result.get("worker_context") or "")
         limit = max(int(settings.orchestrator_context_chars), 500)

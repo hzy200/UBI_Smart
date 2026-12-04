@@ -104,6 +104,7 @@ RESTORE_DESCRIPTION = """\
 """
 
 
+# 工具名常量也被 delegate/worker 白名单引用，改名要同步白名单与契约。
 def build_file_tools(
     settings: Settings,
     sandbox: WslSandbox | None = None,
@@ -116,6 +117,17 @@ def build_file_tools(
     snapshots: Any | None = None,
     root: str | None = None,
 ) -> list[BaseTool]:
+    """构造文件工具集合（读/列目录恒有；写类工具仅在 `allow_write` 时暴露）。
+
+    参数：
+    - `sandbox` / `root` / `fs`：决定文件系统后端；host 模式可注入 HostFs。
+    - `snapshots`：留底存储；写前留底是“可回滚”红线。
+    - `write_scope`：并发写 worker 的路径白名单，I/O 前强制校验。
+    - `file_access`：统一读写抽象，默认基于 `fs` 的 `SandboxFileAccess`。
+
+    本层只做路径守卫、留底与结构化产物，**不做安全等级判定**；放行与否由
+    approval_gate 决定。任何写路径都先词法归一化，敏感/越界路径直接拒。
+    """
     if root is None:
         if sandbox is None:
             raise ValueError("build_file_tools 需要 sandbox 或 root")
@@ -136,6 +148,7 @@ def build_file_tools(
     access: FileAccess = file_access or SandboxFileAccess(fs, root)
 
     def _display(target: str) -> str:
+        """把绝对路径转成示人的工作区相对路径；失败时退回原值。"""
         try:
             return access.relative_to_root(target)
         except Exception:  # noqa: BLE001 - 展示失败不影响操作
@@ -178,6 +191,7 @@ def build_file_tools(
         return ""
 
     def _reject(path: str, action: str, message: str) -> str:
+        """被路径守卫/写保护拒绝：文件未被触碰，产物标 `rejected`。"""
         artifact = FileArtifact(path=path, action=action, ok=False, rejected=True)
         return pack(message, artifact)
 
@@ -188,12 +202,14 @@ def build_file_tools(
         *,
         partial: bool = False,
     ) -> str:
+        """普通失败（非拒绝）；`partial=True` 表示可能已留下部分改动。"""
         artifact = FileArtifact(
             path=path, action=action, ok=False, partial=partial
         )
         return pack(message, artifact)
 
     def _scope_allows_rel(relpath: str) -> bool:
+        """相对路径是否落在 `write_scope` 内；空白名单表示不限制。"""
         if not write_scope_norm:
             return True
         rel = relpath.replace("\\", "/").lstrip("/")
@@ -203,9 +219,11 @@ def build_file_tools(
         )
 
     def _scope_allows(target: str) -> bool:
+        """绝对路径版本：先换算相对路径再判 `write_scope`。"""
         return _scope_allows_rel(_relpath(target, root))
 
     def _protected_reason(target: str) -> str | None:
+        """命中写保护（如凭据/敏感配置文件）时返回原因，否则 None。"""
         return protected_write_reason(
             _relpath(target, root), settings.write_deny_globs
         )
@@ -215,6 +233,12 @@ def build_file_tools(
     # ------------------------------------------------------------------
 
     def _read(path: str, reason: str, offset: int | None = None, limit: int | None = None) -> str:
+        """读取文本文件的窗口，返回带行号内容。
+
+        安全边界：先词法归一化，再对路径与 realpath **各查一次**读保护；
+        realpath 解析失败时 fail-closed，避免符号链接/悬空链接绕过。
+        内容进上下文前逐行 `redact_secrets`，但 `file_edit` 仍按真实文件匹配。
+        """
         # 词法归一化零 I/O。紧接着的 read_text 会完成 realpath 校验，
         # 再单独 resolve 一次等于为同一次读付两次 wsl.exe 进程启动。
         try:
@@ -308,6 +332,11 @@ def build_file_tools(
     # ------------------------------------------------------------------
 
     def _write(path: str, content: str, reason: str) -> str:
+        """整体写入文件：越界/受保护/陈旧/语法坏都在落盘前拒绝。
+
+        顺序是有意的：词法路径 → write_scope → 写保护 → 读取旧内容 →
+        陈旧比较 → 语法预校验 → 一次调用完成留底+原子写入。
+        """
         # 词法校验零 I/O：越界写在读任何东西之前就拒掉。
         try:
             target = fs.lexical(path)
@@ -404,6 +433,11 @@ def build_file_tools(
         reason: str,
         replace_all: bool = False,
     ) -> str:
+        """精确字符串替换；old_string 0 次或多于 1 次都拒绝并说明原因。
+
+        与 `_write` 共用同样的守卫顺序；编辑结果与原文都做语法预校验，
+        且仅在原文件本来合法时才因语法错误拒绝（允许模型分步修复坏文件）。
+        """
         # 空 old_string 会命中 `str.replace("", x)` 的逐字符插入语义
         # （`"ab".count("") == 3`，能让唯一性检查失效），必须在这里挡下。
         # schema 上的 min_length=1 是第一道，这里是直接调用时的兜底。
@@ -523,6 +557,7 @@ def build_file_tools(
         states: dict[str, dict[str, Any]] = {}
 
         def failure(message: str, *, partial: bool = False) -> str:
+            """构造编辑失败的工具返回与调用产物，可标记部分完成。"""
             return pack(
                 message,
                 CallArtifact(
@@ -683,6 +718,11 @@ def build_file_tools(
     def _restore(
         reason: str, path: str | None = None, snapshot_id: str | None = None
     ) -> str:
+        """把文件回滚到某个快照；回滚前先给当前内容留底，因此可再回滚。
+
+        选择顺序：`snapshot_id`（可配合 path 过滤）> path 最近留底 > 全局最近一次。
+        回滚仍受 `write_scope` 约束；新建文件的留底是 `.absent`，还原即删除。
+        """
         entry = None
         if snapshot_id:
             wanted = None
@@ -755,6 +795,11 @@ def build_file_tools(
         overwrite: bool,
         move: bool,
     ) -> str:
+        """移动或复制普通文件；源/目标都需在 write_scope 且非受保护路径。
+
+        两文件都做陈旧检查。移动先写目标再删源；删源失败会尝试回滚目标，
+        回滚失败时产物标 `partial`，调用方必须当作可能脏。
+        """
         action = "move" if move else "copy"
         try:
             src = fs.lexical(source)
@@ -877,6 +922,7 @@ def build_file_tools(
         return pack(f"{text}\n{diff}" if diff else text, artifact)
 
     def _delete(path: str, reason: str) -> str:
+        """删除普通文件；删除前留底，失败/陈旧/越界都不触碰文件。"""
         try:
             target = fs.lexical(path)
         except SandboxPathError as exc:
@@ -926,6 +972,7 @@ def build_file_tools(
         return pack(text, artifact)
 
     def _mkdir(path: str, reason: str) -> str:
+        """创建目录（含父目录）；越界或受保护路径不创建。"""
         try:
             target = fs.lexical(path)
         except SandboxPathError as exc:
@@ -958,6 +1005,7 @@ def build_file_tools(
         limit: int = 200,
         reason: str = "",
     ) -> str:
+        """按深度/条目上限列出目录（类型 + 相对路径），不跟随越界路径。"""
         try:
             target = access.lexical(path)
         except SandboxPathError as exc:

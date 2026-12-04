@@ -18,6 +18,10 @@ STATIC = ROOT / "src" / "ubismart" / "web" / "static"
 
 
 def main() -> int:
+    """用 PyInstaller 打 onedir 桌面产物，并合并 WSL rootfs 与控制面。
+
+    缺 PyInstaller 返回 2；打包失败返回其退出码；成功返回 0。
+    """
     try:
         import PyInstaller.__main__
     except ImportError:

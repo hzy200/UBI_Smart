@@ -1,4 +1,8 @@
-"""Phase 1 只读能力：grant/ZX 之后才执行。"""
+"""Phase 1 只读能力：grant/ZX 之后才执行。
+
+验证先过 grant 校验、再受 ZX（绝对禁止根）约束；未实现的写/执行 op 与
+install 的 fail-closed 行为，以及路径越界、敏感环境变量过滤等边界。
+"""
 
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ from ubismart.host_broker.toolchain import ToolchainRef, ToolchainRegistry
 
 
 def _ops(tmp_path, *, deny=(), sensitive=()):
+    """搭建带策略/授权/工具链的只读 ops，并注册一个工作区根。"""
     root = tmp_path / "project"
     root.mkdir()
     policy = HostPolicy(
@@ -43,6 +48,7 @@ def _ops(tmp_path, *, deny=(), sensitive=()):
 
 
 def _frame(kind, grant_id="", payload=None):
+    """构造指向 ws-1 的请求帧，可带授权与载荷。"""
     return make_request(
         kind,
         op_id="op-1",
@@ -53,6 +59,7 @@ def _frame(kind, grant_id="", payload=None):
 
 
 def test_read_requires_grant_then_succeeds(tmp_path) -> None:
+    """无 grant 时读被拒（GRANT_REQUIRED）；签发 read grant 后同一读成功。"""
     ops, grants, root = _ops(tmp_path)
     (root / "a.py").write_text("print('x')\n", encoding="utf-8")
 
@@ -77,6 +84,7 @@ def test_read_requires_grant_then_succeeds(tmp_path) -> None:
 def test_unknown_write_exec_and_install_are_manual_or_denied(
     tmp_path,
 ) -> None:
+    """写/执行在 Phase 1 尚未启用（fail closed）；install 只回人工指令、绝不执行。"""
     ops, grants, root = _ops(tmp_path)
     (root / "a.py").write_text("x", encoding="utf-8")
     grant = grants.issue(
@@ -153,6 +161,7 @@ def test_unknown_write_exec_and_install_are_manual_or_denied(
 
 
 def test_zx_wins_over_grant(tmp_path) -> None:
+    """ZX 优先于 grant：即便签发了读授权，落在禁止根下仍报 DENIED_ZX。"""
     ops, grants, root = _ops(tmp_path, deny=[tmp_path / "project"])
     grant = grants.issue(scope=[str(root)], verbs=["read"])
     with pytest.raises(BrokerOpError) as exc:
@@ -169,6 +178,7 @@ def test_zx_wins_over_grant(tmp_path) -> None:
 
 
 def test_list_stat_toolchains_and_env(tmp_path, monkeypatch) -> None:
+    """目录列举、stat、工具链查询正常；敏感环境变量（API Key）被过滤不返回。"""
     ops, grants, root = _ops(tmp_path)
     (root / "a.py").write_text("x", encoding="utf-8")
     (root / "sub").mkdir()
@@ -209,7 +219,10 @@ def test_list_stat_toolchains_and_env(tmp_path, monkeypatch) -> None:
 
 
 class FakeRegistrar:
+    """本地工作区注册器桩，返回固定的 workspace_id 与句柄。"""
+
     async def register(self):
+        """返回固定的新工作区 id 与根句柄，模拟本地注册器。"""
         return {
             "workspace_id": "ws-new",
             "root_handle": "h-new",
@@ -219,6 +232,7 @@ class FakeRegistrar:
 
 
 def test_workspace_register_uses_local_registrar(tmp_path) -> None:
+    """注册请求委托给本地注册器，返回其生成的 workspace_id 与 root_handle。"""
     ops, grants, root = _ops(tmp_path)
     ops.workspace_registrar = FakeRegistrar()
     response = asyncio.run(
@@ -229,6 +243,7 @@ def test_workspace_register_uses_local_registrar(tmp_path) -> None:
 
 
 def test_unknown_workspace_and_op(tmp_path) -> None:
+    """未知 workspace 与未实现的 op 都抛 BrokerOpError。"""
     ops, _, _ = _ops(tmp_path)
     frame = make_request(
         "host.read_text",

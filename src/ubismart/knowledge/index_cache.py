@@ -34,6 +34,7 @@ DEFAULT_TTL_DAYS = 30
 def _collect_records(
     files_dir: Path,
 ) -> list[tuple[Path, float, int]] | None:
+    """列出缓存文件及其 (路径, mtime, 字节数)；目录不可读时返回 None。"""
     try:
         paths = list(files_dir.glob("*.json"))
     except OSError:
@@ -54,6 +55,7 @@ def _remove_expired(
     now: float,
     ttl_seconds: int,
 ) -> tuple[int, list[tuple[Path, float, int]]]:
+    """按 TTL 删除过期文件，返回 (删除数, 保留记录)；删除失败保留待下次。"""
     removed = 0
     kept: list[tuple[Path, float, int]] = []
     for path, mtime, size in records:
@@ -71,6 +73,7 @@ def _remove_expired(
 def _trim_entries(
     kept: list[tuple[Path, float, int]], max_entries: int
 ) -> tuple[int, list[tuple[Path, float, int]]]:
+    """按条目数上限删除最旧（mtime 最小）的文件。"""
     kept = sorted(kept, key=lambda item: item[1])
     removed = 0
     if max_entries > 0 and len(kept) > max_entries:
@@ -88,6 +91,7 @@ def _trim_entries(
 def _trim_bytes(
     kept: list[tuple[Path, float, int]], max_bytes: int
 ) -> tuple[int, int]:
+    """按总字节上限从最旧开始删除，返回 (删除数, 剩余字节)。"""
     removed = 0
     total = sum(size for _path, _mtime, size in kept)
     if max_bytes > 0 and total > max_bytes:
@@ -103,6 +107,13 @@ def _trim_bytes(
 
 
 class IndexCache:
+    """内容寻址的 Python 索引缓存（只存解析结果，不存源码正文）。
+
+    每个文件哈希对应一个 `<hash>.json`；`put_file` 用缓存锁保证并发写不会
+    互相覆盖，`prune` 按 TTL / 条目数 / 字节数淘汰。并发退化只导致重新解析，
+    不会损坏内容。
+    """
+
     def __init__(
         self,
         directory: str | Path | None = None,
@@ -113,6 +124,7 @@ class IndexCache:
         lock_timeout: float = 5.0,
         lock_stale_after: float = 60.0,
     ) -> None:
+        """解析缓存目录与淘汰上限，准备目录布局。"""
         base = (
             Path(directory).expanduser()
             if directory
@@ -129,6 +141,7 @@ class IndexCache:
 
     @classmethod
     def from_settings(cls, settings: Any, root: str = "") -> IndexCache:
+        """从配置构造缓存；`root` 保留为兼容签名（当前未使用）。"""
         raw = str(
             getattr(settings, "arch_index_cache_dir", "") or ""
         ).strip()
@@ -163,6 +176,7 @@ class IndexCache:
         )
 
     def _path(self, content_hash: str) -> Path:
+        """把哈希消毒成安全文件名（去除路径分隔符并限长）。"""
         safe = "".join(
             char
             for char in str(content_hash)
@@ -171,6 +185,7 @@ class IndexCache:
         return self.files_dir / f"{safe}.json"
 
     def get_file(self, content_hash: str) -> dict[str, Any] | None:
+        """读取缓存条目；缺文件、损坏、版本或哈希不符一律返回 None。"""
         path = self._path(content_hash)
         try:
             raw = path.read_text(encoding="utf-8")
@@ -190,11 +205,17 @@ class IndexCache:
         return entry if isinstance(entry, dict) else None
 
     def _lock_path(self, content_hash: str) -> Path:
+        """返回某内容哈希对应的写锁路径。"""
         return self._path(content_hash).with_suffix(".lock")
 
     def put_file(
         self, content_hash: str, entry: dict[str, Any]
     ) -> bool:
+        """持锁写入一条缓存；已存在同名内容或拿锁超时返回 False/True 视情况。
+
+        拿到锁后会重查：别的进程可能已写入同一内容，命中则直接成功。
+        每满 100 次写入触发一次 `prune`。
+        """
         try:
             with CacheLock(
                 self._lock_path(content_hash),
@@ -216,6 +237,7 @@ class IndexCache:
     def _write_unlocked(
         self, content_hash: str, entry: dict[str, Any]
     ) -> bool:
+        """无锁写入：临时文件 + `os.replace` 原子落盘，失败返回 False。"""
         path = self._path(content_hash)
         payload = {
             "version": _VERSION,
@@ -259,6 +281,7 @@ class IndexCache:
             return {"removed": 0, "kept": 0, "bytes": 0}
 
     def _prune_unlocked(self) -> dict[str, int]:
+        """无额外锁的淘汰实现，按 TTL/条目数/字节数删除。"""
         now = time.time()
         records = _collect_records(self.files_dir)
         if records is None:
@@ -298,6 +321,7 @@ def build_index_incremental(
         else:
             entry = dict(parse_python_source(normalized, source))
             entry["hash"] = digest
+            # 缓存按内容寻址，不存 path：文件改名但内容不变时仍可复用。
             cache.put_file(
                 digest,
                 {key: value for key, value in entry.items() if key != "path"},

@@ -11,10 +11,12 @@ pytestmark = pytest.mark.regression
 
 
 def _record(detail: str) -> AuditRecord:
+    """构造指定 detail 的最小审计记录，供哈希链用例写入。"""
     return AuditRecord(ts="2026-01-01T00:00:00+00:00", kind="tool_call", detail=detail)
 
 
 def test_chain_verifies_after_writes(tmp_path) -> None:
+    """连续写入后哈希链自洽，校验通过并报告记录条数。"""
     logger = AuditLogger(tmp_path)
     for index in range(5):
         logger.write(_record(f"r{index}"))
@@ -26,6 +28,7 @@ def test_chain_verifies_after_writes(tmp_path) -> None:
 
 
 def test_chain_verifies_across_rotation(tmp_path) -> None:
+    """日志轮转成多文件后，跨文件的哈希链仍然可校验。"""
     logger = AuditLogger(tmp_path, max_bytes=1)
     for index in range(4):
         logger.write(_record(f"r{index}"))
@@ -38,6 +41,7 @@ def test_chain_verifies_across_rotation(tmp_path) -> None:
 
 
 def test_tampering_is_detected(tmp_path) -> None:
+    """篡改中间某行内容会破坏哈希，校验必须报失败并给出提示。"""
     logger = AuditLogger(tmp_path)
     for index in range(4):
         logger.write(_record(f"r{index}"))
@@ -54,6 +58,7 @@ def test_tampering_is_detected(tmp_path) -> None:
 
 
 def test_legacy_prefix_is_skipped(tmp_path) -> None:
+    """没有哈希链字段的旧记录不参与校验，不能因此判整链失败。"""
     path = tmp_path / "2026-01-01.jsonl"
     legacy = AuditRecord(
         ts="2026-01-01T00:00:00+00:00", kind="run_start", detail="legacy"

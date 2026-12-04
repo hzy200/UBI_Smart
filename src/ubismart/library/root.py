@@ -19,6 +19,12 @@ def resolve_library_root(
     sandbox: Any,
     workspace: str = "",
 ) -> str:
+    """解析资料库根目录，拒绝落在当前工作区内的配置。
+
+    优先 `settings.library_root`；未配置时用沙箱家目录下的 `.agent-library`。
+    资料库按用户跨工作区保存，若根目录位于 `workspace` 内会退化成“每工作区
+    一份”，因此直接抛 `LibraryError`。返回归一化后的 POSIX 路径。
+    """
     configured = str(getattr(settings, "library_root", "") or "").strip()
     if configured:
         root = normalize_root(configured)
@@ -40,10 +46,11 @@ def ensure_library_root(
     sandbox: Any,
     workspace: str = "",
 ) -> str:
-    """解析并创建资料库根目录。
+    """解析并创建资料库根目录，返回根路径。
 
     `SandboxFs.mkdir` 只接受根内路径，无法创建根本身；这里用沙箱的宿主
     管理动作 `ensure_directory` 创建，再交给 `SandboxFs` 做后续校验。
+    创建失败包成 `LibraryError`，避免把底层 `SandboxFsError` 泄露到上层。
     """
     root = resolve_library_root(settings, sandbox, workspace)
     create = getattr(sandbox, "ensure_directory", None)

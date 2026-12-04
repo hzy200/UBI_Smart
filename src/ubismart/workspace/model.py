@@ -35,6 +35,11 @@ class WorkspaceRef:
     display_name: str = ""
 
     def __post_init__(self) -> None:
+        """规范化并校验字段（frozen 下用 object.__setattr__ 回写）。
+
+        `workspace_id` 必填；kind 经 `normalize_workspace_kind` 归一；`host`
+        工作区必须带非空 `root_handle`，且句柄只能是 URL-safe 不透明 ID。
+        """
         workspace_id = str(self.workspace_id or "").strip()
         if not workspace_id:
             raise ValueError("workspace_id 不能为空")
@@ -52,6 +57,7 @@ class WorkspaceRef:
         object.__setattr__(self, "display_name", str(self.display_name or ""))
 
     def to_dict(self) -> dict[str, Any]:
+        """导出跨层传递用字典；不含任何绝对路径。"""
         return {
             "workspace_id": self.workspace_id,
             "kind": self.kind,
@@ -61,6 +67,7 @@ class WorkspaceRef:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> WorkspaceRef:
+        """从字典重建；缺失字段按默认值处理，校验由 `__post_init__` 负责。"""
         return cls(
             workspace_id=str(payload.get("workspace_id") or ""),
             kind=normalize_workspace_kind(payload.get("kind")),

@@ -15,32 +15,42 @@ from ubismart.control.accounts import AccountError
 
 
 class _Store:
+    """ControlStore 的桩：只记录构造参数与是否被关闭，不连真实数据库。"""
+
     def __init__(self, url: str, *, auto_create: bool = False) -> None:
+        """记录构造参数并初始化关闭标记。"""
         self.url = url
         self.auto_create = auto_create
         self.engine = object()
         self.closed = False
 
     def close(self) -> None:
+        """标记 store 已关闭。"""
         self.closed = True
 
 
 class _Users:
+    """UserStore 的桩：记录 list/create 调用，默认返回空账号列表。"""
+
     def __init__(self, engine: object, *, tenant: str = "default") -> None:
+        """保存 engine 与租户并初始化调用记录。"""
         self.engine = engine
         self.tenant = tenant
         self.calls: list[tuple] = []
 
     def list(self, tenant: str | None = None) -> list[dict]:
+        """记录列表调用并返回空账号列表。"""
         self.calls.append(("list", tenant))
         return []
 
     def create(self, username, password, **kwargs):  # noqa: ANN001, ANN003
+        """记录创建调用并返回账号行。"""
         self.calls.append(("create", username, kwargs.get("tenant")))
         return {"username": username, "role": kwargs.get("role", "member")}
 
 
 def _settings(**overrides) -> Settings:
+    """构造指向临时控制库的配置，可覆盖字段。"""
     values = {
         "control_db_url": "sqlite:///control.db",
         "web_account_tenant": "acme",
@@ -50,19 +60,27 @@ def _settings(**overrides) -> Settings:
 
 
 def _patch(monkeypatch, *, existing: list[dict]) -> dict:
+    """替换 bootstrap 的 store 工厂，并记录创建出的实例。"""
     made: dict = {}
 
     class Store(_Store):
+        """记录被创建 store 实例的桩。"""
+
         def __init__(self, url, *, auto_create=False):  # noqa: ANN001
+            """登记实例供断言。"""
             super().__init__(url, auto_create=auto_create)
             made["store"] = self
 
     class Users(_Users):
+        """返回预设账号列表并记录创建调用的桩。"""
+
         def list(self, tenant=None):  # noqa: ANN001
+            """优先返回预设账号列表。"""
             super().list(tenant)
             return existing
 
         def create(self, username, password, **kwargs):  # noqa: ANN001, ANN003
+            """登记 users 实例后走真实创建逻辑。"""
             made["users"] = self
             return super().create(username, password, **kwargs)
 
@@ -72,6 +90,7 @@ def _patch(monkeypatch, *, existing: list[dict]) -> dict:
 
 
 def test_requires_a_control_db_url() -> None:
+    """缺少控制面 DB URL 时直接报错并提示对应环境变量，而不是静默建本地库。"""
     with pytest.raises(AccountError) as excinfo:
         bootstrap.create_first_admin(
             _settings(control_db_url=""), "alice", "hunter2hunter2"
@@ -93,6 +112,7 @@ def test_refuses_once_any_account_exists(monkeypatch) -> None:
 
 
 def test_creates_the_first_account(monkeypatch) -> None:
+    """租户下无账号时创建首账号，使用配置的租户名，并在结束时关闭 store。"""
     made = _patch(monkeypatch, existing=[])
 
     row = bootstrap.create_first_admin(

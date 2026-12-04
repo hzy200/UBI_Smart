@@ -32,16 +32,28 @@ class StreamEntry:
 
 
 def sse(event: Event) -> str:
-    """一条领域事件 → 一个 SSE 数据帧。事件本身就是 pydantic 模型，直接序列化。"""
+    """一条领域事件 → 一个 SSE 数据帧（无 id）。
+
+    事件本身就是 pydantic 模型，直接用 `model_dump_json()` 序列化，避免
+    A1 与 A2 之间出现第二套事件 schema。
+    """
     return f"data: {event.model_dump_json()}\n\n"
 
 
 def sse_with_id(event: Event, seq: int) -> str:
-    """缓冲模式帧：带事件序号，便于 `Last-Event-ID` 断线重放。"""
+    """缓冲模式帧：带同一 thread 内单调递增的 `id:`。
+
+    前端用该 id 作为 `Last-Event-ID`/`after` 游标补齐断线期间的事件。
+    """
     return f"id: {seq}\ndata: {event.model_dump_json()}\n\n"
 
 
 def is_suspended(event: Event) -> bool:
+    """判断事件是否表示“挂起收尾”（不发 RunFinished，等待 resume）。
+
+    两类：`ApprovalRequested`（等待人工审批）与 `SteeringApplied(pause)`
+    （用户暂停）。挂起时不应关闭共享 runtime，否则恢复会落在已关闭的 saver 上。
+    """
     return isinstance(event, ApprovalRequested) or (
         isinstance(event, SteeringApplied) and event.action == "pause"
     )

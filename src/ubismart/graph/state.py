@@ -13,6 +13,15 @@ from langgraph.graph.message import add_messages
 
 
 class AgentState(TypedDict, total=False):
+    """主图跨节点传递的状态。
+
+    只放**必须跨节点传递**的字段。每个字段的写入者/重置者见
+    `docs/ARCHITECTURE.md` 第 5 节与 `WORKFLOW.md §2.2` —— 重置漏了会让状态
+    跨步骤串味，重置过头又会把跨步需要的东西清掉（如 `review_watermark`）。
+    字段按主题分组：请求/运行态、计划与步进、验证与审查、场景/委派、
+    编排（Phase 3A）、steering（Phase 3D）。
+    """
+
     # 对话与工具调用轨迹，add_messages 负责追加与去重
     messages: Annotated[list[AnyMessage], add_messages]
     # 本轮用户请求的纯文本副本。独立子图不复制整段 messages，只读这一项；
@@ -38,8 +47,14 @@ class AgentState(TypedDict, total=False):
     # 本次运行中已被成功修改的文件。历史里对这些文件的读取结果可能已过期，
     # act 用它生成「请重新读取」提示；planner 在 run 开始时清空。
     stale_paths: list[str]
+    # 经 shell 修改、没有快照留底的文件（git status 检测）。review 用它
+    # 产生可见告警，但不把它当作源码写入的证明。
+    shell_mutated_paths: list[str]
     # 分层项目指令（AGENTS.md / CLAUDE.md）合并后的文本，run 开始时加载。
     project_instructions: str
+    # 管理员/内置技能的索引（名称 + 一行描述），run 开始时重算；
+    # 正文由 skill_read 工具按需读取。
+    skills_index: str
 
     # 计划与步进
     plan: list[str]
@@ -76,6 +91,12 @@ class AgentState(TypedDict, total=False):
     # （pytest/清缓存也会改工作区），不能拿它当“源码已改”的证据；收尾的
     # 零改动护栏只看 file_dirty。
     file_dirty: bool
+    # 是否通过文件内容工具改过**代码/配置文件**。写报告/文档只会置
+    # file_dirty，不会置 code_dirty；收尾的实现护栏用后者判断。
+    code_dirty: bool
+    # `ensure_write` 补实现步期间为真：tools 会拒绝写报告/文档等非代码文件，
+    # 避免“补一步”又被拿去写审计报告。code_dirty 变真后自动释放。
+    require_code_write: bool
     # 整轮是否曾规划过 implement 步。replan 可以删掉剩余实现步，但不能把
     # “任务本来需要写代码”这件事一起忘掉；收尾护栏用它判断是否补一次实现。
     write_expected: bool
@@ -131,6 +152,15 @@ class AgentState(TypedDict, total=False):
     # 整个运行最后一次真实执行过的验证结果。replan 会清空 `verification`，
     # 但收尾时必须知道「最近一次验证到底过没过」，否则会声称成功。
     last_verification: dict[str, Any]
+
+    # 本次运行的场景画像（RFC-0013；runtime 在 run() 时注入）。
+    # source: user | rule | fallback | invalid；P0 只用于观测与提示选择，
+    # 不改变工作流、预算或工具权限。
+    scenario: str
+    scenario_source: str
+    scenario_signals: list[str]
+    # 要注入系统提示的场景短提示；空串 = 不注入（general/低置信）。
+    scenario_prompt: str
 
     # 本次运行的仓库画像与委派策略（runtime 在 run() 时注入）。
     # repo_profile: {"file_count": int, "test_file_count": int}
@@ -188,6 +218,8 @@ class AgentState(TypedDict, total=False):
     # 最近一次 respond 的引用/无证据引用计数（respond 写入；runtime 每轮归零）。
     # 只用于指标与排查，不进入答复文本；与 context_trim 同属 per-run 语义。
     grounding_evidence: dict[str, int]
+    # 可选的语义核对结果（unsupported/note）；默认关闭，空字典表示没核对。
+    grounding_judge: dict[str, Any]
     # fan-in 的结构化产物索引；完整结果在 .agent/artifacts/ 下。
     worker_brief: str
     orchestration_artifacts: list[dict[str, Any]]

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +26,18 @@ from langchain_core.tools import BaseTool
 from ubismart.agents.explore import DelegateRunner, render_subagent_result
 from ubismart.execution.context import tool_execution_context
 from ubismart.graph.nodes.approve import tool_level
+from ubismart.graph.nodes.mutations import (
+    STALE_TOOLS,
+    mutates_workspace,
+    needs_journal,
+    parse_git_status_porcelain,
+    track_mutation,
+)
+from ubismart.graph.nodes.write_gate import (
+    CODE_WRITE_GATE_MESSAGE,
+    blocks_non_code_write,
+    is_code_path,
+)
 from ubismart.graph.plan import EXPLORE, current_step_kind
 from ubismart.graph.state import AgentState
 from ubismart.platform.blocking import run_blocking
@@ -44,11 +57,9 @@ from ubismart.tools.artifacts import (
     unpack,
 )
 from ubismart.tools.delegate import DELEGATE_EXPLORE
-from ubismart.tools.deps import DEPS_INSTALL
 from ubismart.tools.files import (
     COPY_TOOL_NAME,
     DELETE_TOOL_NAME,
-    EDIT_MANY_TOOL_NAME,
     EDIT_TOOL_NAME,
     LIST_TOOL_NAME,
     MKDIR_TOOL_NAME,
@@ -57,31 +68,11 @@ from ubismart.tools.files import (
     RESTORE_TOOL_NAME,
     WRITE_TOOL_NAME,
 )
-from ubismart.tools.git import GIT_ADD, GIT_COMMIT
-from ubismart.tools.host_exec import HOST_EXEC_TOOL_NAME
 from ubismart.tools.shell import SHELL_TOOL_NAME
-from ubismart.tools.testrun import RUN_TESTS_TOOL
 
 # 这些工具接受 cwd 参数；模型没显式给出时，用图状态里的当前工作目录补上，
 # 保证工具跟着会话走，而不是固定在构造时的默认值。
 CWD_INJECTED_TOOLS = frozenset({SHELL_TOOL_NAME})
-
-# 成功的这些调用会改变工作区，本步因此需要跑一次验证
-MUTATING_TOOLS = frozenset(
-    {
-        WRITE_TOOL_NAME,
-        EDIT_TOOL_NAME,
-        EDIT_MANY_TOOL_NAME,
-        RESTORE_TOOL_NAME,
-        MOVE_TOOL_NAME,
-        COPY_TOOL_NAME,
-        DELETE_TOOL_NAME,
-        MKDIR_TOOL_NAME,
-        GIT_ADD,
-        GIT_COMMIT,
-        DEPS_INSTALL,
-    }
-)
 
 # 允许实际执行的审批结果
 _EXECUTABLE = frozenset({AUTO, APPROVED})
@@ -102,58 +93,11 @@ _FILE_TOOLS = frozenset(
     }
 )
 
-# 只有这些文件工具会改变文件内容，需要把路径记进 stale_paths。
-# list/mkdir 不改变已有文件的读取结果，不需要让模型重读。
-_STALE_TOOLS = frozenset(
-    {
-        WRITE_TOOL_NAME,
-        EDIT_TOOL_NAME,
-        EDIT_MANY_TOOL_NAME,
-        RESTORE_TOOL_NAME,
-        MOVE_TOOL_NAME,
-        COPY_TOOL_NAME,
-        DELETE_TOOL_NAME,
-    }
-)
-
 _DENIED_TEXT = (
     "用户拒绝了这条命令，未执行任何操作。\n"
     "请换一种风险更低的方式达成同样的目的，或者直接向用户说明你需要什么授权。"
 )
 
-# 经 shell 的改动不会生成快照/FileChanged —— 提示模型改用受控的文件工具
-_SHELL_MUTATION_NOTE = (
-    "\n提示：这条命令改动了工作区，但**没有快照留底**，无法用 file_restore 回滚。"
-    "后续改动请改用 file_write / file_edit，才能被记录并可回滚。"
-)
-
-
-def _needs_journal(name: str, args: dict[str, Any]) -> bool:
-    """这次调用是否可能产生不可逆副作用。
-
-    只读工具不需要日志；写文件、git、依赖安装、测试执行（会跑工作区代码）
-    以及写入类 shell 命令需要，避免崩溃恢复时重复执行。
-    """
-    if name in {RUN_TESTS_TOOL, HOST_EXEC_TOOL_NAME}:
-        return True
-    if name in MUTATING_TOOLS:
-        return True
-    if name == SHELL_TOOL_NAME:
-        return tool_level(name, args) >= CommandLevel.LOW_WRITE
-    return False
-
-
-def _mutates_workspace(name: str, args: dict[str, Any]) -> bool:
-    """这次调用是否改动了工作区 —— 决定本步要不要跑验证。
-
-    只认工具名会漏掉经 shell 的修改（`sed -i` / `git add` / `mkdir`…）：
-    那些调用同样改了文件，却不会置 `dirty`，verify 就被跳过了。
-    """
-    if name in {HOST_EXEC_TOOL_NAME, *MUTATING_TOOLS}:
-        return True
-    if name == SHELL_TOOL_NAME:
-        return tool_level(name, args) >= CommandLevel.LOW_WRITE
-    return False
 _POLICY_DENIED_TEXT = (
     "该命令被会话策略拒绝，未执行任何操作。\n"
     "当前会话没有开放这个风险等级，请改用更低风险的方式。"
@@ -282,29 +226,14 @@ def _delegate_unavailable(
     )
 
 
-def _record_stale(
-    name: str,
-    args: dict[str, Any],
-    artifact: dict[str, Any],
-    stale_paths: list[str],
-) -> list[str]:
-    """把本次改动涉及的文件记进 stale_paths（只留最近 50 个）。"""
-    artifact_files = artifact.get("files")
-    if isinstance(artifact_files, list) and artifact_files:
-        changed_paths = [str(item) for item in artifact_files]
-    else:
-        changed_paths = [str(artifact.get("path") or args.get("path") or "")]
-    if name in {MOVE_TOOL_NAME, COPY_TOOL_NAME}:
-        changed_paths.append(str(args.get("source") or ""))
-    for changed in changed_paths:
-        if changed and changed not in stale_paths:
-            stale_paths.append(changed)
-            del stale_paths[:-50]
-    return stale_paths
-
-
 @dataclass
 class _ToolDeps:
+    """构造时冻结的依赖：工具表、委派/并发配置、日志与并发治理。
+
+    `sandbox`/`allow_write` 仅用于 shell 改动检测；只读会话或测试可为 None/False。
+    `artifact_writer` 把被截断的大结果落盘，返回相对路径供模型回读。
+    """
+
     tool_map: dict[str, BaseTool]
     delegate_runner: DelegateRunner | None
     max_delegate_calls: int
@@ -312,6 +241,9 @@ class _ToolDeps:
     max_concurrent_tools: int
     journal: ToolJournal | None
     governor: ConcurrencyGovernor | None
+    # shell 改动检测用；只读会话与没有沙箱的测试可以为 None/False。
+    sandbox: Any | None = None
+    allow_write: bool = False
     # (thread_id, call_id, full_text) -> artifact 相对路径
     artifact_writer: Callable[[str, str, str], str] | None = None
 
@@ -347,6 +279,11 @@ _MODEL_ARTIFACT_KEYS = (
 
 
 def _model_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
+    """裁剪 artifact 后随工具文本一起给模型。
+
+    只保留关键字段；大 diff（>800 字符）干脆不给，字符串截到 300 字符、
+    列表截到 20 项。完整 artifact 仍在 `ToolMessage.artifact` 里供事件/审计使用。
+    """
     compact: dict[str, Any] = {}
     for key in _MODEL_ARTIFACT_KEYS:
         if key not in artifact:
@@ -416,6 +353,11 @@ async def _run_delegate(
     config: RunnableConfig,
     semaphore: asyncio.Semaphore,
 ) -> ToolMessage:
+    """在并发信号量内运行一个委派子智能体，并把结果包成 ToolMessage。
+
+    子智能体同样注入项目记忆与指令；单个子智能体异常只回一条错误消息，
+    不影响同批其它委派。
+    """
     runner = ctx.delegate_runner
     assert runner is not None
     async with semaphore:
@@ -527,6 +469,11 @@ def _parallel_job(
     state: AgentState,
     tool_map: dict[str, BaseTool],
 ) -> tuple[str, str, dict[str, Any], str] | None:
+    """判断一次调用能否进入并发只读批次；不能则返回 None 交回串行路径。
+
+    只有已批准/自动、工具存在、且分级为 L0 只读的调用才并发；委派有独立
+    批次，不在这里处理。缺省 cwd 的 shell 会从状态补上。
+    """
     name = str(call.get("name", ""))
     call_id = str(call.get("id", ""))
     decision = approvals.get(call_id)
@@ -559,6 +506,11 @@ async def _run_read_only(
     tool_semaphore: asyncio.Semaphore | None,
     tool_timeout: float | None,
 ) -> ToolMessage:
+    """在并发池/信号量内执行一个只读工具，测耗时并裁剪大文本。
+
+    通过 `run_blocking` 把同步工具放进有界线程池；工具抛异常时回一条错误
+    ToolMessage，不中断整批。
+    """
     tool = ctx.tool_map[name]
     started_at = time.perf_counter()
     try:
@@ -683,7 +635,7 @@ async def _invoke(
 ) -> _InvokeOutcome:
     """执行一次工具调用；有副作用的调用先查日志，避免崩溃恢复时重复执行。"""
     journal = ctx.journal
-    use_journal = journal is not None and _needs_journal(name, args)
+    use_journal = journal is not None and needs_journal(name, args)
     # journal 是宿主侧文件 IO；控制面只 await 线程池结果，不在事件循环
     # 里做 stat/lock/append。
     record = (
@@ -754,40 +706,6 @@ async def _invoke(
     return _InvokeOutcome(content, artifact, ok)
 
 
-def _track_mutation(
-    name: str,
-    args: dict[str, Any],
-    artifact: dict[str, Any],
-    content: str,
-    dirty: bool,
-    run_dirty: bool,
-    file_dirty: bool,
-    stale_paths: list[str],
-) -> tuple[bool, bool, bool, list[str], str]:
-    # "改动了工作区"与"这次调用成功了"是两件事，不能互相否决。
-    # shell 尤其如此：sed -i 改完了才失败、gcc 出了产物才报错，
-    # 非零退出不代表没动过文件 —— 那种情况下跳过验证最危险。
-    # 文件工具则相反：ok=False 就是没写成（路径越界、替换没命中…），
-    # 它的 ok 正好是"改动是否发生"，所以只有它才看 ok。
-    if (
-        name == SHELL_TOOL_NAME
-        or artifact.get("ok")
-        or artifact.get("partial")
-    ):
-        dirty = True
-        run_dirty = True
-        if name in _STALE_TOOLS:
-            # 只有文件内容工具才置 file_dirty。shell 可能只改了缓存/测试产物，
-            # 不能拿它当“源码已改”的证据；但它仍置 run_dirty，验证照跑。
-            file_dirty = True
-            stale_paths = _record_stale(
-                name, args, artifact, stale_paths
-            )
-    if name == SHELL_TOOL_NAME:
-        content += _SHELL_MUTATION_NOTE
-    return dirty, run_dirty, file_dirty, stale_paths, content
-
-
 def _delegate_result(
     ctx: _ToolDeps,
     call_id: str,
@@ -800,6 +718,7 @@ def _delegate_result(
     delegate_calls: int,
     effective_max: int,
 ) -> ToolMessage:
+    """委派结果：已调度取并发批次结果，否则给出未启用/超预算的说明。"""
     # 子智能体：由宿主执行，不走普通工具的 invoke 路径。
     # 已调度的调用直接取并发批次的结果；剩下的是未启用/超预算/内部异常。
     precomputed = delegate_messages.get(call_id)
@@ -815,6 +734,75 @@ def _delegate_result(
         delegate_calls=delegate_calls,
         effective_max=effective_max,
     )
+
+
+async def _detect_shell_mutations(
+    ctx: _ToolDeps,
+    state: AgentState,
+    shell_mutated_paths: list[str],
+) -> bool:
+    """shell 执行后检查工作区是否真的变了。
+
+    只写会话 + 有沙箱时启用；`git status` 失败（非 git 仓库/工具缺失）时静默
+    跳过。它不替代快照：命中的路径只用于把本步置 dirty 并让 review 给出
+    “未纳入快照审查”的可见告警。
+    """
+    if not ctx.allow_write or ctx.sandbox is None:
+        return False
+    result = None
+    with suppress(Exception):
+        result = await run_blocking(
+            ctx.sandbox.run,
+            "git status --porcelain",
+            cwd=str(state.get("cwd") or ""),
+        )
+    if result is None or not getattr(result, "ok", False):
+        return False
+    paths = parse_git_status_porcelain(getattr(result, "stdout", "") or "")
+    if not paths:
+        return False
+    changed = False
+    for path in paths:
+        if path not in shell_mutated_paths:
+            shell_mutated_paths.append(path)
+            changed = True
+    del shell_mutated_paths[:-50]
+    return changed
+
+
+async def _shell_mutation_detected(
+    ctx: _ToolDeps,
+    name: str,
+    args: dict[str, Any],
+    state: AgentState,
+    shell_mutated_paths: list[str],
+) -> bool:
+    """shell 命令疑似写工作区时，用 git status 检测是否有实际改动。"""
+    if name != SHELL_TOOL_NAME or not mutates_workspace(name, args):
+        return False
+    return await _detect_shell_mutations(ctx, state, shell_mutated_paths)
+
+
+def _merge_mutation_flags(
+    name: str,
+    *,
+    force_dirty: bool,
+    shell_changed: bool,
+    dirty: bool,
+    run_dirty: bool,
+    file_dirty: bool,
+) -> tuple[bool, bool, bool]:
+    """把“结果未知 / shell 改动”并入三个 dirty 标志。
+
+    `dirty`/`run_dirty` 取或；`file_dirty` 只在 force_dirty 且工具属于
+    STALE_TOOLS 时置真，避免把 shell 的缓存/产物变化当成源码已改。
+    """
+    # 未知结果与 shell 改动都只能证明“工作区可能变了”；只有文件内容工具
+    # （STALE_TOOLS）在 force_dirty 时才按“可能已改源码”处理。
+    dirty = dirty or force_dirty or shell_changed
+    run_dirty = run_dirty or force_dirty or shell_changed
+    file_dirty = file_dirty or (force_dirty and name in STALE_TOOLS)
+    return dirty, run_dirty, file_dirty
 
 
 async def _process_call(
@@ -835,7 +823,14 @@ async def _process_call(
     run_dirty: bool,
     file_dirty: bool,
     stale_paths: list[str],
+    shell_mutated_paths: list[str],
 ) -> tuple[ToolMessage, bool, bool, bool, list[str]]:
+    """串行处理单次调用：审批检查 → 复用并发结果/委派/未知工具 → 执行。
+
+    返回 `(ToolMessage, dirty, run_dirty, file_dirty, stale_paths)`。未获
+    auto/approved 的调用只回拒绝说明；未知工具回可用工具清单；执行成功后
+    按工具种类更新改动证据。
+    """
     name = str(call.get("name", ""))
     call_id = str(call.get("id", ""))
     args = dict(call.get("args", {}) or {})
@@ -901,12 +896,17 @@ async def _process_call(
     outcome = await _invoke(
         ctx, call_id, name, args, tool, config, thread_id
     )
-    if outcome.force_dirty:
-        dirty = True
-        run_dirty = True
-        # 未知结果发生在文件工具上时，保守地按“可能已改源码”处理。
-        if name in _STALE_TOOLS:
-            file_dirty = True
+    shell_changed = await _shell_mutation_detected(
+        ctx, name, args, state, shell_mutated_paths
+    )
+    dirty, run_dirty, file_dirty = _merge_mutation_flags(
+        name,
+        force_dirty=outcome.force_dirty,
+        shell_changed=shell_changed,
+        dirty=dirty,
+        run_dirty=run_dirty,
+        file_dirty=file_dirty,
+    )
     if outcome.finalized:
         content = await _clip_tool_text(
             ctx, thread_id, call_id, name, outcome.content
@@ -934,8 +934,8 @@ async def _process_call(
     # 执行过的调用补上审批结果，供审计区分 auto 与 approved
     if isinstance(artifact, dict):
         artifact["decision"] = decision
-        if _mutates_workspace(name, args):
-            dirty, run_dirty, file_dirty, stale_paths, content = _track_mutation(
+        if mutates_workspace(name, args):
+            dirty, run_dirty, file_dirty, stale_paths, content = track_mutation(
                 name,
                 args,
                 artifact,
@@ -964,6 +964,13 @@ async def _process_call(
 async def _run_tools(
     ctx: _ToolDeps, state: AgentState, config: RunnableConfig
 ) -> dict[str, Any]:
+    """tools 主体：预扫描并发批次，再按原顺序逐条串行补全结果。
+
+    读最后一条消息的 `tool_calls`、`approvals`、各类 dirty 标志、委派预算与
+    `require_code_write`；写所有 ToolMessage、清空 `approvals`（一次性安全属性），
+    并累加 `dirty`/`run_dirty`/`file_dirty`/`code_dirty`/`stale_paths`/
+    `delegate_calls` 等。补实现闸门在写源码后立即释放。
+    """
     thread_id = str(
         (((config or {}).get("configurable")) or {}).get("thread_id", "")
     )
@@ -978,8 +985,12 @@ async def _run_tools(
     # 是否通过文件内容工具真正改过源码。shell 只置 run_dirty，不能拿来证明
     # 源码已改（pytest/清缓存也会让 run_dirty 变真）。
     file_dirty = bool(state.get("file_dirty"))
+    # ensure_write 补实现步期间只允许源码/配置写入。
+    require_code_write = bool(state.get("require_code_write"))
     # 本次运行已改过的文件：一旦写入成功，历史里更早的 file_read 就过期了
     stale_paths = list(state.get("stale_paths") or [])
+    # 经 shell 修改、无快照的路径；review 用可见告警而不是假装审过。
+    shell_mutated_paths = list(state.get("shell_mutated_paths") or [])
     # 任务级委派预算：planner 归零，这里递增
     delegate_calls = int(state.get("delegate_calls", 0))
     # 成本策略：按仓库规模给出的预算，以及「只有探索步能委派」的约束。
@@ -1020,6 +1031,18 @@ async def _run_tools(
 
     results: list[ToolMessage] = []
     for call in calls:
+        name = str(call.get("name", ""))
+        args = dict(call.get("args", {}) or {})
+        if require_code_write and blocks_non_code_write(name, args):
+            results.append(
+                ToolMessage(
+                    content=CODE_WRITE_GATE_MESSAGE,
+                    tool_call_id=str(call.get("id", "")),
+                    name=name,
+                    artifact=None,
+                )
+            )
+            continue
         message, dirty, run_dirty, file_dirty, stale_paths = await _process_call(
             ctx,
             call,
@@ -1037,8 +1060,17 @@ async def _run_tools(
             run_dirty=run_dirty,
             file_dirty=file_dirty,
             stale_paths=stale_paths,
+            shell_mutated_paths=shell_mutated_paths,
         )
         results.append(message)
+
+    # stale_paths 是文件内容工具真正改过的路径；据此区分“改了源码”与
+    # “只写了报告/文档”。code_dirty 一旦为真就保持，不会被后续只读步骤清掉。
+    code_dirty = bool(state.get("code_dirty")) or any(
+        is_code_path(path) for path in stale_paths
+    )
+    # 一旦写到了源码，闸门立即释放；否则保持到本轮收尾。
+    require_code_write = require_code_write and not code_dirty
 
     # 审批结果是一次性的：用完即清，避免跨轮次误放行
     return {
@@ -1047,8 +1079,11 @@ async def _run_tools(
         "dirty": dirty,
         "run_dirty": run_dirty,
         "file_dirty": file_dirty,
+        "code_dirty": code_dirty,
+        "require_code_write": require_code_write,
         "delegate_calls": delegate_calls,
         "stale_paths": stale_paths,
+        "shell_mutated_paths": shell_mutated_paths,
     }
 
 
@@ -1061,8 +1096,16 @@ def make_tools_node(
     max_concurrent_tools: int = 4,
     journal: ToolJournal | None = None,
     governor: ConcurrencyGovernor | None = None,
+    sandbox: Any | None = None,
+    allow_write: bool = False,
     artifact_writer: Callable[[str, str, str], str] | None = None,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """构造 tools 节点。
+
+    `tools` 是可用工具集合；`delegate_runner` 与并发/预算参数控制委派；
+    `journal` 用于副作用防重放；`governor` 提供统一并发池；`sandbox`/`allow_write`
+    用于 shell 改动检测；`artifact_writer` 落盘被截断的大结果。返回 async 节点。
+    """
     ctx = _ToolDeps(
         tool_map={tool.name: tool for tool in tools},
         delegate_runner=delegate_runner,
@@ -1071,12 +1114,15 @@ def make_tools_node(
         max_concurrent_tools=max_concurrent_tools,
         journal=journal,
         governor=governor,
+        sandbox=sandbox,
+        allow_write=allow_write,
         artifact_writer=artifact_writer,
     )
 
     async def run_tools(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """图节点入口：执行本批工具调用并返回状态增量。"""
         return await _run_tools(ctx, state, config)
 
     return run_tools

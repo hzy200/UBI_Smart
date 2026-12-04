@@ -1,4 +1,14 @@
-"""ExecutionService：幂等执行、运行序号与请求/响应映射。"""
+"""ExecutionService：幂等执行、运行序号与请求/响应映射。
+
+这是 A3→A4 的唯一执行入口，职责与边界：
+
+- 按 `op_id` 去重：相同指纹命中回执、不同指纹抛冲突，绝不盲目重放；
+- 按 run 单调分配执行 `seq`（与 Web SSE 的事件 `seq` 不是一回事）；
+- 按 `target`/`workspace_kind` 路由到 sandbox 或 host 后端，冲突时拒绝；
+- 把各类请求映射为后端调用，并把结果封装成 `ExecutionResult` 回执。
+
+**不做审批、不做命令分级**：那是 A3 的职责；A4 只做路径/能力二次强制。
+"""
 
 from __future__ import annotations
 
@@ -28,12 +38,15 @@ DEFAULT_MAX_READ_BYTES = 1024 * 1024
 
 @dataclass(slots=True)
 class _JournalEntry:
+    """回执日志中的一条记录：请求指纹 + 所属 run + 结果快照。"""
+
     request_hash: str
     run_id: str
     result: dict[str, Any]
 
 
 def _close_handle(handle: IO[str]) -> None:
+    """`weakref.finalize` 回调：尽力关闭常驻句柄，忽略已关闭等 OSError。"""
     try:
         handle.close()
     except OSError:
@@ -49,6 +62,7 @@ class ExecutionJournal:
     """
 
     def __init__(self, path: Path) -> None:
+        """加载已有 JSONL 回执到内存；文件不存在时从空开始。"""
         self.path = path
         self._entries: dict[str, _JournalEntry] = {}
         self._lock = threading.Lock()
@@ -71,6 +85,7 @@ class ExecutionJournal:
             self._handle = None
 
     def _load(self) -> None:
+        """读取历史回执；损坏行跳过，避免一行坏数据阻断整个服务启动。"""
         try:
             lines = self.path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -89,6 +104,7 @@ class ExecutionJournal:
                 continue
 
     def get(self, op_id: str) -> _JournalEntry | None:
+        """按 op_id 查询已落盘回执；不存在返回 None。"""
         with self._lock:
             return self._entries.get(op_id)
 
@@ -99,6 +115,10 @@ class ExecutionJournal:
         result: ExecutionResult,
         run_id: str = "",
     ) -> None:
+        """追加一条回执并立即 flush；已关闭后再写会抛 RuntimeError。
+
+        内存表与文件在同一把锁内更新，保证并发调用看到一致的 op_id 集合。
+        """
         row = {
             "op_id": op_id,
             "request_hash": request_hash,
@@ -125,6 +145,10 @@ class ExecutionJournal:
             handle.flush()
 
     def max_seq(self, run_id: str) -> int:
+        """返回该 run 已记录的最大执行序号；无记录时为 0。
+
+        进程重启后据此续接序号，避免 seq 从头开始导致回执乱序。
+        """
         with self._lock:
             return max(
                 (
@@ -148,6 +172,11 @@ class ExecutionService:
         workspace_kind: str = "sandbox",
         journal_path: str | Path | None = None,
     ) -> None:
+        """绑定默认后端与可选的多 target 后端表。
+
+        `backend` 是默认（通常为 sandbox）后端；`targets` 可按 `host`/`sandbox`
+        覆盖。回执日志默认落在工作区 `.agent/execution/receipts.jsonl`。
+        """
         self.backend = backend
         self.targets = dict(targets or {})
         self.workspace = str(workspace)
@@ -161,6 +190,7 @@ class ExecutionService:
         self._seq_lock = threading.Lock()
 
     def capabilities(self) -> dict[str, Any]:
+        """汇总默认后端能力、可用 target、工作区类型与回执路径。"""
         return {
             "service": "execution",
             "version": "1",
@@ -173,6 +203,11 @@ class ExecutionService:
     def _backend_for(
         self, request: ExecutionRequest
     ) -> tuple[str, ExecutionBackend]:
+        """解析实际执行目标并返回对应后端。
+
+        `auto` 按 workspace_kind 解析；`host` 与 `sandbox` 冲突时抛
+        `ExecutionError`，绝不静默改道（安全路由的硬约束）。
+        """
         kind = normalize_workspace_kind(
             request.workspace_kind or self.workspace_kind
         )
@@ -196,6 +231,7 @@ class ExecutionService:
         return target, backend
 
     def _next_seq(self, run_id: str) -> int:
+        """分配该 run 的下一个执行序号；首次从回执日志的历史最大值续接。"""
         key = str(run_id or "")
         with self._seq_lock:
             if key not in self._seq:
@@ -205,6 +241,11 @@ class ExecutionService:
 
     @staticmethod
     def _fingerprint(request: ExecutionRequest) -> str:
+        """计算请求的稳定指纹（SHA-256），用于区分"重放"与"冲突复用"。
+
+        只把非默认的路由字段纳入，保持与历史回执的指纹兼容；`default=str`
+        让不可序列化的 payload 值退化为字符串而非直接失败。
+        """
         fields: dict[str, Any] = {
             "kind": request.kind,
             "workspace_id": request.workspace_id,
@@ -269,6 +310,12 @@ class ExecutionService:
         )
 
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        """执行一次请求；相同 op_id + 相同指纹时返回重放回执。
+
+        流程：校验必填项 → 计算指纹 → 查历史回执（命中则标记 replayed）→
+        分配 seq → 分发到后端 → 写入回执。指纹不一致视为键冲突并抛
+        `ExecutionConflict`，调用方应换新 op_id。
+        """
         if not str(request.op_id or "").strip():
             raise ExecutionError("op_id 不能为空")
         if not str(request.kind or "").strip():
@@ -297,6 +344,11 @@ class ExecutionService:
     def _dispatch(
         self, request: ExecutionRequest, seq: int
     ) -> ExecutionResult:
+        """按 kind 把请求分派到后端并封装回执。
+
+        未识别的 kind 返回 `unsupported`；执行异常被捕获为 `status=error`
+        回执而非上抛（`ExecutionConflict` 例外，它代表键冲突需调用方处理）。
+        """
         kind = request.kind
         payload = dict(request.payload or {})
         base = ExecutionResult(
@@ -313,6 +365,7 @@ class ExecutionService:
                 if not command.strip():
                     raise ExecutionError("command 不能为空")
                 cwd = str(payload.get("cwd") or self.workspace)
+                # 仅对绝对路径做沙箱内校验；相对 cwd 由后端按工作区解析。
                 if self.workspace.startswith("/") and cwd.startswith("/"):
                     cwd = ensure_inside(
                         cwd, self.workspace, cwd=self.workspace
@@ -540,14 +593,17 @@ class ExecutionService:
     def record_unknown(
         self, request: ExecutionRequest, *, error: str = ""
     ) -> ExecutionResult:
+        """记录"结果未知"终态：防止后续同 op_id 请求盲目重放副作用。"""
         return self.record_terminal(request, "unknown", error=error)
 
     def record_cancelled(
         self, request: ExecutionRequest, *, error: str = ""
     ) -> ExecutionResult:
+        """记录"已取消"终态。"""
         return self.record_terminal(request, "cancelled", error=error)
 
     def close(self) -> None:
+        """关闭回执日志与所有唯一后端；重复后端按 id 去重只关一次。"""
         self.journal.close()
         seen: set[int] = set()
         for backend in (self.backend, *self.targets.values()):

@@ -38,6 +38,7 @@ CONFIG = {"configurable": {"thread_id": "t1"}}
 
 
 def _run(coro) -> None:
+    """同步运行一个协程，供图级用例复用。"""
     asyncio.run(coro)
 
 
@@ -60,10 +61,12 @@ def _run(coro) -> None:
     ],
 )
 def test_session_policy(allow_write, mode, level, expected) -> None:
+    """决策矩阵：--write 放行 L1；approve 放行 L2 但 L3 仍要问；deny 全拒。"""
     assert SessionPolicy(allow_write=allow_write, approval_mode=mode).decide(level) == expected
 
 
 def test_new_file_tool_levels() -> None:
+    """文件工具的默认分级：列/移动/复制/建目录是低风险，删除需逐条确认。"""
     assert tool_level("file_list", {}) == CommandLevel.READ
     assert tool_level("file_move", {}) == CommandLevel.LOW_WRITE
     assert tool_level("file_copy", {}) == CommandLevel.LOW_WRITE
@@ -75,6 +78,7 @@ def test_new_file_tool_levels() -> None:
 
 
 def test_memory_save_escalates_outside_local_profile() -> None:
+    """非本地（untrusted/production）档案下写记忆升级为需确认，避免污染。"""
     args = {"fact": "始终使用 pytest"}
     assert tool_level("memory_save", args) == CommandLevel.LOW_WRITE
     assert (
@@ -101,6 +105,7 @@ def test_low_write_never_prompts() -> None:
 
 
 def test_read_only_denies_execution_even_at_read_level() -> None:
+    """只读会话连「只读级别」的执行类工具（shell/git/tests）都拒绝，纯文件检索才放行。"""
     policy = SessionPolicy(access_mode="read_only")
     assert policy.decide(CommandLevel.READ) == AUTO
     for tool in (
@@ -126,6 +131,7 @@ def test_read_only_denies_execution_even_at_read_level() -> None:
 
 
 def test_read_only_never_asks_for_writes() -> None:
+    """只读优先级高于 --write：写操作直接拒绝而不是询问。"""
     policy = SessionPolicy(access_mode="read_only", allow_write=True)
     assert policy.decide(CommandLevel.LOW_WRITE) == DENY
     assert policy.decide(CommandLevel.MUTATE) == DENY
@@ -144,11 +150,13 @@ def test_read_only_never_asks_for_writes() -> None:
     ],
 )
 def test_write_modes(access_mode, level, expected) -> None:
+    """write_ask 逐条确认；write_auto 自动放行 L1，L2/L3 仍询问。"""
     policy = SessionPolicy(access_mode=access_mode, allow_write=True)
     assert policy.decide(level) == expected
 
 
 def test_deny_overrides_write_auto() -> None:
+    """显式 deny 模式压过 write_auto：写操作一律拒绝而非自动放行。"""
     policy = SessionPolicy(
         access_mode="write_auto",
         allow_write=True,
@@ -179,6 +187,7 @@ def test_approve_mode_still_asks_for_secret_reads(command: str) -> None:
 
 
 def test_allow_rule_matches_only_the_configured_call() -> None:
+    """allow 规则按工具名+命令前缀精确匹配，不匹配的调用仍询问。"""
     policy = SessionPolicy(
         approval_mode=APPROVAL_ASK,
         allow_rules=parse_allow_rules("shell_exec:git status*"),
@@ -199,6 +208,7 @@ def test_allow_rule_matches_only_the_configured_call() -> None:
 
 
 def test_allow_rule_does_not_bypass_danger_or_deny_mode() -> None:
+    """allow 规则不能放行 L3，也不能绕过 deny 模式。"""
     rules = parse_allow_rules("shell_exec:*")
     ask_policy = SessionPolicy(approval_mode=APPROVAL_ASK, allow_rules=rules)
     deny_policy = SessionPolicy(approval_mode=APPROVAL_DENY, allow_rules=rules)
@@ -220,6 +230,7 @@ def test_allow_rule_does_not_bypass_danger_or_deny_mode() -> None:
 # ---------------- tool_level ----------------
 
 def test_shell_level_comes_from_command() -> None:
+    """shell_exec 的级别由命令内容决定，而非工具名固定。"""
     assert tool_level("shell_exec", {"command": "ls"}) is CommandLevel.READ
     assert tool_level("shell_exec", {"command": "git commit -m x"}) is CommandLevel.MUTATE
     assert tool_level("shell_exec", {"command": "rm -rf /"}) is CommandLevel.DANGER
@@ -233,6 +244,7 @@ def test_file_tools_are_governed_by_write_flag() -> None:
 
 
 def test_symbol_search_is_read_only() -> None:
+    """符号检索不产生副作用，归为只读级别。"""
     assert (
         tool_level("symbol_search", {"query": "DiscountService"})
         is CommandLevel.READ
@@ -240,6 +252,7 @@ def test_symbol_search_is_read_only() -> None:
 
 
 def test_code_intel_is_read_only() -> None:
+    """代码智能查询（定义/引用/诊断）本就只读，归为只读级别。"""
     assert (
         tool_level(
             "code_intel", {"action": "definition", "path": "app.py"}
@@ -249,22 +262,28 @@ def test_code_intel_is_read_only() -> None:
 
 
 def test_unregistered_tool_fails_closed() -> None:
+    """未登记工具按最高风险处理（fail-closed），避免新工具悄悄绕过审批。"""
     assert tool_level("some_new_tool", {}) is CommandLevel.DANGER
 
 
 # ---------------- 图级：中断与恢复 ----------------
 
 class _RecordingTool:
+    """记录 invoke 参数并返回成功 shell 产物的假工具。"""
+
     def __init__(self, name: str = "shell_exec") -> None:
+        """保存工具名并初始化调用记录。"""
         self.name = name
         self.invocations: list[dict] = []
 
     def invoke(self, args, config=None):  # noqa: ANN001
+        """记录本次参数并返回成功产物。"""
         self.invocations.append(dict(args))
         return pack("done", ShellArtifact(command=str(args.get("command", "")), ok=True))
 
 
 def _act_stub(state: AgentState) -> dict:
+    """产出固定 L2 shell 调用的 act 桩。"""
     call = {
         "name": "shell_exec",
         "args": {"command": "pip install requests", "reason": "装依赖"},
@@ -274,6 +293,7 @@ def _act_stub(state: AgentState) -> dict:
 
 
 def _gate_graph(policy: SessionPolicy, tool: _RecordingTool):
+    """搭建 act→审批→tools 的最小图并编译。"""
     graph = StateGraph(AgentState)
     graph.add_node("act", _act_stub)
     graph.add_node(APPROVE, make_approval_gate_node(policy))
@@ -286,11 +306,14 @@ def _gate_graph(policy: SessionPolicy, tool: _RecordingTool):
 
 
 def _initial() -> dict:
+    """构造一轮初始消息与空审批表。"""
     return {"messages": [HumanMessage(content="装个包")], "approvals": {}}
 
 
 def test_l2_command_suspends_the_graph() -> None:
+    """L2 命令在 ask 模式下挂起图，产出 interrupt 请求且挂起期间不执行工具。"""
     async def scenario() -> None:
+        """运行图并断言挂起请求字段，工具尚未执行。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_ASK), tool)
 
@@ -308,7 +331,9 @@ def test_l2_command_suspends_the_graph() -> None:
 
 
 def test_approving_resumes_and_executes() -> None:
+    """审批通过后恢复运行并真正执行工具，参数原样传入。"""
     async def scenario() -> None:
+        """恢复审批后断言工具执行且参数原样。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_ASK), tool)
 
@@ -321,7 +346,9 @@ def test_approving_resumes_and_executes() -> None:
 
 
 def test_denying_resumes_without_executing() -> None:
+    """审批被拒后恢复运行但不执行，工具消息标注 decision=denied。"""
     async def scenario() -> None:
+        """拒绝恢复后断言未执行且工具消息标为 denied。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_ASK), tool)
 
@@ -337,7 +364,9 @@ def test_denying_resumes_without_executing() -> None:
 
 
 def test_missing_answer_in_resume_denies() -> None:
+    """恢复载荷里缺少对应 call_id 的答复时按拒绝处理，工具不执行。"""
     async def scenario() -> None:
+        """恢复载荷缺 c1 答复后断言工具未执行。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_ASK), tool)
 
@@ -353,6 +382,7 @@ def test_garbage_resume_payload_denies() -> None:
     """前端给了无法理解的答复时 fail closed。"""
 
     async def scenario() -> None:
+        """恢复载荷不是字典时断言工具未执行。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_ASK), tool)
 
@@ -365,11 +395,14 @@ def test_garbage_resume_payload_denies() -> None:
 
 
 def test_read_only_command_does_not_suspend() -> None:
+    """只读命令不产生中断，直接进入工具节点执行。"""
     async def scenario() -> None:
+        """用只读命令图断言不挂起且工具执行。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_ASK), tool)
 
         def read_stub(state: AgentState) -> dict:
+            """产出固定只读 shell 调用的 act 桩。"""
             call = {"name": "shell_exec", "args": {"command": "ls -la"}, "id": "c9"}
             return {"messages": [AIMessage(content="", tool_calls=[call])]}
 
@@ -392,7 +425,9 @@ def test_read_only_command_does_not_suspend() -> None:
 
 
 def test_approve_mode_skips_the_prompt() -> None:
+    """approve 模式对 L2 命令不再挂起询问，直接执行。"""
     async def scenario() -> None:
+        """approve 模式下断言不挂起且工具执行。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_APPROVE), tool)
 
@@ -405,7 +440,9 @@ def test_approve_mode_skips_the_prompt() -> None:
 
 
 def test_deny_mode_blocks_without_prompting() -> None:
+    """deny 模式既不挂起也不执行，直接以策略拒绝回给模型。"""
     async def scenario() -> None:
+        """deny 模式下断言不挂起、不执行并返回策略拒绝。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_DENY), tool)
 
@@ -422,6 +459,7 @@ def test_approvals_do_not_leak_into_next_round() -> None:
     """审批结果用后即清，第二轮不能靠上一轮的批准蒙混过关。"""
 
     async def scenario() -> None:
+        """两轮执行断言第二轮仍挂起且调用次数未增。"""
         tool = _RecordingTool()
         app = _gate_graph(SessionPolicy(approval_mode=APPROVAL_ASK), tool)
 
@@ -451,9 +489,11 @@ def test_empty_or_duplicate_call_id_fails_closed(tool_calls: list[dict]) -> None
     """id 为空或重复时审批结果无法配对，必须整批拒绝且不进入交互。"""
 
     async def scenario() -> None:
+        """运行图断言不挂起、不执行并整批拒绝。"""
         tool = _RecordingTool()
 
         def act_stub(state: AgentState) -> dict:
+            """产出参数化的工具调用 act 桩。"""
             return {"messages": [AIMessage(content="", tool_calls=tool_calls)]}
 
         graph = StateGraph(AgentState)
@@ -476,6 +516,7 @@ def test_empty_or_duplicate_call_id_fails_closed(tool_calls: list[dict]) -> None
 
 
 def test_describe_covers_all_mutating_tools() -> None:
+    """审批提示文案覆盖各变更工具，缺省时退回工具名。"""
     from ubismart.graph.nodes.approve import _describe
     from ubismart.tools.delegate import DELEGATE_EXPLORE
     from ubismart.tools.deps import DEPS_INSTALL

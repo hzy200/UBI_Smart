@@ -4,7 +4,7 @@ doc_id: adr-index
 title: 架构决策记录索引
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-14
+last_reviewed: 2026-12-02
 review_cadence: 每次新增决策时
 ---
 
@@ -69,6 +69,11 @@ review_cadence: 每次新增决策时
 | [0040](0040-innovation-extraction-and-novelty-critic.md) | 创新点提炼与 novelty critic | accepted | 文档 · 创新 · 评测 |
 | [0041](0041-answer-grounding-metrics.md) | 最终答复证据校验的可度量指标 | accepted | 可观测性 · 质量 · 状态 |
 | [0042](0042-sandbox-memory-limit-default-off.md) | 沙箱内存上限默认关闭 | accepted | 沙箱 · 资源 · 取舍 |
+| [0043](0043-admin-managed-skill-packages.md) | 技能包由管理员集中托管，经四眼审批后只读分发 | accepted | 安全 · 技能 · 供应链 |
+| [0044](0044-scenario-profile-fail-safe-resolution.md) | 场景画像采用确定性与 fail-safe 解析 | accepted | 场景 · 配置 · 可复现 |
+| [0045](0045-verification-adapters-and-manifest-policy.md) | 验证命令按生态适配，manifest 命令仍只走审批 | accepted | 验证 · 多生态 · 安全 |
+| [0046](0046-explicit-network-lab-profile.md) | 网络实验档必须显式开启并按 CIDR 收紧 | accepted | 网络 · 安全 · 实验 |
+| [0047](0047-optional-answer-judge-and-strict-grounding.md) | 最终答复的可选语义核对与严格证据模式 | accepted | 质量 · 幻觉 · 成本 |
 
 ## 待补录候选
 

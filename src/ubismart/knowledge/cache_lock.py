@@ -19,10 +19,19 @@ from typing import Any
 
 
 class CacheLockTimeout(TimeoutError):
+    """等待或创建缓存锁失败（超时/不可用）。"""
+
     pass
 
 
 class CacheLock:
+    """基于锁文件（`O_CREAT|O_EXCL`）的 best-effort 跨进程锁。
+
+    用上下文管理器持有；`timeout` 内拿不到锁抛 CacheLockTimeout。锁文件里
+    写入持有者 token，释放时只删除自己持有的锁，避免 stale takeover 后
+    误删新持有者。它只做协调，不构成安全边界。
+    """
+
     def __init__(
         self,
         path: str | Path,
@@ -30,6 +39,7 @@ class CacheLock:
         timeout: float = 5.0,
         stale_after: float = 60.0,
     ) -> None:
+        """保存锁路径、超时与陈旧阈值，并生成唯一持有者令牌。"""
         self.path = Path(path)
         self.timeout = max(0.0, float(timeout))
         self.stale_after = max(1.0, float(stale_after))
@@ -39,6 +49,7 @@ class CacheLock:
         self._held = False
 
     def _stale(self) -> bool:
+        """锁文件是否超过 `stale_after` 秒未更新（可被接管）。"""
         try:
             return (
                 time.time() - self.path.stat().st_mtime
@@ -47,6 +58,7 @@ class CacheLock:
             return False
 
     def __enter__(self) -> CacheLock:
+        """自旋抢锁：遇到已存在则尝试清 stale，超时抛 CacheLockTimeout。"""
         deadline = time.monotonic() + self.timeout
         self.path.parent.mkdir(parents=True, exist_ok=True)
         while True:
@@ -90,6 +102,7 @@ class CacheLock:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
+        """仅当锁文件里的 token 与自身一致时才删除，避免误删他人锁。"""
         if not self._held:
             return
         self._held = False

@@ -27,12 +27,14 @@ _GENERIC_ALIASES = {
 
 
 def normalize_alias(text: str) -> str:
+    """归一成只含小写字母数字与 CJK 的别名键，用于大小写/标点无关匹配。"""
     return re.sub(
         r"[^0-9a-z\u4e00-\u9fff]+", "", str(text or "").lower()
     )
 
 
 def _path_stem(path: str) -> str:
+    """取文件名去掉扩展名后的 stem，作为文档别名候选。"""
     return str(path).rsplit("/", 1)[-1].rsplit(".", 1)[0]
 
 
@@ -64,6 +66,7 @@ def document_aliases(
 
 
 def _mentions(segment_norm: str, aliases: dict[str, str]) -> set[str]:
+    """在一段归一化文本里找出提到的文档路径；用词边界避免子串误命中。"""
     found: set[str] = set()
     for alias, path in aliases.items():
         pattern = (
@@ -112,4 +115,5 @@ def find_attribution_issues(
 def attribution_issue_count(
     text: str, papers: list[dict[str, Any]]
 ) -> int:
+    """归属错配的条数，供报告评测直接取指标。"""
     return len(find_attribution_issues(text, papers))

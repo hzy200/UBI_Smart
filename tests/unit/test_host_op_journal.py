@@ -14,6 +14,7 @@ from ubismart.host_broker.op_journal import (
 
 
 def test_start_is_idempotent_and_get_roundtrips(tmp_path) -> None:
+    """同一 op_id 重复 start 返回 False，且原记录（含 meta）可读回。"""
     journal = OpJournal(tmp_path / "ops.sqlite3")
     assert journal.start("op-1", "read_file", meta={"path": "a.py"}) is True
     assert journal.start("op-1", "read_file") is False
@@ -25,6 +26,7 @@ def test_start_is_idempotent_and_get_roundtrips(tmp_path) -> None:
 
 
 def test_finish_only_from_non_terminal(tmp_path) -> None:
+    """终态只能写一次：已 finished 的记录再次 finish 返回 False。"""
     journal = OpJournal(tmp_path / "ops.sqlite3")
     journal.start("op-1", "read_file")
     assert journal.finish("op-1", OP_FINISHED, result={"ok": True}) is True
@@ -35,6 +37,7 @@ def test_finish_only_from_non_terminal(tmp_path) -> None:
 
 
 def test_recover_marks_started_as_unknown(tmp_path) -> None:
+    """进程重启后，遗留的 started 记录被标 unknown，确认后才可写终态。"""
     path = tmp_path / "ops.sqlite3"
     first = OpJournal(path)
     first.start("op-1", "write_file")
@@ -49,6 +52,7 @@ def test_recover_marks_started_as_unknown(tmp_path) -> None:
 
 
 def test_rejects_invalid_terminal_status(tmp_path) -> None:
+    """非法的终态取值直接抛 ValueError，不写库。"""
     journal = OpJournal(tmp_path / "ops.sqlite3")
     journal.start("op-1", "read_file")
     with pytest.raises(ValueError):
@@ -56,6 +60,7 @@ def test_rejects_invalid_terminal_status(tmp_path) -> None:
 
 
 def test_close_is_idempotent_and_releases_the_file(tmp_path) -> None:
+    """close 可重复调用；关闭后访问抛 RuntimeError，文件句柄被释放。"""
     path = tmp_path / "ops.sqlite3"
     journal = OpJournal(path)
     journal.start("op-1", "read_file")

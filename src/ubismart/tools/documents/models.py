@@ -25,6 +25,13 @@ class DocumentTooLarge(DocumentError):
 
 
 class DocumentBlock(BaseModel):
+    """一个带锚点的文档片段。
+
+    `kind` 区分标题/正文/表格/工作表/幻灯片/批注/图片/表单/附件/链接/页眉页脚/章节；
+    `anchor` 是回引坐标（如 `page=3`、`slide=2/table=1`）；表格类片段用 `rows`
+    存二维文本，其余信息放 `meta`。
+    """
+
     kind: Literal[
         "heading", "text", "table", "sheet", "slide", "note", "image",
         "form", "attachment", "link", "header", "footer", "section",
@@ -36,6 +43,12 @@ class DocumentBlock(BaseModel):
 
 
 class DocumentModel(BaseModel):
+    """一次解析的完整结构化结果；字段可 JSON 化，进报告/缓存/事件。
+
+    `sha256` 是内容寻址键（缓存目录用它）；`scanned_pages`/`needs_ocr` 标出
+    无文本层页面；`truncated` 表示因块数/字符上限被截断，调用方应分段读取。
+    """
+
     path: str = ""
     format: str = ""
     mime: str = ""
@@ -57,6 +70,12 @@ class DocumentModel(BaseModel):
 
 
 class DocumentLimits(BaseModel):
+    """解析/编辑的资源上限与可选功能开关。
+
+    `max_zip_*` 防 ZIP 炸弹；`max_xml_part_bytes` 限制 OOXML XML 部分；
+    `pdf_*`/`pptx_*` 按需开关各解析器；`pdf_text_only=True` 时扫描页只记警告。
+    """
+
     max_bytes: int = 20 * 1024 * 1024
     max_pages: int = 200
     max_cells: int = 20_000

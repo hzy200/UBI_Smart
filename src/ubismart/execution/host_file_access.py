@@ -21,6 +21,8 @@ DEFAULT_READ_BYTES = 1024 * 1024
 
 
 class HostCallerProtocol(Protocol):
+    """A2L typed op 调用通道（与 `host_backend.HostCaller` 形状一致）。"""
+
     def call(
         self,
         kind: str,
@@ -28,7 +30,9 @@ class HostCallerProtocol(Protocol):
         workspace: dict[str, Any],
         payload: dict[str, Any],
         grant_id: str = "",
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """发送一次 typed op；未知 op/越权由 A2L fail-closed。"""
+        ...
 
 
 class HostFileError(SandboxFsError):
@@ -40,6 +44,11 @@ class HostFileTooLarge(SandboxFsTooLarge):
 
 
 def _relative(path: str) -> str:
+    """把模型路径规整为 host 工作区相对 POSIX 路径。
+
+    拒绝绝对路径（含 Windows 盘符）与 `..`。这只是 A3 侧的词法前置检查，
+    权威的 realpath/grant/ZX 判定在 A2L；两层都过才执行。
+    """
     text = str(path or ".").strip().replace("\\", "/")
     if text.startswith("/") or os.path.isabs(text) or (
         len(text) > 1 and text[1] == ":"
@@ -52,6 +61,12 @@ def _relative(path: str) -> str:
 
 
 class HostFileAccess:
+    """只读文件访问的 host 实现，路径语义统一为工作区相对 POSIX。
+
+    该协议供工具层使用，与 `SandboxFileAccess` 同形；区别在于所有读取都
+    经 A2L typed op，分块传输以适配 1 MiB 的单帧上限。
+    """
+
     root = ""
 
     def __init__(
@@ -63,6 +78,7 @@ class HostFileAccess:
         grant_id: str = "",
         cache: MutableMapping[str, bytes] | None = None,
     ) -> None:
+        """绑定工作区引用与可选读缓存；不持有宿主绝对路径。"""
         self.caller = caller
         self.workspace = {
             "workspace_id": str(workspace_id),
@@ -73,6 +89,7 @@ class HostFileAccess:
         self.cache = cache
 
     def _call(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """统一 typed op 调用，返回防御性拷贝的响应字典。"""
         return dict(
             self.caller.call(
                 kind,
@@ -84,12 +101,15 @@ class HostFileAccess:
         )
 
     def lexical(self, path: str) -> str:
+        """词法规整并校验路径；越界抛 `SandboxPathError`。"""
         return _relative(path)
 
     def relative_to_root(self, path: str) -> str:
+        """host 侧已是相对路径，直接复用同一规整逻辑。"""
         return _relative(path)
 
     def stat(self, path: str) -> dict[str, Any]:
+        """返回路径状态；存在时补一个 `real_path` 便于调用方统一取用。"""
         relative = _relative(path)
         data = self._call("host.stat", {"path": relative})
         if data.get("exists"):
@@ -103,6 +123,11 @@ class HostFileAccess:
         max_bytes: int = DEFAULT_READ_BYTES,
         use_cache: bool = True,
     ) -> bytes:
+        """分块读取原始字节；在读取前按 `max_bytes` 拒绝超大文件。
+
+        走 `host.read_chunk` 循环而非一次全量读取，避免大文件撑爆单帧上限；
+        任一块解码失败即抛 `HostFileError`，不返回半截内容。
+        """
         relative = _relative(path)
         cached = (
             self.cache.get(relative)
@@ -155,7 +180,9 @@ class HostFileAccess:
         return raw
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """读取 UTF-8 文本；含 NUL 或非 UTF-8 内容按二进制拒绝。"""
         data = self.read_bytes(path, max_bytes=max_bytes)
+        # 含 NUL 基本可判定为二进制，避免把二进制内容塞进模型上下文。
         if b"\x00" in data:
             raise HostFileError(f"二进制文件，不支持读取：{path}")
         try:
@@ -168,6 +195,7 @@ class HostFileAccess:
     def list_dir(
         self, path: str, *, max_depth: int = 1, limit: int = 200
     ) -> list[tuple[str, str]]:
+        """单层列目录；深度>1 直接拒绝（Phase 1 能力边界）。"""
         if int(max_depth) != 1:
             raise ValueError("host.list_dir 只支持单层")
         data = self._call(
@@ -190,6 +218,7 @@ class HostFileAccess:
         path: str | None = None,
         limit: int = 200,
     ) -> list[str]:
+        """由 A2L 侧执行 glob 查找，返回工作区相对 POSIX 路径列表。"""
         data = self._call(
             "host.find_files",
             {

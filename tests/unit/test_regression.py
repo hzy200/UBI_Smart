@@ -10,6 +10,7 @@ from ubismart.session.regression import (
 
 
 def test_trajectory_round_trip_and_summary(tmp_path) -> None:
+    """写入多条轨迹后能按行读回，并按 kind 汇总计数。"""
     path = tmp_path / "regression.jsonl"
     record_trajectory(
         path,

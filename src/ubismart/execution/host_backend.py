@@ -18,13 +18,23 @@ from ubismart.execution.host_file_access import (
 
 
 class HostCallError(RuntimeError):
+    """A2L typed op 失败；`code` 对应协议错误码（如 OP_DENIED）。"""
+
     def __init__(self, code: str, message: str = "") -> None:
+        """保存协议错误码与消息。"""
         super().__init__(message or code)
         self.code = code
         self.message = message
 
 
 class HostCaller(Protocol):
+    """A2L 调用通道的同步适配器。
+
+    真正的异步客户端由外层转成同步 caller 再注入，避免把 asyncio 事件循环
+    带进工具层。`workspace`/`grant_id` 只是引用，绝对路径与 grant scope 都
+    留在 A2L 一侧。
+    """
+
     def call(
         self,
         kind: str,
@@ -32,10 +42,17 @@ class HostCaller(Protocol):
         workspace: dict[str, Any],
         payload: dict[str, Any],
         grant_id: str = "",
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """发送一次 typed op 并返回响应字典；未知 op 由 A2L fail-closed。"""
+        ...
 
 
 def _relative_path(path: str) -> str:
+    """校验并规整为 host 工作区相对路径。
+
+    绝对路径（POSIX `/`、Windows 盘符）与含 `..` 的路径一律拒绝：host 的
+    绝对路径映射只存在于 A2L 本地，服务端不应解析或转发它们。
+    """
     text = str(path or ".").strip().replace("\\", "/")
     if text.startswith("/") or os.path.isabs(text) or (
         len(text) > 1 and text[1] == ":"
@@ -49,6 +66,13 @@ def _relative_path(path: str) -> str:
 
 
 class HostExecutionBackend:
+    """A4 的 host 后端：把执行请求翻译成 A2L typed op。
+
+    Phase 1 只开放只读与受控写；`run`/`git`/`worktree` 等任意 shell 或
+    Phase 1 未启用的操作直接抛 `ExecutionError`。真正的路径 realpath、
+    grant 与 ZX（绝对禁止根）判定都在 A2L，本类只做词法前置检查。
+    """
+
     def __init__(
         self,
         caller: HostCaller,
@@ -57,6 +81,7 @@ class HostExecutionBackend:
         root_handle: str,
         grant_id: str = "",
     ) -> None:
+        """绑定一个 host 工作区引用；不持有绝对路径，只持有 `root_handle`。"""
         self.caller = caller
         self.workspace_id = str(workspace_id)
         self.root_handle = str(root_handle)
@@ -74,6 +99,7 @@ class HostExecutionBackend:
         )
 
     def capabilities(self) -> dict[str, Any]:
+        """声明 host 后端能力；`shell=False`，exec 只经 AppContainer。"""
         return {
             "backend": "host",
             "target": "host",
@@ -94,6 +120,7 @@ class HostExecutionBackend:
         }
 
     def _call(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """统一 typed op 调用：把 A2L 错误码归一成 ExecutionError。"""
         try:
             data = self.caller.call(
                 kind,
@@ -104,6 +131,7 @@ class HostExecutionBackend:
         except HostCallError as exc:
             raise ExecutionError(f"{exc.code}: {exc.message}") from exc
         except Exception as exc:
+            # 其他异常若带 `.code` 也视为协议错误；否则原样抛出以暴露缺陷。
             code = str(getattr(exc, "code", "") or "")
             if code:
                 raise ExecutionError(f"{code}: {exc}") from exc
@@ -118,6 +146,7 @@ class HostExecutionBackend:
         timeout: float | None = None,
         capture_limit: int | None = None,
     ) -> Any:
+        """拒绝任意 shell：host 侧执行必须经已注册工具链的 `exec_argv`。"""
         raise ExecutionError(
             "host 不接受任意 shell；请使用已注册工具链的 host.exec"
         )
@@ -131,6 +160,7 @@ class HostExecutionBackend:
         timeout_s: float = 60.0,
         capture_limit: int = 200_000,
     ) -> dict[str, Any]:
+        """经 A2L 在 AppContainer 内执行已注册工具链的 argv（不经 shell）。"""
         return self._call(
             "host.exec",
             {
@@ -151,6 +181,7 @@ class HostExecutionBackend:
         requires_admin: bool = False,
         reason: str = "",
     ) -> dict[str, Any]:
+        """提交一次 L4 安装请求；仅登记，永不自动执行，需本地确认。"""
         return self._call(
             "host.install",
             {
@@ -163,6 +194,7 @@ class HostExecutionBackend:
         )
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """读取 host 文本文件；分块协议与大小上限由 `HostFileAccess` 负责。"""
         return self.access.read_text(
             _relative_path(path), max_bytes=int(max_bytes)
         )
@@ -170,6 +202,7 @@ class HostExecutionBackend:
     def list_dir(
         self, path: str, *, max_depth: int = 1, limit: int = 200
     ) -> list[tuple[str, str]]:
+        """单层列目录；Phase 1 不支持递归，避免一次 RPC 拉取整棵树。"""
         if int(max_depth) != 1:
             raise ExecutionError("Phase 1 host.list_dir 只支持单层")
         data = self._call(
@@ -186,9 +219,11 @@ class HostExecutionBackend:
         ]
 
     def stat(self, path: str) -> dict[str, Any]:
+        """返回路径状态字典（exists/is_file/size 等）。"""
         return self._call("host.stat", {"path": _relative_path(path)})
 
     def write_bytes(self, path: str, data: bytes) -> int:
+        """分块上传写入 host 文件；任一块失败则 abort，避免半截文件。"""
         relative = _relative_path(path)
         upload = self._call("host.write_begin", {"path": relative})
         upload_id = str(upload.get("upload_id") or "")
@@ -219,22 +254,30 @@ class HostExecutionBackend:
         return int(result.get("bytes") or len(data))
 
     def git(self, args: list[str], *, cwd: str | None = None) -> Any:
+        """Phase 1 未启用 host git；显式拒绝而不是静默降级。"""
         raise ExecutionError("OP_NOT_ENABLED_IN_PHASE1: host.git")
 
     def apply_patch(
         self, patch_path: str, *, root: str, check: bool = False
     ) -> Any:
+        """Phase 1 未启用 host 补丁应用。"""
         raise ExecutionError("OP_NOT_ENABLED_IN_PHASE1: host.patch_apply")
 
     def snapshot(
         self, path: str, content: str, *, existed: bool = True
     ) -> str:
+        """请求 A2L 在工作区外对目标留快照，返回快照 id。
+
+        `content` 不入参：快照内容由 A2L 直接从工作区读取，避免服务端
+        携带的工作区字节与真实落盘内容不一致。
+        """
         data = self._call(
             "host.snapshot_save", {"path": _relative_path(path)}
         )
         return str(data.get("snapshot_id") or "")
 
     def restore(self, snapshot_id: str, path: str | None = None) -> Any:
+        """按快照 id 恢复；恢复前 A2L 会再留一份 undo 快照。"""
         payload: dict[str, Any] = {"snapshot_id": str(snapshot_id)}
         if path:
             payload["path"] = _relative_path(path)
@@ -248,9 +291,11 @@ class HostExecutionBackend:
         branch: str = "",
         base: str = "HEAD",
     ) -> Any:
+        """Phase 1 未启用 host worktree。"""
         raise ExecutionError("OP_NOT_ENABLED_IN_PHASE1: host.worktree")
 
     def close(self) -> None:
+        """关闭底层调用通道（若支持 `close`）；用于释放连接资源。"""
         close = getattr(self.caller, "close", None)
         if callable(close):
             close()

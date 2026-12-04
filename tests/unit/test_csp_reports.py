@@ -27,6 +27,7 @@ LEGACY = {
 
 
 def _settings(tmp_path: Path, **updates) -> Settings:
+    """构造指向临时目录且关闭匿名访问的配置。"""
     return Settings(
         _env_file=None,
         deepseek_api_key="sk-test",
@@ -39,11 +40,17 @@ def _settings(tmp_path: Path, **updates) -> Settings:
 
 
 def _client(settings: Settings) -> TestClient:
+    """用固定 token 认证构造测试客户端。"""
     auth = AuthConfig(tokens={"tok": "alice"}, allow_anonymous_local=False)
     return TestClient(web_app.create_app(settings, auth))
 
 
 def test_csp_reports_are_anonymous_and_redacted(tmp_path) -> None:
+    """CSP 上报免认证接收（legacy 与 Reporting API 两种格式），但落盘前脱敏。
+
+    document-uri 的 query/fragment 与 blocked-uri 的查询串必须被剥掉，
+    只保留来源；这样可以匿名收集违规又不把令牌等敏感串写进审计。
+    """
     settings = _settings(tmp_path)
     client = _client(settings)
 
@@ -83,6 +90,7 @@ def test_csp_reports_are_anonymous_and_redacted(tmp_path) -> None:
 
 
 def test_client_errors_still_require_auth(tmp_path) -> None:
+    """普通客户端错误仍需鉴权：无 token 401，有 token 200，空消息 422。"""
     client = _client(_settings(tmp_path))
     denied = client.post(
         "/api/client-errors", json={"message": "boom"}
@@ -104,6 +112,7 @@ def test_client_errors_still_require_auth(tmp_path) -> None:
 
 
 def test_csp_reports_are_rate_limited_by_ip(tmp_path) -> None:
+    """CSP 上报按 IP 限流：配额为 1 时第二次请求返回 429。"""
     client = _client(
         _settings(tmp_path, web_csp_report_rate_limit_per_min=1)
     )
@@ -114,6 +123,7 @@ def test_csp_reports_are_rate_limited_by_ip(tmp_path) -> None:
 
 
 def test_readyz_reports_collaboration_backends(tmp_path) -> None:
+    """/readyz 暴露协作后端选型：事件传输/限流/凭据/共享状态各报一项。"""
     client = _client(_settings(tmp_path))
     data = client.get("/readyz").json()
     assert data["checks"]["event_transport"] in {"memory", "none"}
@@ -127,6 +137,7 @@ def test_readyz_reports_collaboration_backends(tmp_path) -> None:
 
 
 def test_redis_transport_requires_stream_buffer(tmp_path) -> None:
+    """启用 Redis 事件传输却未配置 stream_buffer 时，应用启动即报错。"""
     settings = _settings(
         tmp_path,
         event_transport="redis",
@@ -137,6 +148,7 @@ def test_redis_transport_requires_stream_buffer(tmp_path) -> None:
 
 
 def test_csp_header_exposes_report_endpoint(tmp_path) -> None:
+    """响应头的 CSP 同时声明 report-uri 与 report-to，并暴露对应端点配置。"""
     client = _client(_settings(tmp_path))
     response = client.get("/")
     csp = response.headers["content-security-policy"]

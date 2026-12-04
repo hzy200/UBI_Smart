@@ -4,7 +4,7 @@ doc_id: glossary
 title: 统一语言词汇表
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-04
+last_reviewed: 2026-11-20
 review_cadence: 引入新术语或发现新歧义时
 criticality: 高
 note: 术语歧义是 AI 出错的头号来源，本项目三套数字编号系统并存，动手前先查这里。
@@ -162,6 +162,12 @@ note: 术语歧义是 AI 出错的头号来源，本项目三套数字编号系�
 | **文档 map-reduce** | 分批抽取 claim/实体，再按 section/document 合并；不把整篇塞进一次调用 |
 | **动态图构建器** | 按复杂度信号从节点库组合阶段，输出仍是 `TaskSpec[]`，复用现有 scheduler |
 | **资料库（library）** | 每用户跨工作区、服务器侧的参考资料集合；正文/索引在 A4，模型只通过 `library_search` 检索。**不是**会话附件，也**不是** run 级知识产物。见 [RFC-0010](rfc/0010-per-user-library.md) |
+| **技能包（skill package）** | 管理员托管的可复用方法/流程包（`SKILL.md` + references/assets/scripts）；不是常驻项目指令，也不是 subagent。见 [RFC-0012](rfc/0012-admin-managed-skill-packages.md) |
+| **技能索引（skills index）** | 注入提示词的一行式清单（名称/描述/何时使用）；正文不常驻，由 `skill_read` 按需读取 |
+| **`skill_read`** | 读取技能正文或 references 的 **L0 只读工具**；不执行包内脚本 |
+| **技能仓库（skill repository）** | A2 可写、A3/A4 只读挂载的 `AGENT_SKILLS_REPO`；按 `sha256` 内容寻址、版本不可变 |
+| **内置技能 / 管理员技能** | 内置随 wheel 发布；管理员技能由 A2 上传、四眼批准后激活，同名覆盖内置版本 |
+| **四眼发布（skill activation）** | 上传者与批准者必须不同；只有 `approved` 版本可被激活，停用是立即生效的 kill switch |
 
 ## 九、GUI / 会话权限术语
 

@@ -29,6 +29,7 @@ from ubismart.web.routes.workspaces import (
 
 @pytest.fixture()
 def store(tmp_path) -> WorkspaceStore:
+    """构造临时 SQLite 工作区存储，策略根与挂载根固定。"""
     engine = create_engine(
         f"sqlite:///{tmp_path / 'control.db'}", future=True
     )
@@ -40,6 +41,7 @@ def store(tmp_path) -> WorkspaceStore:
 
 
 def _account(store: WorkspaceStore, username: str, tenant="default") -> None:
+    """插入一条 active 成员账号，便于 ACL 测试。"""
     with Session(store.engine) as session, session.begin():
         session.add(
             ControlUser(
@@ -57,6 +59,7 @@ def _account(store: WorkspaceStore, username: str, tenant="default") -> None:
 def _route_client(
     store: WorkspaceStore, user: AuthUser
 ) -> TestClient:
+    """构造挂载工作区路由、以指定用户认证的测试客户端。"""
     app = FastAPI()
     register_workspace_registry_routes(
         app,
@@ -74,6 +77,7 @@ def _route_client(
 
 
 def test_grant_makes_metadata_visible_without_paths(store) -> None:
+    """授权后成员可见元数据，但不暴露宿主路径/handle；撤销后不可见。"""
     _account(store, "alice")
     _account(store, "bob")
     created = store.create("alice", "alice", "Shared")
@@ -106,6 +110,7 @@ def test_grant_makes_metadata_visible_without_paths(store) -> None:
 
 
 def test_grant_is_idempotent_and_requires_workspace(store) -> None:
+    """重复授权幂等；对不存在的工作区授权抛 WorkspaceNotFound。"""
     _account(store, "alice")
     _account(store, "bob")
     created = store.create("alice", "alice", "Shared")
@@ -123,6 +128,7 @@ def test_grant_is_idempotent_and_requires_workspace(store) -> None:
 
 
 def test_admin_and_auditor_see_tenant_workspaces(store) -> None:
+    """管理员与审计员可见租户全部工作区，普通成员无授权看不到。"""
     _account(store, "alice")
     created = store.create("alice", "alice", "Alice Project")
 
@@ -171,6 +177,7 @@ def test_auditor_list_does_not_create_default_workspace(store) -> None:
 
 
 def test_grantee_can_read_but_not_modify_workspace(store) -> None:
+    """被授权者可读列表与详情，但删除/改名仍要求 owner（返回 404）。"""
     _account(store, "alice")
     _account(store, "bob")
     created = store.create("alice", "alice", "Shared")

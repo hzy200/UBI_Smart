@@ -52,6 +52,7 @@ class SteeringCommand:
     payload: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """校验动作合法性与 add/rollback 的角色与参数约束。"""
         if self.action not in STEERING_ACTIONS:
             raise ValueError(f"不支持的 steering 动作：{self.action}")
         if self.action == "add" and self.role not in ADD_ROLES:
@@ -88,6 +89,11 @@ class SteeringController:
     """
 
     def __init__(self, directory: str | Path | None = None) -> None:
+        """初始化控制器。
+
+        `directory` 非空时以它为持久化根目录（通常为宿主 `.agent/steering/`），
+        目录按需创建；为空时所有状态只活在内存，供单测/嵌入式调用使用。
+        """
         self._queues: dict[str, list[SteeringCommand]] = {}
         # thread -> 暂停标记所属的 run_id（旧格式可能为空串）。
         self._paused: dict[str, str] = {}
@@ -105,12 +111,14 @@ class SteeringController:
     # ---------------- 持久化 ----------------
 
     def _path(self, thread_id: str) -> Path:
+        """thread 对应的落盘文件；用 sha1 摘要避免文件名含特殊字符。"""
         assert self._directory is not None
         digest = hashlib.sha1(thread_id.encode("utf-8")).hexdigest()[:24]
         return self._directory / f"{digest}.json"
 
     @staticmethod
     def _file_state(path: Path) -> tuple[int, int] | None:
+        """文件 (mtime_ns, size) 快照；文件不存在返回 None。"""
         try:
             stat = path.stat()
         except OSError:
@@ -118,18 +126,21 @@ class SteeringController:
         return stat.st_mtime_ns, stat.st_size
 
     def _file_lock(self, thread_id: str) -> FileLock | NullLock:
+        """跨进程文件锁；纯内存模式退化为空锁。"""
         if self._directory is None:
             return NullLock()
         path = self._path(thread_id)
         return FileLock(path.with_suffix(path.suffix + ".lock"))
 
     def _drop_thread_state(self, thread_id: str) -> None:
+        """丢弃某 thread 的全部内存状态（队列、暂停、run_id）。"""
         self._queues.pop(thread_id, None)
         self._paused.pop(thread_id, None)
         self._run_ids.pop(thread_id, None)
 
     @staticmethod
     def _load_commands(payload: dict) -> list[SteeringCommand]:
+        """从落盘 payload 恢复指令列表；单条非法则跳过、不整体失败。"""
         commands: list[SteeringCommand] = []
         for item in payload.get("commands") or []:
             try:
@@ -139,6 +150,7 @@ class SteeringController:
         return commands
 
     def _apply_loaded_payload(self, thread_id: str, payload: dict) -> None:
+        """把磁盘 payload 覆盖到内存；thread_id 不匹配直接忽略（防串档）。"""
         if str(payload.get("thread_id", "")) != thread_id:
             return
         commands = self._load_commands(payload)
@@ -197,6 +209,12 @@ class SteeringController:
         self._apply_loaded_payload(thread_id, payload)
 
     def _persist(self, thread_id: str) -> None:
+        """把某 thread 的状态原子落盘（临时文件 + os.replace）。
+
+        无任何状态时删除落盘文件并清空磁盘快照。持久化失败被吞掉：内存队列
+        仍然可用，不能因为磁盘问题拖垮当前进程。
+        调用方需已持有该 thread 的文件锁，避免与其它进程互相覆盖。
+        """
         if self._directory is None:
             return
         path = self._path(thread_id)
@@ -255,6 +273,7 @@ class SteeringController:
             return stale
 
     def active_run_id(self, thread_id: str) -> str:
+        """返回该 thread 当前绑定的 run_id；无则空串。"""
         with self._lock:
             self._ensure_loaded(thread_id)
             return self._run_ids.get(thread_id, "")
@@ -262,6 +281,11 @@ class SteeringController:
     # ---------------- 队列 ----------------
 
     def submit(self, thread_id: str, command: SteeringCommand) -> None:
+        """把一条指令入队并落盘。
+
+        入队前强制重读磁盘以合并其它进程刚写入的指令；若当前有活跃 run 且
+        指令未绑定 run_id，则自动补上（CLI/TUI/Web 无需感知 run_id）。
+        """
         with self._lock, self._file_lock(thread_id):
             self._ensure_loaded(thread_id, force=True)
             active_run = self._run_ids.get(thread_id) or ""
@@ -272,13 +296,13 @@ class SteeringController:
             self._persist(thread_id)
 
     def peek(self, thread_id: str) -> list[SteeringCommand]:
-        """看一眼但不消费。worker 的取消轮询用这个。"""
+        """看一眼但不消费（返回副本）。worker 的取消轮询用这个。"""
         with self._lock:
             self._ensure_loaded(thread_id)
             return list(self._queues.get(thread_id) or ())
 
     def consume(self, thread_id: str) -> list[SteeringCommand]:
-        """取走当前全部指令。节点恢复后重跑时只会看到新指令。"""
+        """取走当前全部指令并落盘清空。节点恢复后重跑时只会看到新指令。"""
         with self._lock, self._file_lock(thread_id):
             self._ensure_loaded(thread_id, force=True)
             commands = self._queues.pop(thread_id, [])
@@ -306,18 +330,21 @@ class SteeringController:
         )
 
     def mark_paused(self, thread_id: str) -> None:
+        """标记该 thread 为暂停，并记录所属 run_id 供跨进程恢复判断。"""
         with self._lock, self._file_lock(thread_id):
             self._ensure_loaded(thread_id, force=True)
             self._paused[thread_id] = self._run_ids.get(thread_id, "")
             self._persist(thread_id)
 
     def clear_paused(self, thread_id: str) -> None:
+        """清除暂停标记并落盘。"""
         with self._lock, self._file_lock(thread_id):
             self._ensure_loaded(thread_id, force=True)
             self._paused.pop(thread_id, None)
             self._persist(thread_id)
 
     def is_paused(self, thread_id: str) -> bool:
+        """该 thread 是否处于暂停中。"""
         with self._lock:
             self._ensure_loaded(thread_id)
             return thread_id in self._paused

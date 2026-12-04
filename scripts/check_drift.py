@@ -49,6 +49,7 @@ DOC_SUFFIXES = {".md", ".yaml", ".yml", ".json"}
 
 
 def _iter_files(base: str, suffixes: set[str]):
+    """递归产出 ``base`` 下匹配后缀的文件，跳过构建/缓存等无关目录。"""
     root = ROOT / base
     if not root.exists():
         return
@@ -61,6 +62,7 @@ def _iter_files(base: str, suffixes: set[str]):
 
 
 def _docs_files() -> list[Path]:
+    """收集要扫描代码路径引用的文档：docs 下文档 + 根目录 README/AGENTS/llms。"""
     files = list(_iter_files("docs", DOC_SUFFIXES))
     for name in ("README.md", "AGENTS.md", "llms.txt"):
         path = ROOT / name
@@ -70,12 +72,18 @@ def _docs_files() -> list[Path]:
 
 
 def _exists(rel: str) -> bool:
+    """判断相对路径是否真实存在；含通配符/占位符的视为可校验，直接放行。"""
     if any(ch in rel for ch in "*{}<>"):
         return True  # 通配/占位符不是可校验路径
     return (ROOT / rel).exists()
 
 
 def scan() -> list[dict[str, str]]:
+    """扫描源码/测试/脚本中的文档引用与文档中的代码路径引用。
+
+    返回问题列表，每项含 ``kind/file/line/target``；只做存在性判断，
+    不评估内容是否过时。
+    """
     problems: list[dict[str, str]] = []
 
     for path in list(_iter_files("src", SOURCE_SUFFIXES)) + list(
@@ -119,6 +127,7 @@ def scan() -> list[dict[str, str]]:
 
 
 def main() -> int:
+    """CLI 入口：发现问题返回 1（``--json`` 同样），无问题返回 0。"""
     problems = scan()
     if "--json" in sys.argv:
         print(json.dumps({"ok": not problems, "problems": problems}, ensure_ascii=True, indent=2))

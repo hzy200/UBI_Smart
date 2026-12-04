@@ -23,6 +23,7 @@ import ast
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -46,11 +47,13 @@ GENERATED_BANNER = (
 
 
 def parse(path: Path) -> tuple[ast.Module, list[str]]:
+    """解析源码文件，同时返回行文本（供 `comments_above` 取注释）。"""
     text = path.read_text(encoding="utf-8")
     return ast.parse(text), text.splitlines()
 
 
 def unparse(node: ast.AST | None) -> str:
+    """把 AST 还原为源码片段；空节点返回空串。"""
     return ast.unparse(node) if node is not None else ""
 
 
@@ -136,6 +139,10 @@ def frozenset_names(tree: ast.Module, varname: str) -> list[str]:
 
 
 def collect_events() -> list[dict[str, Any]]:
+    """从 events.py 的 pydantic 类抽取事件类型与字段，按事件名排序。
+
+    没有 `Literal` type 的基类（Event）会被跳过，只有具体事件进入契约。
+    """
     tree, lines = parse(SRC / "events.py")
     events: list[dict[str, Any]] = []
 
@@ -188,6 +195,7 @@ def collect_events() -> list[dict[str, Any]]:
 
 
 def render_events(events: list[dict[str, Any]]) -> tuple[str, str]:
+    """生成 events.json 与 events.md 两份文本（确定性输出）。"""
     payload = {
         "contract": "coding-agent/events",
         "version": 1,
@@ -243,6 +251,7 @@ def render_events(events: list[dict[str, Any]]) -> tuple[str, str]:
 
 
 def _split_generic(text: str) -> list[str]:
+    """按顶层逗号切分泛型参数，忽略嵌套方括号内的逗号。"""
     parts: list[str] = []
     depth = 0
     current = ""
@@ -262,6 +271,7 @@ def _split_generic(text: str) -> list[str]:
 
 
 def _ts_type(annotation: str) -> str:
+    """把 Python 类型注解近似映射为 TypeScript 类型字符串。"""
     text = annotation.strip()
     nullable = False
     if "|" in text:
@@ -340,6 +350,10 @@ LEVEL_BEHAVIOUR = {
 
 
 def collect_tools() -> dict[str, Any]:
+    """从 approve.py 的只读/写/变更集合生成工具等级契约。
+
+    shell_exec 不在此静态分级，由 policy.classify 按命令文本实时判定。
+    """
     tree, lines = parse(SRC / "graph" / "nodes" / "approve.py")
 
     # 跨模块解析工具名常量：扫 tools/ 下所有模块收集 NAME = "literal"
@@ -401,6 +415,7 @@ def yaml_str(value: str) -> str:
 
 
 def render_tools(payload: dict[str, Any]) -> str:
+    """把工具等级信息渲染成 tools.yaml（手写 YAML 转义，避免依赖 PyYAML）。"""
     out: list[str] = [
         "# 由 scripts/gen_contracts.py 从源码生成，禁止手改。",
         f"# 事实源：{payload['source']}",
@@ -440,6 +455,7 @@ def render_tools(payload: dict[str, Any]) -> str:
 
 
 def collect_audit() -> dict[str, Any]:
+    """从 audit/models.py 抽取记录类型、审批决定与按分组组织的字段。"""
     tree, lines = parse(SRC / "audit" / "models.py")
 
     kinds, decisions = [], []
@@ -502,6 +518,7 @@ def collect_audit() -> dict[str, Any]:
 
 
 def render_audit(payload: dict[str, Any]) -> str:
+    """把审计契约渲染成 audit.yaml。"""
     out: list[str] = [
         "# 由 scripts/gen_contracts.py 从源码生成，禁止手改。",
         f"# 事实源：{payload['source']}",
@@ -540,6 +557,7 @@ def render_audit(payload: dict[str, Any]) -> str:
 
 
 def collect_config() -> tuple[list[dict[str, Any]], str]:
+    """从 config.py 的 Settings 抽取全部配置项，按环境变量名排序。"""
     tree, lines = parse(SRC / "config.py")
     settings = next(
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Settings"
@@ -588,6 +606,7 @@ def collect_config() -> tuple[list[dict[str, Any]], str]:
 
 
 def render_config(fields: list[dict[str, Any]], module_doc: str) -> tuple[str, str]:
+    """生成 config.json 与 config.md 两份配置契约。"""
     payload = {
         "contract": "coding-agent/config",
         "version": 1,
@@ -645,34 +664,17 @@ def render_config(fields: list[dict[str, Any]], module_doc: str) -> tuple[str, s
 
 
 def render_dependencies() -> str:
-    """从 pyproject.toml 抽取声明的依赖范围（实测版本属环境快照，不进生成物）。"""
+    """从 pyproject.toml 抽取声明的依赖范围（实测版本属环境快照，不进生成物）。
+
+    extras 直接从 `[project.optional-dependencies]` 的键自动发现，避免新增
+    extra 后生成物漏列（历史 bug：硬编码 7 组，实际 13 组）。
+    """
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    lines = text.splitlines()
-
-    def grab(header: str) -> list[str]:
-        out: list[str] = []
-        inside = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith(header):
-                inside = True
-                continue
-            if inside:
-                if stripped.startswith("]"):
-                    break
-                if stripped.startswith('"'):
-                    out.append(stripped.strip('",'))
-        return out
-
-    runtime = grab("dependencies = [")
+    project = tomllib.loads(text).get("project", {})
+    runtime = [str(dep) for dep in (project.get("dependencies") or [])]
     groups = {
-        "dev": grab("dev = ["),
-        "ui": grab("ui = ["),
-        "web": grab("web = ["),
-        "desktop": grab("desktop = ["),
-        "secrets": grab("secrets = ["),
-        "build": grab("build = ["),
-        "embeddings": grab("embeddings = ["),
+        str(extra): [str(dep) for dep in deps]
+        for extra, deps in (project.get("optional-dependencies") or {}).items()
     }
 
     md: list[str] = [
@@ -700,8 +702,14 @@ def render_dependencies() -> str:
         "web": "`agent web`（FastAPI + uvicorn）",
         "desktop": "`agent gui`（pywebview 桌面窗口）",
         "secrets": "GUI 注入 API Key（OS 密钥环）",
+        "otel": "OpenTelemetry 追踪导出（OTLP/HTTP）",
         "build": "Windows Portable 构建（PyInstaller）",
+        "db": "A2 控制面 MySQL 驱动与迁移（pymysql / alembic）",
+        "events": "多实例 SSE 共享事件传输（Redis）",
+        "webpush": "浏览器 Web Push（VAPID）",
         "embeddings": "记忆向量检索（fastembed 本地模型）",
+        "documents": "文档读取：宿主侧 PDF/DOCX/XLSX/PPTX 解析",
+        "report": "报告导出：Markdown/DOCX/PDF",
     }
     for extra, deps in groups.items():
         md.append(f"| `{extra}` | {purpose.get(extra, '')} | {', '.join(f'`{d}`' for d in deps)} |")
@@ -719,6 +727,7 @@ def render_index(
     fields: list[dict[str, Any]],
     tools: dict[str, Any],
 ) -> str:
+    """生成契约索引页，列出各契约的事实源、产物与校验方式。"""
     return "\n".join(
         [
             GENERATED_BANNER,
@@ -762,6 +771,7 @@ COMPAT_CONTRACTS = ("events.json", "config.json", "tools.yaml", "audit.yaml")
 
 
 def _git_show(base: str, name: str) -> str | None:
+    """读取基线版本中的契约文件；不存在（新文件）时返回 None。"""
     proc = subprocess.run(
         ["git", "show", f"{base}:docs/contracts/{name}"],
         cwd=ROOT,
@@ -773,6 +783,7 @@ def _git_show(base: str, name: str) -> str | None:
 
 
 def _load_contract(name: str, text: str) -> dict[str, Any] | None:
+    """按扩展名解析契约（JSON/YAML）；缺 PyYAML 或解析失败返回 None。"""
     try:
         if name.endswith(".json"):
             return json.loads(text)
@@ -786,6 +797,7 @@ def _load_contract(name: str, text: str) -> dict[str, Any] | None:
 
 
 def _diff_events(old: dict, new: dict) -> list[str]:
+    """检测删除事件/字段、字段类型变化等破坏性变更。"""
     problems: list[str] = []
     old_events = {item["event_type"]: item for item in old.get("events", [])}
     new_events = {item["event_type"]: item for item in new.get("events", [])}
@@ -807,6 +819,7 @@ def _diff_events(old: dict, new: dict) -> list[str]:
 
 
 def _diff_config(old: dict, new: dict) -> tuple[list[str], list[str]]:
+    """返回 (破坏性变更, 提醒)；删配置项/改类型算破坏，默认值变化只提醒。"""
     problems: list[str] = []
     warnings: list[str] = []
 
@@ -830,6 +843,7 @@ def _diff_config(old: dict, new: dict) -> tuple[list[str], list[str]]:
 
 
 def _diff_tools(old: dict, new: dict) -> tuple[list[str], list[str]]:
+    """删工具或降低等级算破坏，等级升高只提醒（更严格可能影响自动化）。"""
     problems: list[str] = []
     warnings: list[str] = []
     old_tools = {item["tool"]: item for item in old.get("tools", [])}
@@ -857,6 +871,7 @@ def _diff_tools(old: dict, new: dict) -> tuple[list[str], list[str]]:
 
 
 def _diff_audit(old: dict, new: dict) -> list[str]:
+    """检测删除审计记录类型、审批决定、字段组或字段。"""
     problems: list[str] = []
 
     old_kinds = {item["kind"] for item in old.get("kinds", [])}
@@ -886,6 +901,7 @@ def _diff_audit(old: dict, new: dict) -> list[str]:
 
 
 def check_compat(base: str, allow_breaking: bool) -> int:
+    """与 git 基线比较契约兼容性；有破坏性变更且未放行时返回 1。"""
     files = build()
     breaking: list[str] = []
     warnings: list[str] = []
@@ -944,6 +960,7 @@ def check_compat(base: str, allow_breaking: bool) -> int:
 
 
 def build() -> dict[str, str]:
+    """一次性生成全部契约文件的文本（文件名 → 内容），不落盘。"""
     events = collect_events()
     events_json, events_md = render_events(events)
     tools = collect_tools()
@@ -964,6 +981,10 @@ def build() -> dict[str, str]:
 
 
 def main() -> int:
+    """CLI 入口：生成 / `--check` 漂移比对 / `--check-compat` 兼容性检查。
+
+    漂移或破坏性变更时返回 1；成功返回 0。
+    """
     if "--check-compat" in sys.argv:
         base = "HEAD"
         if "--base" in sys.argv:

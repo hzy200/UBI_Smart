@@ -15,6 +15,7 @@ DAY = "2026-10-28"
 
 
 def _store(tmp_path: Path) -> ControlStore:
+    """构造指向临时 SQLite 的 ControlStore。"""
     return ControlStore(f"sqlite:///{tmp_path / 'control.db'}")
 
 
@@ -22,6 +23,7 @@ def _confirmed(fn):  # noqa: ANN001, ANN202
     """线程池不会自动继承 contextvars，测试里显式补确认上下文。"""
 
     def wrapped(*args, **kwargs):  # noqa: ANN002, ANN003
+        """在确认写上下文中执行线程池任务。"""
         with confirmed_writes(
             actor="test", action="concurrency", source="test"
         ):
@@ -39,6 +41,7 @@ def _record(
     worker_input: int = 0,
     cost: float = 0.0,
 ) -> dict:
+    """构造一条指定摘要、epoch 与 token 的用量记录。"""
     return {
         "kind": "run_end",
         "hash": digest,
@@ -90,6 +93,10 @@ def test_usage_fallback_dialect_paths(tmp_path, monkeypatch) -> None:
 
 
 def test_resume_usage_is_counted_by_delta(tmp_path) -> None:
+    """同一 run_epoch 的 run_end 是累计快照，按增量计入而非重复相加。
+
+    重复审计记录被去重；resume 后总数取较大的累计值；新 epoch 才新增一次运行。
+    """
     store = _store(tmp_path)
     store.record_usage(
         "default", "alice", [_record(digest="h1", epoch="e1", input_tokens=40)]
@@ -137,6 +144,7 @@ def test_resume_usage_is_counted_by_delta(tmp_path) -> None:
 
 
 def test_usage_report_pages_rows_but_keeps_full_totals(tmp_path) -> None:
+    """分页只影响返回行数，totals 仍按全部数据汇总。"""
     store = _store(tmp_path)
     store.record_usage(
         "default",
@@ -157,6 +165,7 @@ def test_usage_report_pages_rows_but_keeps_full_totals(tmp_path) -> None:
 
 
 def test_quota_reserve_and_settle(tmp_path) -> None:
+    """预留占额度、超额被拒（标记 tokens）；结算后预留量归零。"""
     store = _store(tmp_path)
     store.set_quota(
         "default",
@@ -188,6 +197,7 @@ def test_quota_reserve_and_settle(tmp_path) -> None:
 
 
 def test_disabled_quota_never_blocks(tmp_path) -> None:
+    """未启用配额时预留返回 0、不占额度，即便传了很大的量。"""
     store = _store(tmp_path)
     reservation = store.reserve_quota(
         "default", "alice", DAY, tokens=10_000, cost_usd=100
@@ -198,6 +208,7 @@ def test_disabled_quota_never_blocks(tmp_path) -> None:
 
 
 def test_expired_reservation_is_reclaimed(tmp_path) -> None:
+    """过期的预留份额被回收，reserved_tokens 归零，额度可被再次使用。"""
     store = _store(tmp_path)
     store.set_quota(
         "default",
@@ -216,6 +227,7 @@ def test_expired_reservation_is_reclaimed(tmp_path) -> None:
 
 
 def test_settle_only_releases_own_reservation(tmp_path) -> None:
+    """结算一个预留只释放它自己，另一笔（不同 owner）仍占额度。"""
     store = _store(tmp_path)
     store.set_quota(
         "default",
@@ -248,6 +260,7 @@ def test_concurrent_reservations_do_not_oversubscribe(tmp_path) -> None:
     )
 
     def reserve(_index: int) -> int:
+        """尝试预留并返回成功 token 数，超额时返回 0。"""
         try:
             return store.reserve_quota(
                 "default", "alice", DAY, tokens=60
@@ -266,6 +279,7 @@ def test_concurrent_reservations_do_not_oversubscribe(tmp_path) -> None:
 
 
 def test_concurrent_settle_releases_once(tmp_path) -> None:
+    """并发结算同一预留时只会释放一次，不会把额度多退出去。"""
     store = _store(tmp_path)
     store.set_quota(
         "default",
@@ -294,6 +308,7 @@ def test_concurrent_settle_releases_once(tmp_path) -> None:
 
 
 def test_concurrent_expired_purge_reclaims_once(tmp_path) -> None:
+    """并发清理过期预留时总回收计数为 1（只真正回收一次）。"""
     store = _store(tmp_path)
     store.set_quota(
         "default",
@@ -335,6 +350,7 @@ def test_concurrent_check_only_reservations_do_not_race(tmp_path) -> None:
     failures: list[BaseException] = []
 
     def check(_index: int) -> None:
+        """执行仅检查式预留并收集异常。"""
         try:
             store.reserve_quota("default", "alice", DAY)
         except BaseException as exc:  # noqa: BLE001 - 线程里收集失败
@@ -351,9 +367,11 @@ def test_concurrent_check_only_reservations_do_not_race(tmp_path) -> None:
 
 
 def test_concurrent_usage_updates_are_not_lost(tmp_path) -> None:
+    """并发的多笔独立用量累加不丢失：8 次各 10 token 汇总为 80、8 次运行。"""
     store = _store(tmp_path)
 
     def add(index: int) -> None:
+        """写入一条独立用量记录。"""
         store.record_usage(
             "default",
             "alice",
@@ -401,6 +419,7 @@ def test_concurrent_first_cursor_insert_does_not_double_count(
     original_daily_add = store_module.ControlStore._daily_add
 
     def slow_daily_add(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        """延迟写入以放大并发窗口。"""
         time.sleep(0.15)  # 让两边都完成 SELECT 之后再写
         return original_daily_add(self, *args, **kwargs)
 
@@ -415,6 +434,7 @@ def test_concurrent_first_cursor_insert_does_not_double_count(
     errors: list[BaseException] = []
 
     def write(store, record) -> None:  # noqa: ANN001
+        """在两个 store 间同步后写入用量记录。"""
         try:
             with confirmed_writes(
                 actor="test", action="concurrency", source="test"
@@ -447,6 +467,7 @@ def test_concurrent_first_cursor_insert_does_not_double_count(
 
 
 def test_usage_report_filters_user_and_pages_offset(tmp_path) -> None:
+    """用量报表支持按用户过滤（totals 随之收窄）与 offset 翻页。"""
     store = _store(tmp_path)
     store.record_usage(
         "default", "alice", [_record(digest="u1", epoch="e1", input_tokens=10)]

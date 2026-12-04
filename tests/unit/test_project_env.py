@@ -7,6 +7,7 @@ from ubismart.identity.project_env import probe_project, workspace_mode
 
 
 def test_workspace_mode_classifies_native_and_mnt() -> None:
+    """工作区模式按路径分类 native/mnt/other。"""
     assert workspace_mode("/home/me/proj") == "native"
     assert workspace_mode("/mnt/d/proj") == "mnt"
     assert workspace_mode("/mnt") == "mnt"
@@ -15,6 +16,7 @@ def test_workspace_mode_classifies_native_and_mnt() -> None:
 
 
 def test_mnt_workspace_is_flagged_as_slow(tmp_path, monkeypatch) -> None:
+    """/mnt 工作区给出慢盘告警。"""
     monkeypatch.setattr(project_env, "_version", lambda python: "3.12.4")
     monkeypatch.setattr(project_env, "_has_pytest", lambda python: True)
     data = probe_project("/mnt/d/proj")
@@ -23,6 +25,7 @@ def test_mnt_workspace_is_flagged_as_slow(tmp_path, monkeypatch) -> None:
 
 
 def test_project_venv_is_preferred_over_system_python(tmp_path, monkeypatch) -> None:
+    """项目 .venv 优先于系统 Python。"""
     workspace = tmp_path / "proj"
     python = workspace / ".venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
@@ -45,6 +48,7 @@ def test_project_venv_is_preferred_over_system_python(tmp_path, monkeypatch) -> 
 def test_missing_venv_warns_and_falls_back_to_system_python(
     tmp_path, monkeypatch
 ) -> None:
+    """缺 venv 时告警并回退系统 Python。"""
     workspace = tmp_path / "plain"
     workspace.mkdir()
     monkeypatch.setattr(
@@ -62,6 +66,7 @@ def test_missing_venv_warns_and_falls_back_to_system_python(
 
 
 def test_package_manager_uses_most_specific_lockfile(tmp_path) -> None:
+    """包管理器按最具体的锁文件判定。"""
     workspace = tmp_path / "proj"
     workspace.mkdir()
     (workspace / "pyproject.toml").write_text("", encoding="utf-8")
@@ -79,6 +84,7 @@ def test_package_manager_uses_most_specific_lockfile(tmp_path) -> None:
 
 
 def test_missing_workspace_is_reported_without_raising(tmp_path) -> None:
+    """工作区不存在时只报告不抛异常。"""
     data = probe_project(str(tmp_path / "nope"))
     assert data["exists"] is False
     assert data["writable"] is False

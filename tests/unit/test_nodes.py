@@ -1,3 +1,10 @@
+"""图节点行为：advance / act / tools 与提示词组装。
+
+重点覆盖三件事：每步状态是否正确清零、act 是否按轮次与预算注入提示、
+tools 节点作为唯一咽喉是否正确强制审批、并把「有没有改东西」翻译成 dirty
+三态（本步/整轮/源码），供后续路由与验证判断。
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -8,8 +15,10 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 
 from ubismart.graph.nodes.act import BUDGET_EXHAUSTED_TEMPLATE, make_act_node
 from ubismart.graph.nodes.advance import advance
+from ubismart.graph.nodes.mutations import parse_git_status_porcelain
 from ubismart.graph.nodes.tools import make_tools_node
 from ubismart.llm.prompts import compose_system_prompt
+from ubismart.sandbox.wsl_exec import ExecResult
 from ubismart.session.tool_journal import ToolJournal
 from ubismart.tools.artifacts import FileArtifact, ShellArtifact, pack
 
@@ -18,14 +27,17 @@ class _EchoLLM:
     """记录收到的消息，便于断言 act 往提示里塞了什么。"""
 
     def __init__(self, reply: str = "ok") -> None:
+        """保存固定回复并初始化消息记录。"""
         self.reply = reply
         self.seen: list = []
 
     def invoke(self, messages, config=None):  # noqa: ANN001
+        """记录消息并返回固定回复的 AIMessage。"""
         self.seen = messages
         return AIMessage(content=self.reply)
 
     async def ainvoke(self, messages, config=None):  # noqa: ANN001
+        """异步委托给同步 invoke。"""
         return self.invoke(messages, config)
 
 
@@ -33,12 +45,15 @@ class _AsyncOnlyLLM:
     """只实现 `ainvoke`：一旦节点退回同步调用，这里立刻炸。"""
 
     def __init__(self) -> None:
+        """初始化调用计数。"""
         self.calls = 0
 
     def invoke(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        """一旦被同步调用就断言失败，确保节点走异步路径。"""
         raise AssertionError("不该走同步 invoke —— 那样 Ctrl-C 取消不了")
 
     async def ainvoke(self, messages, config=None):  # noqa: ANN001
+        """递增计数并返回成功回复。"""
         self.calls += 1
         return AIMessage(content="ok")
 
@@ -86,6 +101,7 @@ def test_advance_increments_step_and_resets_per_step_state() -> None:
 # ---------------- act ----------------
 
 def test_act_injects_plan_and_marks_current_step() -> None:
+    """计划渲染进系统提示：已完成步骤打「已完成」，当前步标「现在只做这一步」。"""
     llm = _EchoLLM()
     node = make_act_node(llm, max_tool_rounds=5)
     _act(
@@ -107,6 +123,7 @@ def test_act_injects_plan_and_marks_current_step() -> None:
 
 
 def test_act_injects_long_term_memories() -> None:
+    """长期记忆写入系统提示的独立小节，供模型参考。"""
     llm = _EchoLLM()
     node = make_act_node(llm, max_tool_rounds=5)
     _act(
@@ -124,6 +141,7 @@ def test_act_injects_long_term_memories() -> None:
 
 
 def test_act_without_memories_has_no_memory_section() -> None:
+    """没有记忆时不注入「长期记忆」小节，避免空标题占位。"""
     llm = _EchoLLM()
     _act(
         make_act_node(llm, max_tool_rounds=5),
@@ -156,6 +174,7 @@ def test_act_injects_verification_feedback_on_retry() -> None:
 
 
 def test_act_has_no_feedback_on_the_first_attempt() -> None:
+    """首轮（retry=0）不注入修复反馈。"""
     llm = _EchoLLM()
     _act(
         make_act_node(llm, max_tool_rounds=5, max_repair_rounds=3),
@@ -165,6 +184,7 @@ def test_act_has_no_feedback_on_the_first_attempt() -> None:
 
 
 def test_act_ignores_stale_passing_verification() -> None:
+    """上一轮残留的「通过」结果不注入修复反馈（只有 failed 才提示）。"""
     llm = _EchoLLM()
     _act(
         make_act_node(llm, max_tool_rounds=5, max_repair_rounds=3),
@@ -192,6 +212,7 @@ def test_act_goes_through_the_async_llm_api() -> None:
 
 
 def test_act_counts_rounds() -> None:
+    """每次 act 调用把 tool_rounds 递增 1，路由据此累计轮次预算。"""
     node = make_act_node(_EchoLLM(), max_tool_rounds=5)
     out = _act(node, {"messages": [HumanMessage(content="x")], "tool_rounds": 2})
     assert out["tool_rounds"] == 3
@@ -216,6 +237,7 @@ class _FakeTool:
     """返回真实工具同款的封装格式，这样 artifact 链路也被覆盖到。"""
 
     def __init__(self, name: str, result: str = "done", *, ok: bool = True) -> None:
+        """保存工具名、结果与成功标志并初始化入参记录。"""
         self.name = name
         self.result = result
         self.ok = ok
@@ -224,6 +246,7 @@ class _FakeTool:
         self.artifact = None
 
     def invoke(self, args, config=None):  # noqa: ANN001
+        """记录入参并返回打包结果与 shell 产物。"""
         self.seen = args
         artifact = self.artifact or ShellArtifact(
             command=str(args.get("command", "")), ok=self.ok
@@ -232,13 +255,16 @@ class _FakeTool:
 
 
 class _BoomTool:
+    """调用即抛错的工具桩，用于验证异常处理。"""
     name = "boom"
 
     def invoke(self, args, config=None):  # noqa: ANN001
+        """抛出 RuntimeError 模拟工具崩溃。"""
         raise RuntimeError("kaboom")
 
 
 def _tool_call(name: str, args: dict, call_id: str = "call-1") -> AIMessage:
+    """构造一条只带一个工具调用的 AIMessage。"""
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 
@@ -258,12 +284,14 @@ class _SlowReadTool:
     """只读工具的并发探针：同步 sleep，走 to_thread。"""
 
     def __init__(self, name: str, delay: float = 0.2) -> None:
+        """初始化工具名、延迟与起止时间。"""
         self.name = name
         self.delay = delay
         self.started_at = 0.0
         self.ended_at = 0.0
 
     def invoke(self, args, config=None):  # noqa: ANN001
+        """休眠指定时长并记录起止时间。"""
         self.started_at = time.perf_counter()
         time.sleep(self.delay)
         self.ended_at = time.perf_counter()
@@ -271,6 +299,7 @@ class _SlowReadTool:
 
 
 def test_a_side_effect_with_only_started_is_not_replayed(tmp_path) -> None:
+    """日志里只有 begin 没有 finish（执行中断）：结果未知，不重放且强制验证。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     args = {"path": "a.py", "content": "x", "reason": "r"}
     journal.begin("t", "call-1", "file_write", args)
@@ -295,6 +324,7 @@ def test_a_side_effect_with_only_started_is_not_replayed(tmp_path) -> None:
 
 
 def test_a_finished_side_effect_is_replayed_without_executing(tmp_path) -> None:
+    """日志里已有 finish（参数一致）：回放结果而不重复执行副作用。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     args = {"path": "a.py", "content": "x", "reason": "r"}
     journal.finish(
@@ -352,6 +382,7 @@ def test_a_reused_call_id_with_new_args_executes_instead_of_replaying(
 
 
 def test_a_side_effect_execution_is_recorded(tmp_path) -> None:
+    """真正执行副作用后写入 finished 记录，供后续回放/恢复判断。"""
     journal = ToolJournal(tmp_path / "journal.jsonl")
     tool = _FakeTool("file_write")
     node = make_tools_node([tool], journal=journal)
@@ -382,12 +413,82 @@ def test_successful_file_write_marks_path_stale() -> None:
     out = _tools_run(node, _approved_state(message), None)
     assert out["stale_paths"] == ["src/a.py"]
     assert out["file_dirty"] is True
+    assert out["code_dirty"] is True
 
     # 已记录过的路径不重复追加
     again = _tools_run(
         node, _approved_state(message, stale_paths=["src/a.py"]), None
     )
     assert again["stale_paths"] == ["src/a.py"]
+
+
+def test_report_write_marks_file_dirty_but_not_code_dirty() -> None:
+    """写审计报告是文件改动，但不是源码改动 —— 不能绕过实现护栏。"""
+    tool = _FakeTool("file_write")
+    tool.artifact = FileArtifact(
+        path="docs/discount_audit_report.md", action="write", ok=True, added=12
+    )
+    node = make_tools_node([tool])
+    message = _tool_call(
+        "file_write",
+        {
+            "path": "docs/discount_audit_report.md",
+            "content": "audit",
+            "reason": "r",
+        },
+    )
+
+    out = _tools_run(node, _approved_state(message), None)
+
+    assert out["file_dirty"] is True
+    assert out["code_dirty"] is False
+
+
+def test_write_gate_rejects_report_write_during_ensure_write() -> None:
+    """补实现阶段（require_code_write）拒绝写报告文档，且不误标 file_dirty。"""
+    tool = _FakeTool("file_write")
+    tool.artifact = FileArtifact(
+        path="docs/report.md", action="write", ok=True, added=3
+    )
+    node = make_tools_node([tool])
+    message = _tool_call(
+        "file_write",
+        {"path": "docs/report.md", "content": "report", "reason": "r"},
+    )
+
+    out = _tools_run(
+        node,
+        _approved_state(message, require_code_write=True),
+        None,
+    )
+
+    assert "补实现阶段" in out["messages"][0].content
+    assert out["file_dirty"] is False
+    assert out["code_dirty"] is False
+    assert out["require_code_write"] is True
+
+
+def test_write_gate_allows_code_and_releases_gate() -> None:
+    """写入源码会解除 require_code_write 闸门，进入正常验证流程。"""
+    tool = _FakeTool("file_write")
+    tool.artifact = FileArtifact(
+        path="app/models.py", action="write", ok=True, added=3
+    )
+    node = make_tools_node([tool])
+    message = _tool_call(
+        "file_write",
+        {"path": "app/models.py", "content": "code", "reason": "r"},
+    )
+
+    out = _tools_run(
+        node,
+        _approved_state(message, require_code_write=True),
+        None,
+    )
+
+    assert out["file_dirty"] is True
+    assert out["code_dirty"] is True
+    assert out["require_code_write"] is False
 
 
 def test_partial_file_operation_marks_dirty() -> None:
@@ -406,10 +507,12 @@ def test_partial_file_operation_marks_dirty() -> None:
     assert out["dirty"] is True
     assert out["run_dirty"] is True
     assert out["file_dirty"] is True
+    assert out["code_dirty"] is True
     assert out["stale_paths"] == ["src/a.py"]
 
 
 def test_failed_file_write_does_not_mark_stale() -> None:
+    """写失败不产生 stale 路径，避免无谓地提示模型重读。"""
     tool = _FakeTool("file_write")
     tool.artifact = FileArtifact(path="src/a.py", action="write", ok=False)
     node = make_tools_node([tool])
@@ -421,6 +524,7 @@ def test_failed_file_write_does_not_mark_stale() -> None:
 
 
 def test_readonly_tools_in_one_message_run_concurrently() -> None:
+    """同一条消息里的多个只读调用并发执行（区间重叠），而不是串行。"""
     tools = [_SlowReadTool("file_read"), _SlowReadTool("search_code")]
     node = make_tools_node(tools, max_concurrent_tools=2)
     message = AIMessage(
@@ -441,6 +545,7 @@ def test_readonly_tools_in_one_message_run_concurrently() -> None:
 
 
 def test_tools_injects_state_cwd_when_model_omits_it() -> None:
+    """模型没给 cwd 时，shell 工具回退到状态里的工作目录。"""
     tool = _FakeTool("shell_exec")
     node = make_tools_node([tool])
     message = _tool_call("shell_exec", {"command": "ls", "reason": "r"})
@@ -449,6 +554,7 @@ def test_tools_injects_state_cwd_when_model_omits_it() -> None:
 
 
 def test_tools_keeps_explicit_cwd() -> None:
+    """模型显式给出的 cwd 不被覆盖。"""
     tool = _FakeTool("shell_exec")
     node = make_tools_node([tool])
     message = _tool_call("shell_exec", {"command": "ls", "reason": "r", "cwd": "/tmp"})
@@ -457,6 +563,7 @@ def test_tools_keeps_explicit_cwd() -> None:
 
 
 def test_tools_does_not_inject_cwd_for_other_tools() -> None:
+    """cwd 注入只针对 shell 类工具，文件工具的参数保持原样。"""
     tool = _FakeTool("file_read")
     node = make_tools_node([tool])
     message = _tool_call("file_read", {"path": "a.py"})
@@ -465,18 +572,21 @@ def test_tools_does_not_inject_cwd_for_other_tools() -> None:
 
 
 def test_unknown_tool_is_reported_to_model() -> None:
+    """调用不存在的工具时回一条可读消息，而不是让图崩掉。"""
     node = make_tools_node([_FakeTool("shell_exec")])
     out = _tools_run(node, _approved_state(_tool_call("nope", {})), None)
     assert "不存在名为 nope 的工具" in out["messages"][0].content
 
 
 def test_tool_exception_is_captured_not_raised() -> None:
+    """工具抛异常被捕获成工具消息，让模型看到错误而不是中断整图。"""
     node = make_tools_node([_BoomTool()])
     out = _tools_run(node, _approved_state(_tool_call("boom", {})), None)
     assert "工具执行异常：RuntimeError: kaboom" in out["messages"][0].content
 
 
 def test_tool_results_are_paired_with_call_ids() -> None:
+    """工具结果作为 ToolMessage 回填，并带上原调的 call_id 以正确配对。"""
     node = make_tools_node([_FakeTool("shell_exec")])
     out = _tools_run(node, _approved_state(_tool_call("shell_exec", {}, call_id="abc123")), None)
     assert isinstance(out["messages"][0], ToolMessage)
@@ -489,15 +599,18 @@ class _RecordingTool(_FakeTool):
     """记录是否被调用过，用来证明被拒的调用真的没执行。"""
 
     def __init__(self, name: str) -> None:
+        """继承基础桩并标记是否被调用过。"""
         super().__init__(name)
         self.invoked = False
 
     def invoke(self, args, config=None):  # noqa: ANN001
+        """标记已调用后委托父类执行。"""
         self.invoked = True
         return super().invoke(args, config)
 
 
 def test_denied_call_is_not_executed() -> None:
+    """审批记为 denied 的调用绝不执行，返回拒绝消息。"""
     tool = _RecordingTool("shell_exec")
     node = make_tools_node([tool])
     message = _tool_call("shell_exec", {"command": "rm -rf /", "reason": "r"}, call_id="c1")
@@ -519,6 +632,7 @@ def test_missing_approval_fails_closed() -> None:
 
 
 def test_approved_call_is_executed() -> None:
+    """审批记为 approved 的调用正常执行，artifact 记录 decision=approved。"""
     tool = _RecordingTool("shell_exec")
     node = make_tools_node([tool])
     message = _tool_call("shell_exec", {"command": "pip install x", "reason": "r"}, call_id="c1")
@@ -538,9 +652,11 @@ def test_tools_sets_run_dirty_for_a_mutation() -> None:
     assert out["dirty"] is True
     assert out["run_dirty"] is True
     assert out["file_dirty"] is True
+    assert out["code_dirty"] is True
 
 
 def test_tools_does_not_set_run_dirty_for_a_read() -> None:
+    """只读调用不改任何 dirty 标志。"""
     tool = _FakeTool("file_read")
     node = make_tools_node([tool])
     message = _tool_call("file_read", {"path": "a.py"})
@@ -549,6 +665,7 @@ def test_tools_does_not_set_run_dirty_for_a_read() -> None:
     assert out["dirty"] is False
     assert out["run_dirty"] is False
     assert out["file_dirty"] is False
+    assert out["code_dirty"] is False
 
 
 def test_approvals_are_consumed_after_use() -> None:
@@ -559,6 +676,7 @@ def test_approvals_are_consumed_after_use() -> None:
 
 
 def test_denied_call_artifact_marks_decision() -> None:
+    """被拒调用的 artifact 标 rejected 且 decision=denied，供事件与审计识别。"""
     node = make_tools_node([_FakeTool("shell_exec")])
     message = _tool_call("shell_exec", {"command": "pip install x"}, call_id="c1")
     out = _tools_run(node, {"messages": [message], "approvals": {"c1": "denied"}}, None)
@@ -582,6 +700,7 @@ def test_denied_non_file_tool_is_not_labeled_as_a_file_tool() -> None:
 
 
 def test_denied_file_tool_still_gets_a_file_artifact() -> None:
+    """文件工具即使被拒也产出文件类 artifact，事件层才不会标错成命令工具。"""
     node = make_tools_node([_FakeTool("file_edit")])
     message = _tool_call("file_edit", {"path": "a.py"}, call_id="c1")
     out = _tools_run(node, {"messages": [message], "approvals": {"c1": "denied"}}, None)
@@ -591,6 +710,7 @@ def test_denied_file_tool_still_gets_a_file_artifact() -> None:
 # ---------------- dirty：变更必须触发验证 ----------------
 
 def test_named_mutation_tool_marks_dirty() -> None:
+    """有名的变更工具（file_edit 等）执行后置 dirty，触发后续验证。"""
     node = make_tools_node([_FakeTool("file_edit")])
     message = _tool_call("file_edit", {"path": "a.py"})
     out = _tools_run(node, _approved_state(message), None)
@@ -618,9 +738,11 @@ def test_shell_mutation_marks_dirty() -> None:
     assert out["dirty"] is True
     # shell 可能只改了缓存/产物，不能当作“源码已改”的证据。
     assert out["file_dirty"] is False
+    assert out["code_dirty"] is False
 
 
 def test_shell_git_add_marks_dirty() -> None:
+    """git add 属于工作区变更，置 dirty 但不视为源码改动。"""
     node = make_tools_node([_FakeTool("shell_exec")])
     message = _tool_call("shell_exec", {"command": "git add src/", "reason": "r"})
     out = _tools_run(node, _approved_state(message), None)
@@ -656,6 +778,7 @@ def test_failed_file_edit_does_not_mark_dirty() -> None:
 
 
 def test_shell_read_does_not_mark_dirty() -> None:
+    """只读 shell 命令（ls 等）不置 dirty。"""
     node = make_tools_node([_FakeTool("shell_exec")])
     message = _tool_call("shell_exec", {"command": "ls -la", "reason": "r"})
     out = _tools_run(node, _approved_state(message), None)
@@ -663,6 +786,7 @@ def test_shell_read_does_not_mark_dirty() -> None:
 
 
 def test_denied_shell_mutation_does_not_mark_dirty() -> None:
+    """被拒的 shell 变更没真正执行，不置 dirty。"""
     node = make_tools_node([_FakeTool("shell_exec")])
     message = _tool_call("shell_exec", {"command": "sed -i 's/a/b/' f.py"}, call_id="c1")
     out = _tools_run(node, {"messages": [message], "approvals": {"c1": "denied"}}, None)
@@ -677,7 +801,72 @@ def test_shell_mutation_warns_about_missing_snapshot() -> None:
     assert "没有快照留底" in out["messages"][0].content
 
 
+class _GitStatusSandbox:
+    """只回应 `git status --porcelain` 的沙箱，用于验证改动探测。"""
+
+    def __init__(self, stdout: str) -> None:
+        """保存固定 stdout 并初始化命令记录。"""
+        self.stdout = stdout
+        self.commands: list[str] = []
+
+    def run(self, command: str, *, cwd: str | None = None, timeout: int | None = None):
+        """记录命令并返回预设 stdout 的成功结果。"""
+        self.commands.append(command)
+        return ExecResult(
+            command=command,
+            exit_code=0,
+            stdout=self.stdout,
+            stderr="",
+            duration_ms=1,
+        )
+
+
+def test_parse_git_status_porcelain_extracts_paths() -> None:
+    """解析 porcelain 输出取变更路径：重命名取新名，忽略 .agent 与 __pycache__。"""
+    paths = parse_git_status_porcelain(
+        " M src/a.py\n"
+        "?? tests/test_new.py\n"
+        "R  old.py -> new.py\n"
+        "?? .agent/tmp.json\n"
+        "?? src/__pycache__/x.pyc\n"
+    )
+
+    assert paths == ["src/a.py", "tests/test_new.py", "new.py"]
+
+
+def test_shell_detects_workspace_changes_without_snapshot() -> None:
+    """有写权限时，shell 执行后比对 git status 检测改动，记录变更路径。"""
+    sandbox = _GitStatusSandbox(" M src/a.py\n?? notes.txt\n")
+    node = make_tools_node(
+        [_FakeTool("shell_exec")], sandbox=sandbox, allow_write=True
+    )
+    message = _tool_call("shell_exec", {"command": "python tool.py", "reason": "r"})
+
+    out = _tools_run(node, _approved_state(message), None)
+
+    assert out["dirty"] is True
+    assert out["run_dirty"] is True
+    assert out["shell_mutated_paths"] == ["src/a.py", "notes.txt"]
+    # 仍不能拿 shell 当“源码已改”的证明。
+    assert out["file_dirty"] is False
+    assert sandbox.commands == ["git status --porcelain"]
+
+
+def test_shell_detection_is_disabled_without_write_access() -> None:
+    """没有 --write 时不跑 git status 探测，也不产生变更路径。"""
+    sandbox = _GitStatusSandbox(" M src/a.py\n")
+    node = make_tools_node([_FakeTool("shell_exec")], sandbox=sandbox)
+    message = _tool_call("shell_exec", {"command": "ls -la", "reason": "r"})
+
+    out = _tools_run(node, _approved_state(message), None)
+
+    assert out["dirty"] is False
+    assert out["shell_mutated_paths"] == []
+    assert sandbox.commands == []
+
+
 def test_shell_read_has_no_snapshot_warning() -> None:
+    """只读 shell 不出现「没有快照留底」提示。"""
     node = make_tools_node([_FakeTool("shell_exec")])
     message = _tool_call("shell_exec", {"command": "ls -la", "reason": "r"})
     out = _tools_run(node, _approved_state(message), None)
@@ -695,14 +884,27 @@ def test_file_edit_has_no_snapshot_warning() -> None:
 
 @pytest.mark.parametrize("allow_write", [True, False])
 def test_compose_without_plan_is_just_base_plus_permission(allow_write: bool) -> None:
+    """没有计划时不出现计划小节，只保留基础提示 + 会话权限。"""
     out = compose_system_prompt(plan=None, allow_write=allow_write)
     assert "当前任务计划" not in out
     assert "会话权限" in out
 
 
 def test_compose_states_readonly_permission() -> None:
+    """权限叙述随 allow_write 切换：无写为 L0，有写为 L1。"""
     assert "L0 只读" in compose_system_prompt(allow_write=False)
     assert "L1 低风险写" in compose_system_prompt(allow_write=True)
+
+
+def test_skills_index_is_injected_after_project_instructions() -> None:
+    """技能索引排在项目指令之后，二者都在提示里且顺序固定。"""
+    out = compose_system_prompt(
+        project_instructions="项目规则-AAA",
+        skills_index="可用技能-BBB",
+    )
+    assert "项目规则-AAA" in out
+    assert "可用技能-BBB" in out
+    assert out.index("项目规则-AAA") < out.index("可用技能-BBB")
 
 
 def test_the_permission_narrative_does_not_contradict_the_policy() -> None:
@@ -722,6 +924,7 @@ def test_the_permission_narrative_does_not_contradict_the_policy() -> None:
 
 
 def test_compose_with_empty_memories_omits_section() -> None:
+    """记忆为空列表或 None 时都不出现「长期记忆」小节。"""
     assert "长期记忆" not in compose_system_prompt(memories=[])
     assert "长期记忆" not in compose_system_prompt(memories=None)
 
@@ -751,6 +954,7 @@ def test_nudge_tells_the_model_why_it_is_back() -> None:
 
 
 def test_no_nudge_hint_when_the_step_produced_changes() -> None:
+    """本步已产生改动时不出现「没有产生改动」的催促提示。"""
     from ubismart.llm.prompts import compose_system_prompt
 
     prompt = compose_system_prompt(plan=["实现折扣"], step_idx=0, empty_step=False)

@@ -33,6 +33,7 @@ class RepoProfile:
 
     @property
     def known(self) -> bool:
+        """是否探到了仓库规模；`file_count > 0` 才算已知，0 表示探测失败。"""
         return self.file_count > 0
 
 
@@ -181,6 +182,7 @@ def should_orchestrate(
     settings: Settings,
     *,
     prior: WidthPrior | None = None,
+    min_files: int | None = None,
 ) -> bool:
     """是否值得进入 orchestrated 子图。
 
@@ -191,10 +193,13 @@ def should_orchestrate(
     """
     if not settings.orchestrator_enabled:
         return False
-    if (
-        not profile.known
-        or profile.file_count < settings.orchestrator_min_files
-    ):
+    # 场景可以收紧或放宽规模阈值；未显式给出时保持全局默认，行为不变。
+    threshold_files = (
+        int(min_files)
+        if min_files is not None and int(min_files) > 0
+        else int(settings.orchestrator_min_files)
+    )
+    if not profile.known or profile.file_count < threshold_files:
         return False
     if not bool(getattr(settings, "orchestrator_smart_entry", True)):
         return True

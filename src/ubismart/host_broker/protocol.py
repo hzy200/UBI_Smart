@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 PROTOCOL_VERSION = 2
+# 编解码两侧都按 1 MiB 拒绝，防止超大帧打爆内存（红队 R9）。
 MAX_FRAME_BYTES = 1024 * 1024
 
 # 错误码与 docs/HOST_BROKER.md §3.4 保持一致。
@@ -52,6 +53,7 @@ GRANT_RATE_LIMITED = "GRANT_RATE_LIMITED"
 GRANT_USED = "GRANT_USED"
 INTERNAL = "INTERNAL"
 
+# 允许的帧类型白名单；不在此集合的类型一律 fail closed。
 SUPPORTED_TYPES = frozenset(
     {
         "hello",
@@ -71,13 +73,21 @@ SUPPORTED_TYPES = frozenset(
 
 
 class ProtocolError(RuntimeError):
+    """帧解析/校验错误；`code` 可直接作为协议错误码回传。
+
+    解码阶段不做任何“尽力修复”，畸形输入一律抛错并由上层断开。
+    """
+
     def __init__(self, code: str, message: str) -> None:
+        """保存错误码与消息，并生成 `code: message` 摘要。"""
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
 
 
 def _mapping(value: Any, name: str) -> dict[str, Any]:
+    """把可选字段强制为 dict；`None` 视为空对象，其他类型拒绝。"""
+
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -87,6 +97,12 @@ def _mapping(value: Any, name: str) -> dict[str, Any]:
 
 @dataclass(frozen=True, slots=True)
 class Frame:
+    """一个 A2L 协议帧；所有字段都可选，由 `type` 决定必填项。
+
+    客户端按 `id` 关联在途请求（红队 R1：伪造 id 无法劫持），
+    服务端按 `op_id` 做幂等与取消。帧本身不承载授权，授权仍是本地 grant。
+    """
+
     type: str
     id: str = ""
     v: int = PROTOCOL_VERSION
@@ -104,6 +120,8 @@ class Frame:
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        """导出线上 JSON 结构；省略假值字段以减小帧体积。"""
+
         out: dict[str, Any] = {"v": self.v, "type": self.type}
         for key in ("id", "op_id", "kind", "grant_id", "status", "error_code", "error"):
             value = getattr(self, key)
@@ -125,6 +143,11 @@ class Frame:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> Frame:
+        """从 JSON 对象构造帧并校验类型/版本/必填字段。
+
+        未知类型、版本不符、字段类型错误都抛 `ProtocolError`（fail closed）。
+        """
+
         if not isinstance(payload, dict):
             raise ProtocolError("MALFORMED_FRAME", "帧必须是 JSON 对象")
         frame_type = str(payload.get("type") or "").strip()
@@ -182,6 +205,8 @@ class Frame:
 
 
 def _validate(frame: Frame) -> None:
+    """按帧类型校验必填字段；缺失即拒绝，不做默认填充。"""
+
     if frame.type == "request":
         if not frame.id or not frame.op_id or not frame.kind:
             raise ProtocolError(
@@ -199,6 +224,8 @@ def _validate(frame: Frame) -> None:
 
 
 def encode_frame(frame: Frame) -> str:
+    """序列化并检查帧大小上限；超限抛 `FRAME_TOO_LARGE`。"""
+
     raw = json.dumps(frame.to_dict(), ensure_ascii=False, separators=(",", ":"))
     if len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
         raise ProtocolError("FRAME_TOO_LARGE", "帧超过 1 MiB")
@@ -206,6 +233,8 @@ def encode_frame(frame: Frame) -> str:
 
 
 def decode_frame(raw: str | bytes) -> Frame:
+    """从 UTF-8 字符串/字节解析帧；先查大小再解析 JSON，畸形即拒绝。"""
+
     if isinstance(raw, bytes):
         try:
             raw = raw.decode("utf-8")
@@ -223,6 +252,8 @@ def decode_frame(raw: str | bytes) -> Frame:
 
 
 def _new_id() -> str:
+    """生成帧 id；必须不可预测，避免被服务端猜中后伪造响应。"""
+
     return uuid.uuid4().hex
 
 
@@ -234,6 +265,8 @@ def make_hello(
     nonce: str = "",
     server_fingerprint: str = "",
 ) -> Frame:
+    """A3→A2L 握手请求；nonce 一次性，用于防重放与设备证明绑定。"""
+
     return Frame(
         type="hello",
         id=_new_id(),
@@ -259,6 +292,8 @@ def make_hello_ok(
     nonce: str = "",
     attestation: dict[str, str] | None = None,
 ) -> Frame:
+    """A2L 握手应答；如实标注 security_tier/threat_model，并回带 nonce 与证明。"""
+
     meta = {
         "broker_id": str(broker_id or ""),
         "security_tier": str(security_tier or ""),
@@ -280,6 +315,8 @@ def make_hello_ok(
 
 
 def make_heartbeat() -> Frame:
+    """心跳帧；对端原样回心跳以维持在线状态。"""
+
     return Frame(type="heartbeat", id=_new_id())
 
 
@@ -293,6 +330,8 @@ def make_request(
     deadline_ms: int | None = None,
     request_id: str | None = None,
 ) -> Frame:
+    """构造 typed op 请求；`op_id` 是幂等键，写/执行/安装不可盲目重放。"""
+
     return Frame(
         type="request",
         id=request_id or _new_id(),
@@ -314,6 +353,8 @@ def make_response(
     error_code: str = "",
     error: str = "",
 ) -> Frame:
+    """构造对请求的响应；`id` 沿用请求 id，客户端据此匹配在途请求。"""
+
     return Frame(
         type="response",
         id=request.id,
@@ -333,6 +374,8 @@ def make_error(
     *,
     data: dict[str, Any] | None = None,
 ) -> Frame:
+    """构造 `status=error` 的响应；`code` 必须是协议错误码。"""
+
     return make_response(
         request,
         status="error",
@@ -343,6 +386,8 @@ def make_error(
 
 
 def make_cancel(op_id: str, *, request_id: str | None = None) -> Frame:
+    """构造取消帧；按 `op_id` 取消在途任务，不依赖原请求 id。"""
+
     return Frame(
         type="cancel", id=request_id or _new_id(), op_id=str(op_id or "")
     )
@@ -358,6 +403,8 @@ def make_grant_request(
     one_shot: bool = False,
     request_id: str | None = None,
 ) -> Frame:
+    """构造本地授权请求；A2L 用本地同意 UI 处理，A3 不能代为批准。"""
+
     return Frame(
         type="grant.request",
         id=request_id or _new_id(),
@@ -373,6 +420,8 @@ def make_grant_request(
 
 
 def make_grant_pending(request: Frame) -> Frame:
+    """通知对端授权已进入本地待确认状态（用户仍在看对话框）。"""
+
     return Frame(type="grant.pending", id=request.id)
 
 
@@ -383,6 +432,8 @@ def make_grant_granted(
     expires_at: str,
     one_shot: bool = False,
 ) -> Frame:
+    """回应本地已批准；只回传 grant_id/过期时间，scope/TTL 留在 A2L。"""
+
     return Frame(
         type="grant.granted",
         id=request.id,
@@ -395,6 +446,8 @@ def make_grant_granted(
 
 
 def make_grant_denied(request: Frame, *, reason: str = "") -> Frame:
+    """回应本地已拒绝（用户拒绝或参数非法）；不产生 grant。"""
+
     return Frame(
         type="grant.denied",
         id=request.id,
@@ -403,6 +456,8 @@ def make_grant_denied(request: Frame, *, reason: str = "") -> Frame:
 
 
 def make_grant_revoke(grant_id: str) -> Frame:
+    """构造撤销通知；撤销在本地即时生效，服务端只做索引。"""
+
     return Frame(type="grant.revoke", grant_id=str(grant_id or ""))
 
 

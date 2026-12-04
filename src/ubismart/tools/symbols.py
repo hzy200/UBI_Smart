@@ -33,6 +33,8 @@ SYMBOL_SEARCH_DESCRIPTION = """\
 
 
 class SymbolSearchInput(BaseModel):
+    """`symbol_search` 的参数；`limit` 上限 50，避免一次返回过多定义。"""
+
     query: str = Field(description="符号名或名字片段，例如 DiscountService")
     limit: int = Field(default=20, ge=1, le=50)
     reason: str = Field(description="搜索这个符号的意图，一句话说明")
@@ -44,12 +46,24 @@ def build_symbol_tool(
     *,
     allow_lsp: bool = True,
 ) -> BaseTool:
+    """构建 `symbol_search` 工具：优先 LSP，失败后回退 Python AST 索引。
+
+    参数：
+    - `settings`：`lsp_command`/`lsp_timeout` 控制 LSP；`symbol_index_ttl_s`
+      控制 AST 索引缓存时长。
+    - `sandbox`：用于采集 Python 源码。
+    - `allow_lsp`：False 时直接走 AST（只读会话或 LSP 未配置）。
+
+    LSP 首次失败后会被永久禁用（`lsp_disabled=True`），避免每次调用都等超时；
+    AST 索引带 TTL 缓存，TTL<=0 时每次重建。
+    """
     root = resolve_workspace(settings, sandbox)
     lsp_lock = threading.Lock()
     lsp_client: LspClient | None = None
     lsp_disabled = not allow_lsp
 
     def _lsp_symbols(query: str, limit: int) -> list[Symbol] | None:
+        """通过 LSP `workspace/symbol` 查询；不可用或失败返回 None 以回退 AST。"""
         nonlocal lsp_client, lsp_disabled
         if not allow_lsp or not settings.lsp_command or lsp_disabled:
             return None
@@ -74,6 +88,7 @@ def build_symbol_tool(
     cached_at = 0.0
 
     def _ast_symbols(query: str, limit: int) -> list[Symbol]:
+        """基于 AST 的降级检索；按名/限定名包含匹配，结果按路径与行号排序。"""
         nonlocal cached_symbols, cached_at
         ttl = float(getattr(settings, "symbol_index_ttl_s", 10.0) or 0.0)
         now = time.monotonic()
@@ -99,6 +114,7 @@ def build_symbol_tool(
         return matches[: max(1, int(limit))]
 
     def _run(query: str, limit: int = 20, reason: str = "") -> str:
+        """工具入口：先 LSP 后 AST，输出按 `max_output_chars` 截断。"""
         symbols = _lsp_symbols(query, limit)
         if not symbols:
             symbols = _ast_symbols(query, limit)

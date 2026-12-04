@@ -14,6 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class Event(BaseModel):
+    """所有领域事件的基类：不可变（frozen）的 pydantic 模型。
+
+    `type` 是判别字段，子类用 `Literal[...]` 收紧成固定值，便于前端按
+    `type` 分发。模型整体不可变，避免下游误改已发出的事件。
+    """
+
     model_config = ConfigDict(frozen=True)
 
     type: str = ""
@@ -551,6 +557,8 @@ class RunFailed(Event):
     worker_output_tokens: int | None = None
 
 
+# 全部领域事件的联合类型。新增事件必须同时加入这里，前端事件映射与
+# `docs/contracts/events.*` 才会覆盖到（契约由 `gen_contracts.py` 生成）。
 EventType = (
     PlanCreated
     | PlanRevised

@@ -19,6 +19,7 @@ from ubismart.web.routes.workspaces import (
 
 
 def _store(tmp_path) -> WorkspaceStore:
+    """建独立的控制面库并初始化工作区表，策略根限定在 /srv/ws 与 /mnt/d。"""
     engine = create_engine(
         f"sqlite:///{tmp_path / 'control.db'}", future=True
     )
@@ -37,6 +38,7 @@ def _client(
     settings: Settings | None = None,
     agent_client: object | None = None,
 ) -> tuple[TestClient, dict[str, str]]:
+    """装配工作区路由并用可变更的 holder 覆盖当前用户，便于切换租户。"""
     app = FastAPI()
     register_workspace_registry_routes(
         app,
@@ -58,6 +60,7 @@ def _client(
 
 
 def test_create_managed_workspace_is_provisioning(tmp_path) -> None:
+    """托管来源（upload）创建后处于 provisioning，根目录按租户/用户/名称生成。"""
     client, _ = _client(_store(tmp_path))
     response = client.post(
         "/api/workspaces",
@@ -72,6 +75,7 @@ def test_create_managed_workspace_is_provisioning(tmp_path) -> None:
 
 
 def test_create_local_import_with_root_is_active(tmp_path) -> None:
+    """本地导入并给出合法 root_path 时，工作区直接是 active。"""
     client, _ = _client(_store(tmp_path))
     response = client.post(
         "/api/workspaces",
@@ -86,6 +90,7 @@ def test_create_local_import_with_root_is_active(tmp_path) -> None:
 
 
 def test_managed_source_rejects_manual_root(tmp_path) -> None:
+    """托管来源不允许客户端指定 root_path（应服务端生成），否则 400。"""
     client, _ = _client(_store(tmp_path))
     response = client.post(
         "/api/workspaces",
@@ -99,6 +104,7 @@ def test_managed_source_rejects_manual_root(tmp_path) -> None:
 
 
 def test_create_rejects_outside_root(tmp_path) -> None:
+    """root_path 落在允许根之外（如 /etc）时拒绝，返回 400。"""
     client, _ = _client(_store(tmp_path))
     response = client.post(
         "/api/workspaces",
@@ -112,6 +118,7 @@ def test_create_rejects_outside_root(tmp_path) -> None:
 
 
 def test_get_update_and_delete(tmp_path) -> None:
+    """工作区生命周期：创建后可查、可改名/配额，删除后默认列表隐藏、带参数可查。"""
     client, _ = _client(_store(tmp_path))
     created = client.post(
         "/api/workspaces",
@@ -147,6 +154,7 @@ def test_get_update_and_delete(tmp_path) -> None:
 
 
 def test_tenant_isolation(tmp_path) -> None:
+    """切换用户后看不到他人工作区：列表为空，查/删均返回 404。"""
     client, holder = _client(_store(tmp_path), user="alice")
     created = client.post(
         "/api/workspaces",
@@ -166,6 +174,7 @@ def test_tenant_isolation(tmp_path) -> None:
 
 
 def test_registry_disabled_returns_404(tmp_path) -> None:
+    """关闭工作区注册表时所有相关端点返回 404（路由未挂载）。"""
     client, _ = _client(_store(tmp_path), enabled=False)
     assert client.get("/api/workspaces").status_code == 404
     assert (
@@ -177,11 +186,13 @@ def test_registry_disabled_returns_404(tmp_path) -> None:
 
 
 def test_registry_without_store_returns_503() -> None:
+    """注册表启用但缺少存储时返回 503（服务不可用而非 500）。"""
     client, _ = _client(None, enabled=True)
     assert client.get("/api/workspaces").status_code == 503
 
 
 def test_empty_display_name_is_rejected(tmp_path) -> None:
+    """display_name 为空触发请求校验错误（422）。"""
     client, _ = _client(_store(tmp_path))
     response = client.post(
         "/api/workspaces", json={"display_name": "", "source": "upload"}
@@ -191,6 +202,7 @@ def test_empty_display_name_is_rejected(tmp_path) -> None:
 
 @pytest.mark.parametrize("source", ["upload", "template"])
 def test_template_sources_generate_root(tmp_path, source: str) -> None:
+    """upload/template 等托管来源都由服务端在租户根下生成 root_path。"""
     client, _ = _client(_store(tmp_path))
     response = client.post(
         "/api/workspaces",
@@ -229,8 +241,13 @@ def test_host_default_workspace_is_registered_once(tmp_path) -> None:
 
 
 def test_registered_host_workspace_keeps_a2l_id(tmp_path) -> None:
+    """POST /api/workspaces/host 注册 host 目录后复用同一行，不产生重复项目。"""
+
     class _AgentClient:
+        """假 A2L 客户端：注册 host 目录时返回固定的 workspace/handle。"""
+
         async def register_host_workspace(self, _context):
+            """返回固定的 host 工作区注册结果。"""
             return {
                 "workspace_id": "ws_picked",
                 "root_handle": "h_picked",

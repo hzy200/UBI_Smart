@@ -15,53 +15,68 @@ from ubismart.tools.code_intel import (
 
 
 class _FS:
+    """最小文件系统桩：可切换「不是普通文件」与读取失败两种分支。"""
+
     is_file = True
     content = "def f():\n    pass\n"
 
     def probe(self, path: str):
+        """回显拼接后的路径与存在/是否文件元数据。"""
         return f"/tmp/ws/{path}", SimpleNamespace(
             exists=True, is_file=self.is_file
         )
 
     def read_text(self, _path: str, max_bytes: int = 0) -> str:
+        """非文件时抛越权错误，否则返回预置内容。"""
         if not self.is_file:
             raise SandboxPathError("not a file")
         return self.content
 
 
 class _Lsp:
+    """假 LSP 客户端：`fail=True` 时查询抛错，用于验证降级与去重启动。"""
+
     def __init__(self, **_kwargs) -> None:
+        """初始化关闭/失败标志与诊断行。"""
         self.closed = False
         self.fail = False
         self.diagnostics_rows: list[dict] = []
 
     def initialize(self) -> None:
+        """初始化桩：无需真实握手。"""
         pass
 
     def alive(self) -> bool:
+        """未关闭即视为存活。"""
         return not self.closed
 
     def did_open(self, path: str, text: str) -> None:
+        """打开文档桩：本测试不依赖真实打开。"""
         pass
 
     def definition(self, path: str, line: int, column: int):
+        """失败标志置位时抛错，否则返回当前光标位置。"""
         if self.fail:
             raise RuntimeError("lsp crashed")
         return [(path, line, column)]
 
     def references(self, path: str, line: int, column: int):
+        """返回下一行的引用位置。"""
         return [(path, line + 1, column)]
 
     def diagnostics(self, path: str, *, wait: float):
+        """失败标志置位时抛错，否则返回预置诊断行。"""
         if self.fail:
             raise RuntimeError("lsp crashed")
         return self.diagnostics_rows
 
     def close(self) -> None:
+        """标记客户端已关闭。"""
         self.closed = True
 
 
 def _tool(monkeypatch, *, allow_lsp: bool = True, lsp_command: str = "lsp"):
+    """构造 code_intel 工具，并把 FS/LSP 替换成假实现，返回工具与假 LSP。"""
     import ubismart.tools.code_intel as module
 
     fake = _Lsp()
@@ -80,11 +95,13 @@ def _tool(monkeypatch, *, allow_lsp: bool = True, lsp_command: str = "lsp"):
 
 
 def _invoke(tool, **args):
+    """调用工具并解包成 (正文, artifact) 便于断言。"""
     text, artifact = unpack(tool.invoke(args))
     return text, artifact
 
 
 def test_disabled_and_unconfigured_are_skipped(monkeypatch) -> None:
+    """只读会话或未配置 LSP 时标记 skipped，正文说明原因而非报错。"""
     tool, _ = _tool(monkeypatch, allow_lsp=False)
     text, artifact = _invoke(
         tool, action="definition", path="a.py", reason="x"
@@ -99,6 +116,7 @@ def test_disabled_and_unconfigured_are_skipped(monkeypatch) -> None:
 
 
 def test_file_errors_are_reported(monkeypatch) -> None:
+    """目标不是普通文件、或读取越权时，返回 ok=False 并给出可读原因。"""
     tool, _ = _tool(monkeypatch)
     original = _FS.is_file
     try:
@@ -114,7 +132,9 @@ def test_file_errors_are_reported(monkeypatch) -> None:
     import ubismart.tools.code_intel as module
 
     class _Broken(_FS):
+        """读取必失败的 FS 桩，用于验证越权/读取错误分支。"""
         def read_text(self, *_args, **_kwargs):
+            """无条件抛 SandboxPathError，模拟读取被拒。"""
             raise SandboxPathError("denied")
 
     module.SandboxFs = lambda _sandbox, _root: _Broken()
@@ -125,6 +145,7 @@ def test_file_errors_are_reported(monkeypatch) -> None:
 
 
 def test_definition_references_and_diagnostics(monkeypatch) -> None:
+    """定义/引用/诊断三种查询渲染成 path:line:col 与分级诊断文本。"""
     tool, fake = _tool(monkeypatch)
     text, artifact = _invoke(
         tool, action="definition", path="a.py", line=2, column=3, reason="定位"
@@ -152,6 +173,7 @@ def test_definition_references_and_diagnostics(monkeypatch) -> None:
 
 
 def test_lsp_failure_disables_client_and_truncates(monkeypatch) -> None:
+    """LSP 崩溃后禁用客户端、后续调用直接跳过，避免反复重启拖慢流程。"""
     tool, fake = _tool(monkeypatch)
     fake.fail = True
     text, artifact = _invoke(
@@ -176,6 +198,7 @@ def test_lsp_failure_disables_client_and_truncates(monkeypatch) -> None:
 
 
 def test_render_helpers() -> None:
+    """渲染函数：空结果给出占位文案，行号从 0 基偏移转换为 1 基展示。"""
     assert _render_locations([]) == "未找到位置。"
     assert _render_locations([("a.py", 1, 2)]) == "a.py:1:2"
     assert _render_diagnostics([]) == "没有诊断。"

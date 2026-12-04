@@ -25,7 +25,13 @@ from .usage_report import _usage_row
 
 
 class UsageReserveMixin:
-    """`UsageMixin` 的配额预留、结算与清理。"""
+    """`UsageMixin` 的配额预留、结算与清理。
+
+    生命周期：运行前 `reserve_quota` 原子预留 → 运行中用量由 `record_usage`
+    累加 → 运行后 `settle_quota` 释放预留。**预留与记账是两套账**：
+    `reserved_*` 只是对额度的占用，结算时只减预留、不动已用；实际花费由
+    审计记账单独累加，避免重复计数。
+    """
 
     def purge_usage_events(self, before_ts: str) -> int:
         """删除指定时间之前的 run_end 快照；日汇总不受影响。"""
@@ -73,6 +79,7 @@ class UsageReserveMixin:
         return purged
 
     def get_quota(self, tenant: str, user: str) -> dict[str, Any]:
+        """读取用户配额；无记录时返回“未启用”默认值。只读查询。"""
         with Session(self.engine) as session:
             row = session.get(ControlUserQuota, (str(tenant), str(user)))
             return _quota_row(row)
@@ -87,6 +94,11 @@ class UsageReserveMixin:
         enabled: bool,
         updated_by: str = "",
     ) -> dict[str, Any]:
+        """upsert 用户配额并返回最新值。
+
+        限额负值夹到 0（0 在判定中表示该维度不限额）；`enabled=False` 时
+        `reserve_quota` 直接放行不预留。单事务“查后写”，`flush` 后回读投影。
+        """
         with Session(self.engine) as session, session.begin():
             row = session.get(ControlUserQuota, (str(tenant), str(user)))
             if row is None:
@@ -101,6 +113,7 @@ class UsageReserveMixin:
             return _quota_row(row)
 
     def get_usage_day(self, tenant: str, user: str, day: str) -> dict[str, Any]:
+        """读取某用户某日的用量汇总；无记录时返回全零默认值。只读查询。"""
         with Session(self.engine) as session:
             row = session.get(
                 ControlUserUsageDaily, (str(tenant), str(user), str(day))

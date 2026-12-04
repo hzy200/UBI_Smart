@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from ubismart.config import Settings
 from ubismart.graph.state import AgentState
 from ubismart.llm.deepseek import with_json_output
+from ubismart.llm.prompts import scenario_prompt_for
 from ubismart.orchestrator.contracts import (
     TaskContract,
     TaskSpec,
@@ -29,6 +30,7 @@ from ubismart.orchestrator.parallelism import (
 from ubismart.orchestrator.state import request_of
 from ubismart.orchestrator.survey import compact_repo_summary
 from ubismart.orchestrator.workflow_builder import build_dynamic_plan
+from ubismart.scenarios import get_profile, profile_ids
 from ubismart.session.recovery import retry_async
 
 
@@ -43,6 +45,8 @@ class WorkflowPlan(BaseModel):
         "architecture_change",
     ] = "direct"
     reason: str = ""
+    # 仅在 AGENT_SCENARIO_LLM_RESOLVE 开启时采纳；未知值回退 general。
+    scenario: str = "general"
     contract: TaskContract | None = None
     tasks: list[TaskSpec] = Field(default_factory=list)
     degraded: bool = False
@@ -168,6 +172,7 @@ def _write_available(
     state: AgentState, summary: dict[str, Any], settings: Settings,
     allow_write: bool,
 ) -> bool:
+    """写编排是否可用：开关 + 会话 --write + git 仓库根 + (干净或修复轮)。"""
     fix_mode = bool(state.get("orchestrator_fix_mode"))
     return bool(
         settings.orchestrator_write_enabled
@@ -181,6 +186,7 @@ def _write_available(
 def _forced_result(
     state: AgentState, write_available: bool
 ) -> dict[str, Any] | None:
+    """修复轮强制工作流：合法时直接返回，写模板不可用则降级为只读并行。"""
     forced = str(state.get("force_workflow") or "").strip()
     if forced not in _FORCED_WORKFLOWS:
         return None
@@ -203,6 +209,7 @@ def _dynamic_result(
     settings: Settings,
     write_available: bool,
 ) -> dict[str, Any] | None:
+    """信号足够强时用动态图构建器直接出计划；否则返回 None 回退四模板。"""
     built = build_dynamic_plan(
         request,
         summary,
@@ -225,6 +232,7 @@ def _dynamic_result(
 def _plan_prompts(
     settings: Settings, write_available: bool
 ) -> tuple[str, str]:
+    """拼出 (workflow 提示, 任务图提示)，按写能力/顺序写开关裁剪规则。"""
     # 规则不确定时一次调用同时拿到 workflow 和任务图，省掉
     # select → plan 的第二次 LLM 往返。
     from ubismart.orchestrator.plan import (
@@ -258,6 +266,14 @@ def _plan_prompts(
             " stage 更小的 implement；同一 stage 仍必须写范围不重叠"
             "且不能互相依赖。"
         )
+    if settings.scenario_llm_resolve:
+        allowed = [pid for pid in profile_ids() if pid != "network_lab"]
+        workflow_prompt += (
+            "\n另外输出 scenario 字段，从 "
+            + "/".join(allowed)
+            + " 中选一个；不确定时填 general。"
+            "network_lab 只能由用户显式选择，不要自动填。"
+        )
     return workflow_prompt, task_prompt
 
 
@@ -267,7 +283,9 @@ def _decision_body(
     session_brief: str,
     recovery_notice: str,
     summary: dict[str, Any],
+    include_scenario: bool = False,
 ) -> str:
+    """拼出一次选择的 HumanMessage 正文（请求/会话约束/恢复提示/仓库画像）。"""
     body = f"用户请求：{request}\n\n"
     if session_brief:
         body += (
@@ -276,11 +294,16 @@ def _decision_body(
         )
     if recovery_notice:
         body += f"上次运行中断的恢复提示：\n{recovery_notice}\n\n"
+    scenario_field = (
+        ' "scenario": "general|research|enterprise|legacy|industrial|'
+        'script|testing",' if include_scenario else ""
+    )
     body += (
         f"仓库画像：{compact_repo_summary(summary)}\n\n"
         "请先选择 workflow，再给出验收契约与任务图。"
         "输出 JSON："
         '{"workflow": "direct|parallel_readonly|orchestrated_implement|document_pipeline",'
+        f"{scenario_field}"
         ' "reason": "一句话", '
         ' "contract": {"goal": "...", "constraints": [], "acceptance": '
         '[{"rule": "...", "auto": true}], "known": {}, "unknown": [], '
@@ -299,6 +322,7 @@ async def _invoke_workflow_plan(
     settings: Settings,
     retry_events: list[dict[str, Any]],
 ) -> Any:
+    """带重试地调用结构化 LLM；失败返回 None（选择失败不拖垮图）。"""
     try:
         return await retry_async(
             lambda: structured.ainvoke(
@@ -327,9 +351,18 @@ def _decision_from_plan(
     bool,
     dict[str, Any],
 ]:
+    """把 LLM 返回的 WorkflowPlan/WorkflowDecision 摊平成统一四元组。
+
+    返回 `(decision, tasks, degraded, contract)`；无法识别时 decision 为 None，
+    由调用方回退 direct。
+    """
     if isinstance(plan, WorkflowPlan):
         return (
-            WorkflowDecision(workflow=plan.workflow, reason=plan.reason),
+            WorkflowDecision(
+                workflow=plan.workflow,
+                reason=plan.reason,
+                scenario=str(plan.scenario or ""),
+            ),
             [task.model_dump() for task in plan.tasks],
             bool(plan.degraded),
             plan.contract.model_dump() if plan.contract is not None else {},
@@ -342,6 +375,7 @@ def _decision_from_plan(
 def _dedupe_prefetched(
     decision: WorkflowDecision, prefetched: list[dict[str, Any]]
 ) -> tuple[WorkflowDecision, list[dict[str, Any]]]:
+    """预取任务去重，并在原因里标注去掉的重复只读任务数。"""
     # 预取任务先去重；完全相同的只读任务没有必要各跑一个 worker。
     if not prefetched:
         return decision, prefetched
@@ -361,6 +395,7 @@ def _collapse_serial_plan(
     prefetched: list[dict[str, Any]],
     settings: Settings,
 ) -> tuple[WorkflowDecision, list[dict[str, Any]]]:
+    """并行收益不足（关键路径接近串行）时回退 direct 并清空预取任务。"""
     # 链式任务的并行收益接近 1：走 direct 更便宜，也不会更慢。
     if (
         decision.workflow == "parallel_readonly"
@@ -385,6 +420,7 @@ def _downgrade_write_plan(
     prefetched: list[dict[str, Any]],
     write_available: bool,
 ) -> tuple[WorkflowDecision, list[dict[str, Any]]]:
+    """写能力不可用却选了写模板时，硬性降级为只读并行（防模型无视前置条件）。"""
     # 模型可能无视条件选择写模板；这里做硬性兜底。
     if decision.workflow == "orchestrated_implement" and not write_available:
         decision = WorkflowDecision(
@@ -398,6 +434,11 @@ def _downgrade_write_plan(
 def make_select_workflow_node(
     llm: BaseChatModel, settings: Settings, *, allow_write: bool = False
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """装配 select_workflow 节点：规则优先，必要时一次 LLM 同时选流与出图。
+
+    返回的节点把结果写回 state 的 workflow / 预取任务 / 场景字段；所有回退
+    （动态构建失败、规则不确定且 LLM 失败、写模板不可用）都收敛到安全默认。
+    """
     # 重试统一由外层 retry_async 负责；内层再 with_retry 会乘出
     # 2 × retry_attempts 次调用，既不省时也不省钱。
     structured = with_json_output(llm, WorkflowPlan)
@@ -405,6 +446,8 @@ def make_select_workflow_node(
     async def select_workflow(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        # 优先级：修复轮强制 → 动态图构建 → 确定性规则 → 一次 LLM 规划。
+        """按重试/动态图/规则/LLM 的顺序选定工作流并返回状态增量。"""
         request = request_of(state)
         summary = state.get("repo_summary") or {}
         session_brief = str(state.get("session_brief") or "").strip()
@@ -440,6 +483,7 @@ def make_select_workflow_node(
                 session_brief=session_brief,
                 recovery_notice=recovery_notice,
                 summary=summary,
+                include_scenario=bool(settings.scenario_llm_resolve),
             )
             plan = await _invoke_workflow_plan(
                 structured,
@@ -469,7 +513,7 @@ def make_select_workflow_node(
             decision, prefetched, write_available
         )
 
-        return {
+        result: dict[str, Any] = {
             "workflow": decision.workflow,
             "workflow_reason": decision.reason,
             "prefetched_tasks": prefetched,
@@ -477,5 +521,19 @@ def make_select_workflow_node(
             "prefetched_degraded": prefetched_degraded,
             "transient_retries": len(retry_events),
         }
+        # 只在确定性规则未命中时采纳 LLM 场景建议；显式/规则结果优先。
+        if (
+            settings.scenario_llm_resolve
+            and str(state.get("scenario_source") or "") in {"", "fallback"}
+            and decision.scenario
+        ):
+            candidate = get_profile(decision.scenario)
+            if candidate is not None and candidate.id != "general":
+                result["scenario"] = candidate.id
+                result["scenario_source"] = "llm"
+                result["scenario_signals"] = ["llm"]
+                if settings.scenario_prompts_enabled:
+                    result["scenario_prompt"] = scenario_prompt_for(candidate.id)
+        return result
 
     return select_workflow

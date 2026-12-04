@@ -10,7 +10,6 @@ from __future__ import annotations
 import fnmatch
 import os
 import posixpath
-from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -24,17 +23,31 @@ class FileAccess(Protocol):
 
     root: str
 
-    def lexical(self, path: str) -> str: ...
+    def lexical(self, path: str) -> str:
+        """把模型提供的路径做词法规整并校验在工作区内。
 
-    def stat(self, path: str) -> Any: ...
+        这是路径守卫的第一道（词法）检查；真正的 realpath 校验由实现内
+        的 fs/路径守卫负责，两道都要过才算安全。
+        """
+        ...
 
-    def read_text(self, path: str, *, max_bytes: int) -> str: ...
+    def stat(self, path: str) -> Any:
+        """返回路径状态对象（存在性、类型、大小等）。"""
+        ...
 
-    def read_bytes(self, path: str, *, max_bytes: int) -> bytes: ...
+    def read_text(self, path: str, *, max_bytes: int) -> str:
+        """读取 UTF-8 文本；超过 max_bytes 必须在读取前拒绝。"""
+        ...
+
+    def read_bytes(self, path: str, *, max_bytes: int) -> bytes:
+        """读取原始字节；同样在读取前应用大小上限。"""
+        ...
 
     def list_dir(
         self, path: str, *, max_depth: int = 1, limit: int = 200
-    ) -> list[tuple[str, str]]: ...
+    ) -> list[tuple[str, str]]:
+        """列出目录，返回 `(kind, 相对路径)`，并把结果截断到 limit。"""
+        ...
 
     def find_files(
         self,
@@ -42,9 +55,16 @@ class FileAccess(Protocol):
         *,
         path: str | None = None,
         limit: int = 200,
-    ) -> list[str]: ...
+    ) -> list[str]:
+        """按 glob 模式查找文件，返回相对工作区根的 POSIX 路径。"""
+        ...
 
-    def relative_to_root(self, path: str) -> str: ...
+    def relative_to_root(self, path: str) -> str:
+        """把绝对/沙箱路径换算成相对工作区根的 POSIX 路径。
+
+        路径落在工作区外时抛异常——模型不应看到越界路径。
+        """
+        ...
 
 
 class SandboxFileAccess:
@@ -55,32 +75,41 @@ class SandboxFileAccess:
     """
 
     def __init__(self, fs: Any, root: str) -> None:
+        """包装一个 `SandboxFs` 实例；`root` 是工作区根（用于相对化）。"""
         self._fs = fs
         self.root = str(root)
 
     def lexical(self, path: str) -> str:
+        """把路径做词法规整；委托给底层 `SandboxFs.lexical`。"""
         return self._fs.lexical(path)
 
     def stat(self, path: str) -> Any:
+        """返回路径状态；委托给底层 `SandboxFs.stat`。"""
         return self._fs.stat(path)
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """读取文本，大小上限由底层 `SandboxFs` 在读取前强制。"""
         return self._fs.read_text(path, max_bytes=max_bytes)
 
     def read_bytes(self, path: str, *, max_bytes: int) -> bytes:
+        """读取原始字节，大小上限由底层在读取前强制。"""
         return self._fs.read_bytes(path, max_bytes=max_bytes)
 
     def list_dir(
         self, path: str, *, max_depth: int = 1, limit: int = 200
     ) -> list[tuple[str, str]]:
+        """目录列举，深度与条数上限透传给底层。"""
         return self._fs.list_dir(path, max_depth=max_depth, limit=limit)
 
     def relative_to_root(self, path: str) -> str:
+        """把路径相对化到工作区根；越界（不在根前缀下）时抛 ValueError。"""
         root = os.path.normpath(self.root)
         target = os.path.normpath(str(path))
         if os.path.normcase(target) == os.path.normcase(root):
             return "."
         prefix = root + os.sep
+        # 前缀比较用 normcase 兼容大小写不敏感的文件系统；这仍是词法判断，
+        # 符号链接逃逸由底层 fs 的 realpath 检查兜底。
         if not os.path.normcase(target).startswith(
             os.path.normcase(prefix)
         ):
@@ -94,6 +123,7 @@ class SandboxFileAccess:
         path: str | None = None,
         limit: int = 200,
     ) -> list[str]:
+        """纯 Python 遍历工作区查找匹配文件，不启动 shell、不跟随符号链接。"""
         pattern = str(pattern or "").strip()
         if not pattern:
             return []
@@ -130,97 +160,5 @@ class SandboxFileAccess:
         return found[:cap]
 
 
-class LocalFileAccess:
-    """宿主本地目录的只读 FileAccess。
-
-    用于没有 WSL 沙箱、也没有 A2L 回调的场景（脚本、单测、宿主侧文档解析）。
-    与 SandboxFileAccess 的差别只有底层实现；路径语义保持一致：
-    入参是工作区相对路径，解析后必须仍在 root 内。
-    """
-
-    def __init__(self, root: str) -> None:
-        self.root = str(Path(root).resolve())
-
-    def _resolve(self, path: str) -> Path:
-        text = str(path or "").replace("\\", "/").strip()
-        if "\x00" in text or text.startswith("/"):
-            raise ValueError("路径必须是工作区内的相对路径")
-        candidate = Path(self.root, text).resolve()
-        try:
-            candidate.relative_to(self.root)
-        except ValueError as exc:
-            raise ValueError(f"路径不在工作区内：{path}") from exc
-        return candidate
-
-    def lexical(self, path: str) -> str:
-        return str(self._resolve(path))
-
-    def stat(self, path: str) -> dict[str, Any]:
-        target = self._resolve(path)
-        try:
-            info = target.lstat()
-        except OSError as exc:
-            return {"exists": False, "is_file": False, "size": 0, "error": str(exc)}
-        return {
-            "exists": info.st_size >= 0,
-            "is_file": target.is_file(),
-            "size": info.st_size,
-            "real_path": self.relative_to_root(str(target.resolve())),
-        }
-
-    def read_text(self, path: str, *, max_bytes: int) -> str:
-        return self.read_bytes(path, max_bytes=max_bytes).decode("utf-8")
-
-    def read_bytes(self, path: str, *, max_bytes: int) -> bytes:
-        target = self._resolve(path)
-        size = target.stat().st_size
-        if size > max_bytes:
-            raise ValueError(f"文件过大：{size} 字节（本次上限 {max_bytes} 字节）")
-        return target.read_bytes()
-
-    def list_dir(
-        self, path: str, *, max_depth: int = 1, limit: int = 200
-    ) -> list[tuple[str, str]]:
-        root = self._resolve(path)
-        rows: list[tuple[str, str]] = []
-        for current, dirs, files in os.walk(root, followlinks=False):
-            depth = len(Path(current).relative_to(root).parts)
-            if depth >= max_depth:
-                dirs[:] = []
-            for name in sorted(dirs):
-                child = Path(current, name)
-                rows.append(("d", self.relative_to_root(str(child))))
-            for name in sorted(files):
-                child = Path(current, name)
-                rows.append(("f", self.relative_to_root(str(child))))
-            if len(rows) >= limit:
-                break
-        return rows[:limit]
-
-    def find_files(
-        self,
-        pattern: str,
-        *,
-        path: str | None = None,
-        limit: int = 200,
-    ) -> list[str]:
-        root = self._resolve(path or ".")
-        found: list[str] = []
-        for target in root.rglob("*"):
-            if not target.is_file() or target.is_symlink():
-                continue
-            rel = self.relative_to_root(str(target))
-            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(target.name, pattern):
-                found.append(rel)
-                if len(found) >= limit:
-                    break
-        found.sort()
-        return found[:limit]
-
-    def relative_to_root(self, path: str) -> str:
-        target = Path(path).resolve()
-        root = Path(self.root)
-        try:
-            return target.relative_to(root).as_posix()
-        except ValueError as exc:
-            raise ValueError(f"路径不在工作区内：{path}") from exc
+# `LocalFileAccess`（宿主只读文件访问）已移到中立的 `workspace/local_access.py`：
+# A2 的工作区只读路由需要它，但不应该因此依赖 A4 执行层。

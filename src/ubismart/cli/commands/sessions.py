@@ -39,6 +39,7 @@ def snapshots(
 def _resolve_undo_prefix(
     runtime: AgentRuntime, since: str, thread_id: str
 ) -> str:
+    """把 --since 或最近一次运行起点解析成快照前缀；无法解析时抛 Exit。"""
     if since:
         prefix = runtime._snapshot_prefix(since)
         if not prefix:
@@ -53,6 +54,7 @@ def _resolve_undo_prefix(
 
 
 def _show_planned(planned: list[Any]) -> None:
+    """在真正回滚前列出将被改动的快照与文件。"""
     table = Table(show_header=True, header_style="bold", box=None)
     table.add_column("快照 id")
     table.add_column("文件")
@@ -74,6 +76,7 @@ def _undo_run(
     dry_run: bool,
     yes: bool,
 ) -> None:
+    """按时间前缀回滚最近一次运行的全部改动，支持 dry-run 与确认。"""
     prefix = _resolve_undo_prefix(runtime, since, thread_id)
     planned = runtime.restore_since(prefix, dry_run=True)
     if not planned:
@@ -239,6 +242,7 @@ def history(
     """查看某个会话的自然语言对话记录。"""
 
     async def _go():
+        """构造 runtime 并读取历史后关闭。"""
         runtime = AgentRuntime(get_settings())
         try:
             return await runtime.history(
@@ -278,6 +282,7 @@ def checkpoints(
     """列出某个会话的 checkpoint（新的在前），供 fork/rewind 选落点。"""
 
     async def _go() -> list[dict[str, Any]]:
+        """构造 runtime 并列出 checkpoint 后关闭。"""
         runtime = AgentRuntime(get_settings(), workspace=workspace or None)
         try:
             return await runtime.checkpoints(thread_id, limit=limit)
@@ -316,6 +321,7 @@ def fork(
     """从当前或指定 checkpoint 分叉出一个新会话。"""
 
     async def _go() -> str:
+        """构造 runtime、执行分叉并返回新 thread。"""
         runtime = AgentRuntime(get_settings(), workspace=workspace or None)
         try:
             return await runtime.fork(
@@ -345,6 +351,7 @@ def rewind(
     """把会话回退到更早的 checkpoint（历史保留，可再次找回）。"""
 
     async def _go() -> str:
+        """构造 runtime、执行回退并返回新 checkpoint。"""
         runtime = AgentRuntime(get_settings(), workspace=workspace or None)
         try:
             return await runtime.rewind(

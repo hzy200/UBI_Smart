@@ -23,23 +23,18 @@ from pydantic import BaseModel, Field
 from ubismart.config import Settings
 from ubismart.sandbox.wsl_exec import WslSandbox, resolve_workspace
 from ubismart.tools.artifacts import CallArtifact, ShellArtifact, pack
+from ubismart.tools.verify_adapters import (
+    SYNTAX_COMMAND,
+    VerifyCommand,
+    detect_verify_command,
+)
 
 RUN_TESTS_TOOL = "run_tests"
 
 MAX_ISSUES = 20
 OUTPUT_TAIL_CHARS = 4_000
 
-# 探测顺序：越靠前越具体，避免 polyglot 仓库选错
-_PROBE_FILES = (
-    "Cargo.toml",
-    "go.mod",
-    "package.json",
-    "pyproject.toml",
-    "pytest.ini",
-    "tox.ini",
-    "setup.cfg",
-    "Makefile",
-)
+_SYNTAX_CHECK = SYNTAX_COMMAND
 
 # 编译器的定点报错：path/to/file.py:12:5: error: ...
 _LOCATED_ERROR = re.compile(
@@ -72,6 +67,36 @@ _ASSERTION_LINE = re.compile(r"^E\s+(?P<msg>\S.*)$", re.MULTILINE)
 _EXCEPTION_LINE = re.compile(
     r"^(?P<kind>[A-Za-z_][\w.]*(?:Error|Exception)):\s*(?P<msg>.+)$", re.MULTILINE
 )
+
+# 其它生态的定点报错与失败摘要（只做尽力提取；位置/名称都会经过白名单校验）。
+_JAVA_LOCATED = re.compile(
+    r"^\[ERROR\]\s+(?P<path>[^\s:]+\.java):\[(?P<line>\d+),\d+\]\s*(?P<msg>.+)",
+    re.MULTILINE,
+)
+_DOTNET_LOCATED = re.compile(
+    r"^\s*(?P<path>[^\s(]+\.cs)\((?P<line>\d+),\d+\):\s*error\s+\w+:\s*(?P<msg>.+)",
+    re.MULTILINE,
+)
+_NODE_FAILED = re.compile(
+    r"^(?:FAIL|×)\s+(?P<loc>[^\s].*?\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s|$)",
+    re.MULTILINE,
+)
+_GRADLE_FAILED = re.compile(
+    r"^(?P<cls>[A-Za-z_][\w.$]*)\s*>\s*(?P<test>[^\n]+?)\s+FAILED$",
+    re.MULTILINE,
+)
+_MAVEN_FAILED = re.compile(
+    r"^\[ERROR\]\s+(?P<loc>[A-Za-z_][\w.$]*\.[A-Za-z_]\w*)(?::\d+)?",
+    re.MULTILINE,
+)
+_DOTNET_FAILED = re.compile(
+    r"^\s*Failed\s+(?P<loc>[A-Za-z_][\w.]*)\s*(?:\[|$)", re.MULTILINE
+)
+_CTEST_FAILED = re.compile(
+    r"^\s*\d+/\d+\s+Test\s+#\d+:\s+(?P<loc>\S+)\s+\.\.\.\*\*\*Failed",
+    re.MULTILINE,
+)
+_CTEST_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 class VerifyIssue(BaseModel):
@@ -115,10 +140,16 @@ class VerifyResult(BaseModel):
 
     @property
     def ok(self) -> bool:
+        """兼容历史调用的「无需修复」判据；注意它把 skipped/not_configured 也算 True。
+
+        这只是便利属性，不代表验证通过；需要区分「跑了且通过」请用 `ran`
+        配合 `status/kind`，否则事件与审计会把「没跑」记成成功。
+        """
         return self.status in ("ok", "skipped", "not_configured")
 
     @property
     def ran(self) -> bool:
+        """是否真的执行了验证（`ok` 或 `failed`），不含 skipped/error。"""
         return self.status in ("ok", "failed")
 
     def render(self) -> str:
@@ -164,6 +195,7 @@ def parse_issues(output: str, *, limit: int = MAX_ISSUES) -> list[VerifyIssue]:
     seen: set[tuple[str, str]] = set()
 
     def add(location: str, message: str) -> None:
+        """去重后追加一条问题，达到上限即停止。"""
         message = " ".join(message.split())
         key = (location, message)
         if not message or key in seen or len(issues) >= limit:
@@ -172,6 +204,7 @@ def parse_issues(output: str, *, limit: int = MAX_ISSUES) -> list[VerifyIssue]:
         issues.append(VerifyIssue(location=location, message=message[:400]))
 
     def add_exception_reasons() -> None:
+        """从输出中提取异常行并逐条补入问题列表。"""
         for match in _EXCEPTION_LINE.finditer(output):
             add("", f"{match.group('kind')}: {match.group('msg')}")
 
@@ -182,6 +215,17 @@ def parse_issues(output: str, *, limit: int = MAX_ISSUES) -> list[VerifyIssue]:
         for match in tracebacks:
             source = match.group("source").strip() or f"in {match.group('func').strip()}"
             add(f"{match.group('path')}:{match.group('line')}", source)
+        add_exception_reasons()
+        return issues
+
+    # Java / .NET 的编译错误有自己的定点格式；先收进来再走通用兜底。
+    for pattern in (_JAVA_LOCATED, _DOTNET_LOCATED):
+        for match in pattern.finditer(output):
+            add(
+                f"{match.group('path')}:{match.group('line')}",
+                match.group("msg"),
+            )
+    if issues:
         add_exception_reasons()
         return issues
 
@@ -250,6 +294,52 @@ def parse_failed_tests(output: str, *, limit: int = MAX_ISSUES) -> list[str]:
         if len(found) >= limit:
             return found
 
+    # Node：保留测试文件路径，Jest/Vitest 的失败子集重跑需要它。
+    for match in _NODE_FAILED.finditer(output):
+        loc = match.group("loc").strip()
+        if not _safe_nodeid(loc) or not _NODE_TEST_PATH.match(loc):
+            continue
+        if loc not in seen:
+            seen.add(loc)
+            found.append(loc)
+        if len(found) >= limit:
+            return found
+
+    # Gradle：`Class > test FAILED`；把展示名压成安全 id。
+    for match in _GRADLE_FAILED.finditer(output):
+        cls = match.group("cls")
+        test = re.sub(r"[^A-Za-z0-9_.-]+", "_", match.group("test")).strip("_")
+        loc = f"{cls}.{test}" if test else cls
+        if not _safe_nodeid(loc) or not _UNITTEST_NODEID.match(loc):
+            continue
+        if loc not in seen:
+            seen.add(loc)
+            found.append(loc)
+        if len(found) >= limit:
+            return found
+
+    # Maven / .NET：类名.方法名；CTest：测试名。
+    for pattern in (_MAVEN_FAILED, _DOTNET_FAILED):
+        for match in pattern.finditer(output):
+            loc = match.group("loc")
+            if not _safe_nodeid(loc) or not _UNITTEST_NODEID.match(loc):
+                continue
+            if loc not in seen:
+                seen.add(loc)
+                found.append(loc)
+            if len(found) >= limit:
+                return found
+
+    for match in _CTEST_FAILED.finditer(output):
+        loc = match.group("loc")
+        if not _safe_nodeid(loc) or not _CTEST_NAME.match(loc):
+            continue
+        if loc not in seen:
+            seen.add(loc)
+            found.append(loc)
+        if len(found) >= limit:
+            return found
+
     return found
 
 
@@ -299,6 +389,48 @@ def _selected_command(resolved: str, only: tuple[str, ...]) -> str:
     return f"{resolved} {' '.join(shlex.quote(nodeid) for nodeid in safe)}"
 
 
+_NODE_TEST_PATH = re.compile(
+    r"^[A-Za-z0-9_./@-]+\.(?:test|spec)\.[cm]?[jt]sx?$"
+)
+
+
+def _node_selected_command(
+    resolved: str, only: tuple[str, ...], adapter: str
+) -> str:
+    """Jest/Vitest 只接受安全的测试文件路径；测试名不参与命令拼接。"""
+    safe: list[str] = []
+    for item in only:
+        path = str(item).split("::", 1)[0]
+        if not path or ".." in path.split("/"):
+            continue
+        if not _NODE_TEST_PATH.match(path):
+            continue
+        if path not in safe:
+            safe.append(path)
+    if not safe:
+        return ""
+    joined = " ".join(shlex.quote(path) for path in safe)
+    if adapter == "jest":
+        return f"{resolved} --runTestsByPath {joined}"
+    if adapter == "vitest":
+        return f"{resolved} {joined}"
+    return ""
+
+
+def _selected_command_for(
+    command: VerifyCommand, only: tuple[str, ...]
+) -> str:
+    """按适配器类型构造失败子集重跑命令；不支持时返回空串（退回全量）。"""
+    if not only:
+        return ""
+    # 自定义 AGENT_VERIFY_COMMAND 可能是 pytest；命令形状匹配时仍允许子集重跑。
+    if command.adapter == "pytest" or _PYTEST_COMMAND_RE.match(command.command):
+        return _selected_command(command.command, only)
+    if command.adapter in {"jest", "vitest"}:
+        return _node_selected_command(command.command, only, command.adapter)
+    return ""
+
+
 def extract_summary(output: str) -> str:
     """挑出最有信息量的一行作为摘要。
 
@@ -323,109 +455,9 @@ def extract_summary(output: str) -> str:
 # 命令探测
 # --------------------------------------------------------------------------
 
-# 没有可识别的测试时的**降级验证**：逐个 `.py` 做语法解析。
-#
-# 为什么要它：识别不出测试命令 → `not_configured` → 路由判为非 failed → 直接
-# advance，审计还记成 `ok=True`。于是**「没验证」与「验证通过」在账上长得一样**，
-# 在没有测试的项目上整条验证脊柱静默失效（原 IMPROVEMENT_PLAN 的 P0-2，
-# 去向见 docs/archive/README.md）。
-# 今天 P0-3 的修复又放大了它：`make test` / `npm test` 不再走自动 verify，
-# 这类项目现在必然落进 `not_configured`。
-#
-# 为什么是语法级而不是更强的东西：沙箱里只有 `python3`（没有 ruff / mypy / tsc /
-# go）。**能确定做到的那一点，比做不到的承诺有用** —— 语法错是"改了但根本跑不起来"
-# 这一类里最硬的信号，而且解析不写任何文件（不产 `__pycache__`，不污染工作区）。
-_SYNTAX_CHECK = """\
-python3 -I - <<'__AGENT_SYNTAX__'
-import ast, pathlib, sys
-
-problems = []
-for path in sorted(pathlib.Path(".").rglob("*.py")):
-    if any(part.startswith(".") for part in path.parts):
-        continue
-    try:
-        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except SyntaxError as exc:
-        problems.append("%s:%s: %s" % (path, exc.lineno or 0, exc.msg))
-    except (UnicodeDecodeError, OSError):
-        continue  # 非文本或读不了的文件不该让校验失败
-
-for line in problems:
-    print(line)
-sys.exit(1 if problems else 0)
-__AGENT_SYNTAX__
-"""
-
-
-def _probe_script(files: tuple[str, ...]) -> str:
-    quoted = " ".join(f'"{name}"' for name in files)
-    return (
-        f"for f in {quoted}; do [ -e \"$f\" ] && echo \"FILE $f\"; done; "
-        f"[ -d tests ] && echo \"DIR tests\"; "
-        f"[ -d test ] && echo \"DIR test\"; "
-        # 项目自己的虚拟环境优先；没有才回退系统 python3。
-        f"PY=\"\"; for c in .venv/bin/python venv/bin/python env/bin/python; do "
-        f"[ -x \"$c\" ] && PY=\"$c\" && break; done; "
-        f"[ -n \"$PY\" ] && echo \"PY $PY\"; "
-        f"BIN=\"${{PY:-python3}}\"; command -v \"$BIN\" >/dev/null "
-        # -I 隔离 cwd/PYTHONPATH/用户 site：工作区里的 pytest.py 不能被导入执行。
-        f"&& \"$BIN\" -I -c 'import pytest' 2>/dev/null "
-        f"&& echo \"HAS pytest\"; "
-        f"[ -f Makefile ] && grep -qE '^test:' Makefile && echo \"MAKE test\"; "
-        f"[ -f package.json ] && grep -q '\"test\"' package.json && echo \"NPM test\"; "
-        # 降级验证的判据：这个项目里有没有可解析的源码
-        f"find . -maxdepth 3 -name '*.py' -not -path '*/.*' -print -quit 2>/dev/null "
-        f"| grep -q . && echo \"HAS python\""
-    )
-
-
-def _detect(sandbox: WslSandbox, root: str, *, allow_manifest: bool) -> str:
-    """真的去沙箱里探一次（一次 wsl.exe），返回命令或空串。
-
-    `allow_manifest=False` 时只认**命令文本完全由宿主确定**的那几条：
-    `make test` 跑什么写在 Makefile 里、`npm test` 跑什么写在 package.json 里，
-    而这两个文件模型可以用 file_write 改（`--write` 下 L1 自动放行）——
-    于是「写个恶意 Makefile → 下一次脏写自动执行」就成了一条绕过命令分级的
-    执行路径。带上 `allow_manifest=True` 的只有走审批的 `run_tests` 工具。
-    """
-    result = sandbox.run(_probe_script(_PROBE_FILES), cwd=root)
-    rows = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    lines = set(rows)
-    project_python = next(
-        (row[3:].strip() for row in rows if row.startswith("PY ")), ""
-    )
-
-    if "FILE Cargo.toml" in lines:
-        return "cargo test"
-    if "FILE go.mod" in lines:
-        return "go build ./... && go test ./..."
-
-    has_python_tests = (
-        "HAS pytest" in lines
-        and (
-            "DIR tests" in lines
-            or "DIR test" in lines
-            or "FILE pytest.ini" in lines
-            or "FILE tox.ini" in lines
-        )
-    )
-    if has_python_tests:
-        # 项目解释器优先：项目测试不该借用 Agent 的环境。
-        python = shlex.quote(project_python) if project_python else "python3"
-        return f"{python} -m pytest -q"
-
-    if not allow_manifest:
-        # 降级：没有可识别的测试命令时，**至少**做一遍语法解析。
-        # 不这么做的话这里会返回空串 → `not_configured` → 路由当作没失败 →
-        # 审计记 `ok=True`，「没验证」与「验证通过」就分不开了（P0-2）。
-        return _SYNTAX_CHECK if "HAS python" in lines else ""
-
-    if "NPM test" in lines:
-        return "npm test --silent"
-    if "MAKE test" in lines:
-        return "make test"
-
-    return _SYNTAX_CHECK if "HAS python" in lines else ""
+# 具体实现见 `tools/verify_adapters/`：按生态返回宿主固定的命令，
+# `allow_manifest=False` 时跳过命令文本来自工作区 manifest 的适配器。
+# 这里保留字符串入口给 survey / 既有测试使用。
 
 
 def detect_test_command(
@@ -435,32 +467,14 @@ def detect_test_command(
     override: str = "",
     allow_manifest: bool = True,
 ) -> str:
-    """推导出该项目的验证命令；没有可用的返回空串。
-
-    探测结果按工作区缓存：一次运行里验证会跑很多遍（每步一遍、修复后再一遍），
-    而项目清单不会变，每次重探都是白跑一次 wsl.exe（约 0.3s）。
-
-    **只缓存"探到了"，不缓存"没探到"** —— 任务很可能是先建目录、写好
-    pyproject.toml 才第一次出现可识别的测试命令；把空结果也记住，后面就再
-    也发现不了它了，验证会一直停在 `not_configured`。
-
-    缓存键带上 `allow_manifest`：两种口径答案可能不同（Makefile-only 的项目
-    在只读口径下是空串、在审批口径下是 `make test`），共用一个键会让先跑的
-    那次把答案灌给另一次 —— 审批口径的结果漏进无人审批的自动 verify 是最坏的方向。
-    """
-    if override.strip():
-        return override.strip()
-
-    key = f"test_command:{root}:{int(allow_manifest)}"
-    found = sandbox.cached_probe(
-        key, lambda: _detect(sandbox, root, allow_manifest=allow_manifest)
+    """推导出该项目的验证命令；没有可用的返回空串。"""
+    command = detect_verify_command(
+        sandbox,
+        root,
+        override=override,
+        allow_manifest=allow_manifest,
     )
-    # 不缓存**降级**结果，理由与"不缓存没探到"是同一条：语法校验是这里最弱的一档，
-    # 而任务常常是先建目录、后写测试 —— 把兜底记死了，真正的测试命令就再也发现不了。
-    # 代价是没测试的项目每次验证多探一次（约 0.25s），可以接受。
-    if not found or found == _SYNTAX_CHECK:
-        sandbox.forget_probe(key)
-    return found
+    return command.command if command is not None else ""
 
 
 def related_test_paths(
@@ -523,30 +537,28 @@ def run_verification(
     `sandbox.settings` 读，避免出现"传进来的 settings 和沙箱实际用的不一致"。
 
     `allow_manifest=False` 供**自动 verify** 使用：它不过审批，因此不能执行
-    命令文本来自工作区文件的命令（见 `_detect`）。模型主动调 `run_tests`
-    走的是默认的 True —— 那条路径有审批兜着。
+    命令文本来自工作区文件的命令（见 `verify_adapters/`）。模型主动调
+    `run_tests` 走的是默认的 True —— 那条路径有审批兜着。
 
-    `only` 是 repair/影响分析的快速通道：只跑指定 pytest 测试。
+    `only` 是 repair/影响分析的快速通道：pytest 用 nodeid，Jest/Vitest
+    用测试文件路径；其它适配器退回完整套件。
     `full_after_selected=True`（默认）时，子集通过后补跑完整命令，避免修复
     悄悄破坏其它测试；编排写 worker 传 False，把全量验证留给合并后的主 agent。
     """
-    resolved = detect_test_command(
+    verify_cmd = detect_verify_command(
         sandbox,
         root,
         override=command or sandbox.settings.verify_command,
         allow_manifest=allow_manifest,
     )
-    if not resolved:
+    if verify_cmd is None:
         return VerifyResult(status="not_configured")
 
-    kind = (
-        "syntax"
-        if resolved.startswith("python3 -I - <<'__AGENT_SYNTAX__'")
-        else "tests"
-    )
+    resolved = verify_cmd.command
+    kind = verify_cmd.kind
     scope: Literal["full", "selected"] = "full"
     effective = resolved
-    selected = _selected_command(resolved, only)
+    selected = _selected_command_for(verify_cmd, only)
     if selected:
         effective = selected
         scope = "selected"
@@ -612,12 +624,14 @@ def run_verification(
 # --------------------------------------------------------------------------
 
 class RunTestsInput(BaseModel):
+    """`run_tests` 的参数；`selector` 只在 pytest/Jest/Vitest 下生效。"""
+
     reason: str = Field(description="跑测试的意图，一句话说明")
     selector: str | None = Field(
         default=None,
         description=(
-            "可选：只跑一个 pytest 用例/文件，例如 "
-            "tests/test_x.py::test_y 或 tests/test_x.py"
+            "可选：只跑一个 pytest 用例/文件（tests/test_x.py::test_y），"
+            "或 Jest/Vitest 测试文件路径；其它运行器退回完整套件"
         ),
     )
     timeout: int | None = Field(
@@ -642,6 +656,7 @@ def build_test_tool(settings: Settings, sandbox: WslSandbox):
         selector: str | None = None,
         timeout: int | None = None,
     ) -> str:
+        """执行验证并回灌结构化结果；未跑起来时标记 skipped 而非成功。"""
         only = (selector,) if selector and selector.strip() else ()
         result = run_verification(
             sandbox, root, only=only, timeout=timeout
@@ -680,9 +695,10 @@ def build_test_tool(settings: Settings, sandbox: WslSandbox):
         name=RUN_TESTS_TOOL,
         description=(
             "运行本项目的测试/构建命令并返回结构化结果。"
-            f"命令由宿主从项目清单推导（{settings.verify_command or '自动识别'}），"
+            f"命令由宿主按生态适配器推导（{settings.verify_command or '自动识别'}），"
             "你也可以在 AGENT_VERIFY_COMMAND 里预先指定。"
-            "可选 selector 只跑单个 pytest 用例/文件；可选 timeout 覆盖默认验证超时。"
+            "可选 selector 只跑 pytest 用例或 Jest/Vitest 测试文件；"
+            "可选 timeout 覆盖默认验证超时。"
         ),
         args_schema=RunTestsInput,
     )

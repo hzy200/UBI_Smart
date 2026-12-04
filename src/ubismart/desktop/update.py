@@ -23,10 +23,16 @@ _VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 
 
 def manifest_url() -> str:
+    """从 `AGENT_UPDATE_MANIFEST_URL` 读取更新清单地址；未配置返回空串。"""
     return os.environ.get("AGENT_UPDATE_MANIFEST_URL", "").strip()
 
 
 def parse_version(text: str) -> tuple[int, ...]:
+    """把 "1.2.3" 这类版本串解析成整数元组。
+
+    允许前导 `v`（如 `v1.2`）；格式不合法时返回空元组，调用方据此判定
+    "无法比较"而不是当成 0.0.0。
+    """
     value = str(text or "").strip().lstrip("v")
     if not _VERSION_RE.match(value):
         return ()
@@ -34,6 +40,10 @@ def parse_version(text: str) -> tuple[int, ...]:
 
 
 def _newer(latest: str, current: str) -> bool:
+    """判断 `latest` 是否比 `current` 新；任一无法解析都返回 False。
+
+    按逐段整数比较，较短版本用 0 补齐（即 1.2 与 1.2.0 等价）。
+    """
     left = parse_version(latest)
     right = parse_version(current)
     if not left or not right:
@@ -47,6 +57,18 @@ def _newer(latest: str, current: str) -> bool:
 def check_update(
     current: str, url: str, *, timeout: float = 5.0
 ) -> dict:
+    """拉取更新清单并与 `current` 比较，返回结构化结果。
+
+    Args:
+        current: 当前版本号。
+        url: 清单地址，必须是 http(s)。
+        timeout: 网络超时（秒）。
+
+    Returns:
+        至少含 `ok` / `available` 的 dict。清单不合规或网络失败时
+        `ok=False` 并带 `error`，且 `available=False`（fail closed）；
+        清单里的下载地址若不是 http(s) 会被清空，避免把用户导向意外 scheme。
+    """
     parsed = urlparse(str(url or ""))
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return {

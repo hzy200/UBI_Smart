@@ -54,6 +54,12 @@ from ubismart.session.steering import SteeringController
 
 
 def _route_after_scheduler_gate(state: OrchestratorState) -> str:
+    """steering_dispatch 之后的条件边。
+
+    取消 → 直接 synthesize；重规划 → 回 plan_tasks；仍有 pending → 继续
+    scheduler；否则收尾。必须显式判 cancel，避免已消费的取消指令下仍
+    继续派发。
+    """
     if state.get("steering_cancelled"):
         return SYNTHESIZE
     if state.get("steering_replan"):
@@ -79,7 +85,13 @@ def build_orchestrator_subgraph(
     planning_llm: BaseChatModel | None = None,
     patch_reviewer: Any = None,
 ):
-    """组装并编译独立子图。checkpointer 由父图持有。"""
+    """组装并编译独立 orchestrator 子图；checkpointer 由父图持有。
+
+    节点按 `survey → select_workflow → plan_tasks → steering_plan → write_gate
+    → scheduler ⇄ steering_dispatch → fan_in` 连接。`orchestrator_nested_enabled`
+    时注入 `SubOrchestratorRunner`（同一工厂递归实例，深度 1）；repo map 懒
+    构建时把 builder 下放给 `plan_tasks`，只在确实要编排时才做全仓扫描。
+    """
     graph = StateGraph(OrchestratorState)
     planner_llm = planning_llm or llm
     sub_runner = None
@@ -98,6 +110,11 @@ def build_orchestrator_subgraph(
     if bool(getattr(settings, "orchestrator_repo_map_lazy", False)):
 
         def _build_repo_map(request: str, knowledge_run_id: str) -> dict:
+            """按需构建仓库地图摘要，供 survey 节点在懒加载模式下使用。
+
+            仅在 ``orchestrator_repo_map_lazy`` 开启时装配；有 run id 时挂上
+            知识库存储，让摘要能复用本次运行已建立的架构索引。
+            """
             store = None
             if knowledge_run_id:
                 from ubismart.knowledge.store import KnowledgeStore

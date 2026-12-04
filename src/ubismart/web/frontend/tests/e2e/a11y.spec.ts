@@ -21,6 +21,8 @@ async function scan(page: import('@playwright/test').Page) {
 test('用户端主页没有结构性无障碍问题', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('body')).toBeVisible();
+  // 等应用壳层完成初始化（Alpine 给 splitter 补 role/aria 属性后再扫）。
+  await expect(page.locator('header .command-trigger')).toBeVisible();
   expect(await scan(page)).toEqual([]);
 });
 

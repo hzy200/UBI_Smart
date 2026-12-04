@@ -1,4 +1,7 @@
-"""桌面 host 工作区配置与 A2L 启动命令。"""
+"""桌面 host 工作区配置与 A2L 启动命令。
+
+验证 build_host_broker_command 带上 url/工作区根/句柄，以及 LauncherConfig
+接受绝对 host 工作区、拒绝相对路径的校验行为。"""
 
 from __future__ import annotations
 
@@ -7,6 +10,7 @@ from ubismart.desktop.supervisor import build_host_broker_command
 
 
 def test_host_broker_command_carries_handle_and_url() -> None:
+    """A2L 启动命令包含 host_broker 模块及 url/工作区根/handle 参数。"""
     command = build_host_broker_command(
         url="tcp://127.0.0.1:8791",
         workspace_root=r"D:\Projects\demo",
@@ -21,6 +25,7 @@ def test_host_broker_command_carries_handle_and_url() -> None:
 
 
 def test_launcher_config_accepts_host_workspace() -> None:
+    """绝对 host 工作区根与句柄合法时校验无错。"""
     config = LauncherConfig(
         distro="Ubuntu",
         workspace="/home/me/ws",
@@ -33,6 +38,7 @@ def test_launcher_config_accepts_host_workspace() -> None:
 
 
 def test_launcher_config_rejects_relative_host_workspace() -> None:
+    """相对路径的 host 工作区根校验失败，错误信息含「host 工作区」。"""
     config = LauncherConfig(
         distro="Ubuntu",
         workspace="/home/me/ws",

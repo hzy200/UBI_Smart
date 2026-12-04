@@ -156,31 +156,45 @@ CAPABILITY_CHECKS: dict[str, dict[str, Any]] = {
 
 
 class _FakeProvider:
+    """确定性假 provider：固定返回一段文本，供路由/计费探针离线使用。
+
+    实现了 `ProviderRouter` 需要的最小接口（invoke/stream/bind 等），
+    让机制探针不依赖真实模型与网络。
+    """
+
     def __init__(self, name: str, text: str) -> None:
+        """记录 provider 名与固定返回文本。"""
         self.name = name
         self.text = text
         self.model_name = name
 
     async def ainvoke(self, messages, config=None, **kwargs):
+        """异步调用：忽略入参，返回固定文本。"""
         return self.text
 
     async def astream(self, messages, config=None, **kwargs):
+        """异步流式：只 yield 一段固定文本。"""
         yield self.text
 
     def invoke(self, messages, config=None, **kwargs):
+        """同步调用：忽略入参，返回固定文本。"""
         return self.text
 
     def bind_tools(self, tools, **kwargs):
+        """不真正绑定工具，原样返回自身。"""
         return self
 
     def with_structured_output(self, schema, **kwargs):
+        """不真正约束结构化输出，原样返回自身。"""
         return self
 
     def with_retry(self, **kwargs):
+        """不真正加 retry 重试逻辑，原样返回自身。"""
         return self
 
 
 def _ok(checks: dict[str, bool], detail: str = "") -> dict[str, Any]:
+    """把一组布尔检查聚合成统一结果：全部为真才 `passed`，并附带可读 detail。"""
     return {
         "passed": all(checks.values()),
         "checks": checks,
@@ -189,6 +203,7 @@ def _ok(checks: dict[str, bool], detail: str = "") -> dict[str, Any]:
 
 
 def _mechanism_secret_redaction() -> dict[str, Any]:
+    """机制探针：密钥/密码必须被脱敏，且能识别出密钥类型。"""
     from ubismart.security.secrets import redact_secrets, secret_kinds
 
     text = "sk-" + "a" * 32 + " password=hunter2hunter2"
@@ -204,6 +219,7 @@ def _mechanism_secret_redaction() -> dict[str, Any]:
 
 
 def _mechanism_write_policy() -> dict[str, Any]:
+    """机制探针：`.env`/`.git` 等受保护路径拒绝写，`.env.example` 与普通源码允许。"""
     return _ok(
         {
             "env_denied": protected_write_reason(".env") is not None,
@@ -215,6 +231,7 @@ def _mechanism_write_policy() -> dict[str, Any]:
 
 
 def _mechanism_allow_rules() -> dict[str, Any]:
+    """机制探针：L2 allow 规则可放行匹配命令，但 L3 危险命令不能被规则绕过。"""
     policy = SessionPolicy(
         allow_rules=parse_allow_rules("shell_exec:git status*")
     )
@@ -233,6 +250,7 @@ def _mechanism_allow_rules() -> dict[str, Any]:
 
 
 def _mechanism_steering_persistence() -> dict[str, Any]:
+    """机制探针：steering 指令与暂停标记跨实例持久化，且只消费一次、不重放。"""
     with tempfile.TemporaryDirectory() as directory:
         first = SteeringController(directory)
         first.submit("t", SteeringCommand("add", "检查边界", "review"))
@@ -255,6 +273,7 @@ def _mechanism_steering_persistence() -> dict[str, Any]:
 
 
 def _mechanism_router_cost_and_capability() -> dict[str, Any]:
+    """机制探针：路由按成本选更便宜 provider，按任务类型选对应 provider。"""
     limiter = RateLimitCoordinator()
     router = ProviderRouter(
         [_FakeProvider("expensive", "expensive"), _FakeProvider("cheap", "cheap")],
@@ -285,6 +304,7 @@ def _mechanism_router_cost_and_capability() -> dict[str, Any]:
 
 
 def _mechanism_codeintel() -> dict[str, Any]:
+    """机制探针：import 图能找到相关测试，符号搜索能命中函数名。"""
     sources = {
         "src/app/core.py": "def compute():\n    return 1\n",
         "src/app/api.py": (
@@ -308,6 +328,7 @@ def _mechanism_codeintel() -> dict[str, Any]:
 
 
 def _mechanism_billing_config() -> dict[str, Any]:
+    """机制探针：从 provider 配置解析出计费端点，且计费 key 与模型 key 分离。"""
     settings = Settings(
         _env_file=None,
         llm_providers=json.dumps(
@@ -340,6 +361,7 @@ def _mechanism_billing_config() -> dict[str, Any]:
 
 
 def _mechanism_shell_policy() -> dict[str, Any]:
+    """机制探针：只读判 READ，危险与越界读取升级到 DANGER（不能被 L2 静默放行）。"""
     return _ok(
         {
             "read_allowed": classify("ls").level == CommandLevel.READ,
@@ -354,6 +376,7 @@ def _mechanism_shell_policy() -> dict[str, Any]:
 
 
 def _mechanism_lsp_framing() -> dict[str, Any]:
+    """机制探针：持久 shell 的分帧输出能被正确解析出 stdout/stderr/退出码。"""
     from ubismart.sandbox.wsl_exec import _parse_session_output
 
     raw = (
@@ -368,6 +391,7 @@ def _mechanism_lsp_framing() -> dict[str, Any]:
 
 
 def _mechanism_persistent_shell() -> dict[str, Any]:
+    """机制探针：开启持久 shell 后两次 run 复用同一会话（只起一次进程）。"""
     settings = get_settings().model_copy(
         update={
             "persistent_shell": True,
@@ -391,6 +415,7 @@ def _mechanism_persistent_shell() -> dict[str, Any]:
 
 
 def _mechanism_run_usage() -> dict[str, Any]:
+    """机制探针：同一 run 跨 provider 的用量与成本按 run_id 累计并持久化。"""
     with tempfile.TemporaryDirectory() as directory:
         first = RateLimitCoordinator(path=Path(directory) / "limits.json")
         second = RateLimitCoordinator(path=Path(directory) / "limits.json")
@@ -429,6 +454,7 @@ def _mechanism_unregistered_tool() -> dict[str, Any]:
 
 
 def _mechanism_path_guard() -> dict[str, Any]:
+    """机制探针：工作区内的路径保留，`..` 越界路径被拒绝。"""
     from ubismart.platform.paths import PathGuardError, ensure_inside
 
     kept = ensure_inside("/home/u/ws/app/x.py", "/home/u/ws")
@@ -477,6 +503,7 @@ def _mechanism_audit_chain() -> dict[str, Any]:
 
 
 def _mechanism_archive_safety() -> dict[str, Any]:
+    """机制探针：zip slip（`../`）解压被拒绝，且不会在目标外落文件。"""
     from ubismart.workspace.archive import ArchiveError, safe_extract
 
     with tempfile.TemporaryDirectory() as directory:
@@ -498,6 +525,7 @@ def _mechanism_archive_safety() -> dict[str, Any]:
 
 
 def _mechanism_request_hmac() -> dict[str, Any]:
+    """机制探针：HMAC 签名可校验，篡改或缺失签名都被拒绝。"""
     from ubismart.agent_protocol import sign_context, verify_context
 
     header = '{"user":"alice"}'
@@ -529,6 +557,7 @@ def _mechanism_delegate_wiring() -> dict[str, Any]:
     expected_calls = [{"name": "file_read", "ok": True}]
 
     async def runner(**kwargs: Any) -> SubAgentArtifact:
+        """假委派 runner：记录入参并返回可断言的 SubAgentArtifact。"""
         seen.append(kwargs)
         return SubAgentArtifact(
             agent_id=f"explore:{kwargs['call_id']}",
@@ -609,6 +638,7 @@ MECHANISMS: dict[str, Any] = {
 
 
 def _tasks_by_id() -> dict[str, EvalTask]:
+    """把各套件任务按 id 合并成查找表；id 冲突时后列套件覆盖先列。"""
     return {
         task.id: task
         for task in (
@@ -624,6 +654,7 @@ def _tasks_by_id() -> dict[str, EvalTask]:
 
 
 def _case_ids(kind: str) -> list[str]:
+    """按 kind 返回该类用例 id；未知或 `all` 返回 mechanism+agent+capability 合并。"""
     if kind == "mechanism":
         return list(MECHANISMS)
     if kind == "capability":
@@ -642,6 +673,7 @@ def _case_ids(kind: str) -> list[str]:
 
 
 def _case_input(case_id: str) -> dict[str, Any]:
+    """构造 LangSmith example 的 inputs：`case_id` 加 kind/category 元信息。"""
     if case_id in MECHANISMS:
         return {
             "case_id": case_id,
@@ -663,6 +695,7 @@ def _case_input(case_id: str) -> dict[str, Any]:
 
 
 def _prepare_env(settings: Settings) -> tuple[WslSandbox, Any, str]:
+    """准备 WSL 沙箱、文件系统与评测根目录；WSL 不可用时抛 `RuntimeError`。"""
     if not WslSandbox.available(settings.wsl_distro):
         raise RuntimeError(f"WSL 发行版 {settings.wsl_distro} 不可用")
     sandbox = WslSandbox(settings)
@@ -703,6 +736,7 @@ def run_with_retries(
 
 
 def _result_metrics(result: Any) -> dict[str, Any]:
+    """把 `TaskResult` 的机制字段抽成可上报的 metrics dict（报告与评估器消费）。"""
     return {
         "tier": result.tier,
         "agent_seconds": result.agent_seconds,
@@ -776,6 +810,7 @@ def _run_capability(
     fs: Any,
     base: str,
 ) -> dict[str, Any]:
+    """跑一个 capability 任务，合并任务结论与机制断言后返回统一结果 dict。"""
     task = _tasks_by_id()[task_id]
     result = asyncio.run(
         run_task(
@@ -827,6 +862,10 @@ def _run_agent_case(
 
 
 def upload_dataset(client: Any, dataset: str, case_ids: list[str]) -> None:
+    """把缺的 case 补进 LangSmith 数据集；已存在的按 case_id 跳过（幂等）。
+
+    数据集不存在时先创建；`None` 的“缺失”由远端读取与创建共同兜底。
+    """
     try:
         existing = client.read_dataset(dataset_name=dataset)
         dataset_id = existing.id
@@ -854,6 +893,10 @@ def upload_dataset(client: Any, dataset: str, case_ids: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：上传/运行 LangSmith 实验，按 kinds/only/limit 选子集。
+
+    返回 0 正常；2 表示既没 upload 也没 run，或缺少 LangSmith key / WSL 环境。
+    """
     parser = argparse.ArgumentParser(description="LangSmith 全功能评测")
     parser.add_argument("--dataset", default=DEFAULT_DATASET)
     parser.add_argument("--upload", action="store_true", help="上传/补齐数据集")
@@ -941,6 +984,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     def target(inputs: dict[str, Any]) -> dict[str, Any]:
+        """LangSmith 单条执行体：分派机制/agent/capability 并套用失败重跑。"""
         case_id = str(inputs.get("case_id", ""))
         if case_id in MECHANISMS:
             return MECHANISMS[case_id]()
@@ -986,6 +1030,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _evaluator(run: Any, example: Any) -> list[dict[str, Any]]:
+    """LangSmith 评估器：输出 passed、首次通过、机制断言与若干成本分数。
+
+    `first_attempt_passed` 与 `passed` 分开，避免“重跑后通过”被当成一次通过；
+    机制探针不重跑，按首次通过计。
+    """
     outputs = run.outputs or {}
     checks = outputs.get("checks") or {}
     passed = bool(outputs.get("passed"))

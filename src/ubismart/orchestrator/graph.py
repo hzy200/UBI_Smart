@@ -26,6 +26,7 @@ ALLOWED_ROLES = frozenset(
 
 
 def default_task(request: str) -> dict[str, Any]:
+    """整图降级时使用的单个只读 explore 任务（goal 取原请求）。"""
     return {
         "id": "explore-1",
         "role": "explore",
@@ -37,11 +38,13 @@ def default_task(request: str) -> dict[str, Any]:
 
 
 def _has_cycle(tasks: list[dict[str, Any]]) -> bool:
+    """DFS 三色标记检测 `depends_on` 环；未知依赖点忽略。"""
     by_id = {task["id"]: task for task in tasks}
     visiting: set[str] = set()
     done: set[str] = set()
 
     def visit(node: str) -> bool:
+        """递归访问依赖节点；命中正在访问的节点说明存在环。"""
         if node in done:
             return False
         if node in visiting:
@@ -58,6 +61,7 @@ def _has_cycle(tasks: list[dict[str, Any]]) -> bool:
 
 
 def _normalize_scope(scope: str) -> str:
+    """规范化 write_scope 路径；绝对路径、`..` 越界与空路径返回空串。"""
     text = str(scope).strip().replace("\\", "/")
     if not text or text.startswith("/") or ".." in text.split("/"):
         return ""
@@ -66,17 +70,20 @@ def _normalize_scope(scope: str) -> str:
 
 
 def _scope_contains(path: str, scope: str) -> bool:
+    """判断 path 是否落在 scope 目录内（含相等）。"""
     normalized = posixpath.normpath(path.replace("\\", "/"))
     return normalized == scope or normalized.startswith(scope.rstrip("/") + "/")
 
 
 def _scopes_overlap(left: str, right: str) -> bool:
+    """两个已规范化 scope 是否存在目录包含关系（任一方向）。"""
     return _scope_contains(left, right) or _scope_contains(right, left)
 
 
 def _coerce_raw_tasks(
     raw: list[TaskSpec | dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
+    """把 TaskSpec/字典混合输入统一转成可原地修改的 dict 列表。"""
     tasks: list[dict[str, Any]] = []
     for item in raw or []:
         if isinstance(item, TaskSpec):
@@ -89,6 +96,7 @@ def _coerce_raw_tasks(
 def _normalize_depends_mode(
     task: dict[str, Any], task_id: str, errors: list[str]
 ) -> str:
+    """归一化 depends_mode 为 full/any，非法时记录错误并回退 full。"""
     mode = str(task.get("depends_mode", "full")).strip().lower()
     if mode not in {"full", "any"}:
         errors.append(f"任务 {task_id or '?'} 的 depends_mode 非法：{mode}")
@@ -99,6 +107,7 @@ def _normalize_depends_mode(
 def _normalize_stage(
     task: dict[str, Any], task_id: str, errors: list[str]
 ) -> int:
+    """归一化非负 stage；非法值记录错误并回退 0。"""
     try:
         return max(0, int(task.get("stage", 0) or 0))
     except (TypeError, ValueError):
@@ -109,6 +118,7 @@ def _normalize_stage(
 def _normalize_author_fields(
     task: dict[str, Any], task_id: str, errors: list[str]
 ) -> None:
+    """归一化 author 任务的输出格式/路径/模板/来源字段。"""
     output_format = str(task.get("output_format", "")).strip().lower()
     if output_format not in {"", "md", "docx", "pdf"}:
         errors.append(
@@ -128,6 +138,7 @@ def _normalize_author_fields(
 def _normalize_task_budgets(task: dict[str, Any]) -> None:
     # 任务级预算：模型给的值只做归一化，真正的上限由宿主在 runner 里
     # 与全局配置取小；非法值直接丢弃，避免把 worker 预算设成负数。
+    """归一化任务级预算字段，非法值直接丢弃而不放大上限。"""
     for budget_key in (
         "max_repairs",
         "max_rounds",
@@ -145,6 +156,7 @@ def _normalize_task_budgets(task: dict[str, Any]) -> None:
 
 
 def _normalize_acceptance_refs(task: dict[str, Any]) -> list[int]:
+    """去重并过滤为有效的非负 acceptance 下标。"""
     refs: list[int] = []
     for raw in task.get("acceptance_refs") or []:
         try:
@@ -162,6 +174,11 @@ def _normalize_write_scope(
     role: str,
     errors: list[str],
 ) -> None:
+    """归一化 write_scope 并校验角色一致性。
+
+    implement/author 必须有非空 write_scope；只读角色声明 write_scope 即报错，
+    防止写权限经由只读角色通道被放开。
+    """
     raw_scope = [str(v) for v in (task.get("write_scope") or [])]
     scope = [_normalize_scope(item) for item in raw_scope]
     scope = [item for item in scope if item]
@@ -183,6 +200,7 @@ def _normalize_task(
     allow_write: bool,
     allow_author: bool,
 ) -> None:
+    """归一化单个任务的字段并收集校验错误（就地修改）。"""
     task_id = str(task.get("id", "")).strip()
     goal = str(task.get("goal", "")).strip()
     role = str(task.get("role", "explore"))
@@ -259,6 +277,7 @@ def _normalize_task(
 def _validate_dependency_refs(
     tasks: list[dict[str, Any]], known: set[str], errors: list[str]
 ) -> None:
+    """检查自依赖与指向不存在任务的依赖，收集错误而非抛异常。"""
     for task in tasks:
         deps = task.get("depends_on") or []
         for dep in deps:
@@ -275,6 +294,7 @@ def _validate_stage_limit(
     allow_sequential_write: bool,
     max_write_stages: int | None,
 ) -> None:
+    """校验顺序写 implement 的 stage 不超过写波次上限。"""
     if not allow_sequential_write or max_write_stages is None:
         return
     for task in tasks:
@@ -297,6 +317,7 @@ def _validate_implement_dependencies(
     # implement 默认必须互相独立：worktree 都基于同一个 HEAD，若一个依赖
     # 另一个，后者的 worktree 看不到前者的改动。开启顺序写后，只允许依赖
     # stage 严格更小的 implement（前一波已合并，worktree 会被注入基线）。
+    """校验 implement 依赖：默认互不依赖；顺序写时 stage 必须严格更小。"""
     for task in tasks:
         if task["role"] != "implement":
             continue
@@ -331,6 +352,7 @@ def _normalize_implement_depends_modes(
 ) -> None:
     # 顺序写：implement→implement 依赖用 any。partial 表示补丁已经合并、
     # 只是 worker 内部验证未通过；下一波仍应基于这个合并结果继续。
+    """顺序写时把 implement 间依赖改为 any，否则强制 full。"""
     for task in tasks:
         if task["role"] != "implement":
             continue
@@ -355,6 +377,7 @@ def _validate_role_limits(
     max_documents: int | None,
     max_images: int | None,
 ) -> None:
+    """校验 author/document/vision 的数量上限与 author 输出路径唯一性。"""
     authors = [task for task in tasks if task.get("role") == "author"]
     if len(authors) > 3:
         errors.append("author 任务最多 3 个（显式多格式时每种格式一个）")
@@ -385,6 +408,7 @@ def _validate_write_overlaps(
     allow_sequential_write: bool,
 ) -> None:
     # 默认并发写范围必须两两不重叠；开启 allow_overlap 后交给 3-way 合并。
+    """校验并发 implement 的 write_scope 两两不重叠（顺序写仅限同 stage）。"""
     if allow_overlap:
         return
     implement = [task for task in tasks if task["role"] == "implement"]
@@ -496,6 +520,7 @@ _PROPOSAL_ROLES = frozenset({"explore", "test", "review", "document", "vision"})
 
 
 def _goal_key(text: Any) -> str:
+    """归一化 goal 文本用于去重比较。"""
     return " ".join(str(text).strip().lower().split())
 
 

@@ -2,6 +2,16 @@
 
 脚本通过 **stdin** 传给 `bash -l -s`，而不是走 argv —— 这样完全绕开
 Windows 命令行层的引号/转义规则，命令内容不会被二次解释。
+
+关键执行不变式：
+
+- 命令以 `env -i` 启动，只保留最小 PATH/LANG/TERM 与显式白名单变量；
+  宿主凭据不会随 `wsl.exe` 进入 Linux 子进程。
+- `AGENT_SHELL_SANDBOX=bwrap` 且 bwrap 不可用时**拒绝执行**，不静默降级；
+  bwrap 只把工作区按原路径可写挂回，家目录/`/mnt` 等不可见。
+- 内层再套 `timeout` + `ulimit`：外层杀 `wsl.exe` 杀不掉 Linux 子进程。
+- 常驻 shell 只是性能优化；任何会话异常都必须退回一次性执行。
+- 熔断只统计 WSL 传输故障，用户命令退出码非零不算故障。
 """
 
 from __future__ import annotations
@@ -54,6 +64,7 @@ fi
 
 
 def _with_env_preamble(script: str) -> str:
+    """确保脚本先补回 `HOME`；已带 preamble 时不重复拼接。"""
     if script.startswith(_ENV_PREAMBLE):
         return script
     return _ENV_PREAMBLE + script
@@ -80,6 +91,7 @@ _WSL_TRANSPORT_MARKERS = (
 
 
 def _is_wsl_transport_failure(result: ExecResult) -> bool:
+    """只认 wsl.exe 自身的故障，不把用户命令失败计入熔断。"""
     if result.timed_out or result.ok:
         return False
     text = (result.stderr or "").lower()
@@ -88,6 +100,12 @@ def _is_wsl_transport_failure(result: ExecResult) -> bool:
 
 @dataclass(slots=True)
 class ExecResult:
+    """一次沙箱命令的结果。
+
+    `timed_out` 与退出码分开记录：命令自身也可能恰好返回 124，不能只凭
+    退出码判断超时。`ok` 要求退出码为 0 **且**没有超时。
+    """
+
     command: str
     exit_code: int
     stdout: str
@@ -97,6 +115,7 @@ class ExecResult:
 
     @property
     def ok(self) -> bool:
+        """命令是否成功（退出码 0 且非超时）。"""
         return self.exit_code == 0 and not self.timed_out
 
     def render(self, max_chars: int = 20_000) -> str:
@@ -118,6 +137,7 @@ class ExecResult:
 
 
 def _truncate(text: str, limit: int) -> tuple[str, bool]:
+    """按字符上限做 head+tail 截断，返回文本与是否截断。"""
     if len(text) <= limit:
         return text, False
     head = limit // 2
@@ -140,6 +160,7 @@ def decode_wsl_output(raw: bytes) -> str:
 
 
 def parse_distro_list(raw: bytes) -> list[str]:
+    """解析 `wsl.exe -l -q` 的输出，去掉 BOM/NUL 与空行。"""
     names = []
     for line in decode_wsl_output(raw).splitlines():
         name = line.strip().strip("\ufeff\x00").strip()
@@ -149,6 +170,8 @@ def parse_distro_list(raw: bytes) -> list[str]:
 
 
 class _SessionError(RuntimeError):
+    """常驻 shell 会话不可用；调用方应退回一次性执行。"""
+
     pass
 
 
@@ -218,6 +241,7 @@ def _communicate_limited(
     truncated = [False, False]
 
     def reader(stream, parts: list[bytes], index: int) -> None:
+        """读取单个输出流直到 EOF；超上限部分丢弃并标记截断。"""
         total = 0
         while True:
             try:
@@ -238,6 +262,7 @@ def _communicate_limited(
                 truncated[index] = True
 
     def writer() -> None:
+        """把输入一次性写入子进程 stdin 后关闭；管道已断开时静默忽略。"""
         try:
             if proc.stdin is not None:
                 proc.stdin.write(input_bytes)
@@ -297,6 +322,7 @@ class _ShellSession:
     """一个常驻的 WSL bash 进程；命令通过 stdin 发送并用 sentinel 分帧。"""
 
     def __init__(self, argv: list[str]) -> None:
+        """启动一个常驻 bash；stdout/stderr 合并后按 sentinel 分帧。"""
         self._proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
@@ -306,9 +332,11 @@ class _ShellSession:
         self._lock = threading.Lock()
 
     def alive(self) -> bool:
+        """进程是否仍在运行。"""
         return self._proc.poll() is None
 
     def close(self) -> None:
+        """尽力杀掉会话并关闭管道，避免 Windows 上析构时再 poll 失效句柄。"""
         try:
             self._proc.kill()
         except OSError:
@@ -340,6 +368,11 @@ class _ShellSession:
         command: str,
         capture_limit: int = 0,
     ) -> ExecResult:
+        """在会话内执行脚本，用随机 sentinel 分帧 stdout/stderr/退出码。
+
+        同一会话串行复用，`_lock` 保证一次只有一个命令；结束标记缺失或
+        `wall + OUTER_TIMEOUT_GRACE` 超时都视为会话异常，返回可识别的失败。
+        """
         token = uuid4().hex
         end_line = f"__AGENT_END_{token}__:".encode()
         # 在沙箱内就把输出截到上限：命令写入临时文件，回传时只 cat
@@ -412,6 +445,7 @@ rm -f "$__agent_out" "$__agent_err"
         )
 
     def _kill(self) -> None:
+        """强杀持久会话的子进程，忽略已退出等 OSError。"""
         try:
             self._proc.kill()
         except OSError:
@@ -432,6 +466,7 @@ class _ShellSessionPool:
         size: int,
         on_start: Callable[[], None] | None = None,
     ) -> None:
+        """`size` 控制并发会话数；`on_start` 用于统计新进程启动次数。"""
         self._argv = argv
         self._on_start = on_start
         self._semaphore = threading.BoundedSemaphore(max(1, size))
@@ -448,6 +483,7 @@ class _ShellSessionPool:
         command: str,
         capture_limit: int = 0,
     ) -> ExecResult:
+        """借一个闲置会话执行；会话死掉就关闭，不把坏连接放回池。"""
         with self._semaphore:
             session = self._take()
             try:
@@ -475,6 +511,7 @@ class _ShellSessionPool:
         return len(sessions)
 
     def _take(self) -> _ShellSession:
+        """取一个空闲会话；没有则新建，池已关闭时抛错。"""
         with self._lock:
             if self._closed:
                 raise _SessionError("persistent shell 池已关闭")
@@ -493,6 +530,7 @@ class _ShellSessionPool:
         return session
 
     def _put(self, session: _ShellSession) -> None:
+        """归还健康会话；池已关闭时直接关闭它。"""
         with self._lock:
             self._active.discard(session)
             if self._closed:
@@ -501,6 +539,7 @@ class _ShellSessionPool:
                 self._idle.append(session)
 
     def close(self) -> None:
+        """关闭池并清理 idle/在飞会话；之后不再接受新命令。"""
         with self._lock:
             self._closed = True
             sessions = [*self._idle, *self._active]
@@ -538,6 +577,10 @@ def build_bwrap_script(
     工作区（及其工作目录）以原路径可写挂回；其余只读或隐藏。`workdir` 必须存在，
     否则 bwrap 会因为 `--chdir` 目标缺失而失败。`extra_binds` 用于仓库外的
     per-user 记忆目录等宿主管理路径。`network=False` 时额外 `--unshare-net`。
+
+    隔离档位（`--unshare-user/pid/ipc`、`--cap-drop ALL`、空 tmpfs 覆盖
+    `/home /root /tmp`）是 T2 的一层，但不做 seccomp/cgroup，也不防内核
+    逃逸或恶意 WSL 发行版；它是词法守卫之外的兜底，不是绝对边界。
     """
     rw: list[str] = []
     for path in (workdir, workspace, *extra_binds):
@@ -571,7 +614,12 @@ def build_bwrap_script(
 
 
 class WslSandbox:
-    """在指定 WSL 发行版内执行 bash 命令。"""
+    """在指定 WSL 发行版内执行 bash 命令。
+
+    对外只暴露“执行/探测/取消”能力，不提供把模型文本直接拼进 argv 的入口。
+    所有命令都经过同一组不变式：`env -i`、内层 `timeout`/`ulimit`、可选
+    bwrap（不可用则 fail closed）、传输故障熔断、常驻会话失败回退。
+    """
 
     def __init__(
         self,
@@ -579,6 +627,11 @@ class WslSandbox:
         *,
         slots: SyncLeasePool | None = None,
     ) -> None:
+        """初始化共享槽位、探测缓存、熔断状态与在飞进程集合。
+
+        `slots` 由 runtime 的 governor 注入时，主 agent、worker 与健康探针
+        共用同一组 WSL 并发槽；不传则按配置自建。
+        """
         self.settings = settings or get_settings()
         self._bwrap_ok: bool | None = None
         # 探测类结果的缓存。每探测一次就要启动一次 wsl.exe（约 0.3s），而这些值
@@ -642,6 +695,7 @@ class WslSandbox:
             return self._command_count
 
     def _bump_command_count(self) -> None:
+        """原子累加已启动的 wsl.exe 进程计数。"""
         with self._stats_lock:
             self._command_count += 1
 
@@ -654,6 +708,7 @@ class WslSandbox:
             pool.close()
 
     def __del__(self) -> None:  # pragma: no cover - 解释器退出时的兜底清理
+        """解释器退出时兜底关闭常驻会话，吞掉析构期异常。"""
         try:
             self.close()
         except Exception:  # noqa: BLE001 - 析构阶段不能再抛异常
@@ -672,6 +727,7 @@ class WslSandbox:
 
     @property
     def _breaker_threshold(self) -> int:
+        """熔断触发所需的连续失败次数（至少 1）。"""
         return max(1, int(self.settings.wsl_breaker_failures or 1))
 
     def _breaker_allow(self) -> None:
@@ -702,6 +758,7 @@ class WslSandbox:
             self._breaker_half_open = False
 
     def _breaker_success(self) -> None:
+        """复位熔断状态并记录一次健康成功。"""
         with self._breaker_lock:
             self._breaker_failures = 0
             self._breaker_open_until = 0.0
@@ -710,6 +767,7 @@ class WslSandbox:
             self._health_checked_at = time.monotonic()
 
     def _breaker_failure(self) -> None:
+        """累加失败；达到阈值后按指数退避打开熔断。"""
         with self._breaker_lock:
             self._breaker_failures += 1
             self._breaker_half_open = False
@@ -795,6 +853,7 @@ class WslSandbox:
 
     @classmethod
     def available(cls, distro: str) -> bool:
+        """指定发行版是否已安装；WSL 不可用时为 False。"""
         return distro in cls.list_distros()
 
     # ---------------- 执行 ----------------
@@ -810,6 +869,7 @@ class WslSandbox:
     def _probe_home(self) -> str:
         # 探测 $HOME 必须绕过 bwrap：bwrap 需要已知 workdir，而 workdir 的
         # 默认值正是这里要探测的 $HOME/agent-ws。用 _exec 直接跑一次性 bash。
+        """绕过 bwrap 直接探测沙箱内 $HOME，失败抛 WslUnavailableError。"""
         result = self._exec(
             'printf "%s" "$HOME"',
             wall=max(1, int(self.settings.shell_timeout or 60)),
@@ -827,6 +887,7 @@ class WslSandbox:
         # `apply_tracing_env()` 写回的 LANGSMITH_API_KEY 都会随 wsl.exe
         # 进入 Linux 进程，而 `printenv` 曾经是 L0 自动放行。
         # 只保留最小的、与业务无关的运行环境；HOME 由登录 bash 从 passwd 推导。
+        """构造 wsl.exe 参数，用 env -i 清空继承环境并仅保留白名单变量。"""
         args = [
             "wsl.exe",
             "-d",
@@ -854,6 +915,7 @@ class WslSandbox:
 
     @property
     def limits(self) -> ResourceLimits:
+        """从 settings 组装内层 `ulimit` 上限；0 表示该项不限制。"""
         settings = self.settings
         return ResourceLimits(
             cpu_seconds=settings.shell_cpu_seconds,
@@ -909,9 +971,13 @@ class WslSandbox:
     ) -> ExecResult:
         """执行一条命令。
 
-        `capture_limit` 只应由**用户命令/验证命令**传入。文件工具等内部脚本
-        通过 stdout 传 base64/JSON 协议，截断会直接破坏协议，因此默认 0
-        （不限制），由调用方显式选择上限。
+        - `cwd` 仅用于 off 模式拼接 `cd`；bwrap 模式下作为 `--chdir`/可写绑定。
+        - `timeout` 缺省取 `shell_timeout`，同时决定内层 `timeout` 与外层等待。
+        - `capture_limit` 只应由**用户命令/验证命令**传入。文件工具等内部脚本
+          通过 stdout 传 base64/JSON 协议，截断会直接破坏协议，因此默认 0
+          （不限制），由调用方显式选择上限。
+        - bwrap 配置了但不可用时抛 `WslUnavailableError`，绝不无隔离执行。
+        - 只有传输层故障计入熔断；用户命令非零退出是正常结果。
         """
         wall = timeout if timeout is not None else self.settings.shell_timeout
         limit = 0 if capture_limit is None else max(0, int(capture_limit))
@@ -1062,6 +1128,7 @@ class WslSandbox:
         command: str,
         capture_limit: int = 0,
     ) -> ExecResult:
+        """在常驻会话池里执行；池创建与槽位获取都在这里完成。"""
         with self._session_lock:
             pool = self._session_pool
             if pool is None:

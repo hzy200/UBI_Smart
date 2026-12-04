@@ -19,6 +19,20 @@ def send_password_reset(
     to_address: str,
     token_or_link: str,
 ) -> bool:
+    """通过 SMTP 发送密码重置邮件；任何失败都静默返回 False。
+
+    账号存在性不能靠响应时间/结果泄露（防账号枚举），因此调用方无论成败都
+    返回同样的 200，这里也不抛异常，只计数静默失败并写日志。
+
+    参数:
+        settings: 提供 smtp_host/port/from/user/password/starttls 的配置对象。
+        to_address: 收件地址；为空则不发。
+        token_or_link: 重置令牌或链接，直接嵌入正文。
+    返回:
+        True 表示已投递给 SMTP；False 表示未配置、地址缺失或发送失败。
+    副作用:
+        打开网络连接；发送失败计入 silent_failures 指标。
+    """
     host = str(getattr(settings, "smtp_host", "") or "").strip()
     target = str(to_address or "").strip()
     if not host or not target:

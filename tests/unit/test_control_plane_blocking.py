@@ -48,6 +48,7 @@ FORBIDDEN_CALLS = {
 
 
 def _qualified_name(node: ast.AST) -> str:
+    """把 AST 属性链拼成点分限定名。"""
     parts: list[str] = []
     current = node
     while isinstance(current, ast.Attribute):
@@ -59,6 +60,7 @@ def _qualified_name(node: ast.AST) -> str:
 
 
 def _violations(path: Path) -> list[str]:
+    """扫描文件中的禁止调用与阻塞 join，返回违规描述。"""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     found: list[str] = []
     for node in ast.walk(tree):
@@ -79,6 +81,7 @@ def _violations(path: Path) -> list[str]:
 
 
 def test_control_plane_has_no_known_blocking_calls() -> None:
+    """静态扫描承重控制面模块，确保没有同步阻塞调用混入事件循环。"""
     violations: list[str] = []
     for relative in CONTROL_PLANE_FILES:
         path = ROOT / relative

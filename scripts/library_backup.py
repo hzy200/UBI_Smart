@@ -28,10 +28,15 @@ from ubismart.library.store import LibraryStore  # noqa: E402
 from ubismart.sandbox.fs import SandboxFs  # noqa: E402
 from ubismart.sandbox.wsl_exec import WslSandbox  # noqa: E402
 
+# 单文件读取上限，防止归档时因超大文件耗尽内存。
 MAX_FILE_BYTES = 1_500_000_000
 
 
 def _safe_name(name: str) -> str:
+    """把归档内路径规范化为安全相对路径；越界/绝对路径抛 ValueError。
+
+    这是恢复时的防目录穿越校验（zip 里可能含 `../` 或绝对路径）。
+    """
     rel = str(name or "").replace("\\", "/").strip()
     normalized = posixpath.normpath(rel)
     if (
@@ -46,6 +51,10 @@ def _safe_name(name: str) -> str:
 
 
 def backup(fs: SandboxFs, root: str, archive: Path) -> dict:
+    """把 WSL 内 `root` 下的普通文件打成宿主侧 zip，返回文件数/字节数。
+
+    只在宿主写归档，不改动源目录；目录项不写入，仅扁平保存相对路径。
+    """
     entries = fs.list_dir(root, max_depth=20, limit=200_000)
     files = [
         (kind, rel)
@@ -65,6 +74,10 @@ def backup(fs: SandboxFs, root: str, archive: Path) -> dict:
 
 
 def restore(fs: SandboxFs, root: str, archive: Path, *, force: bool) -> dict:
+    """从 zip 恢复文件到 WSL 内 `root`。
+
+    默认拒绝覆盖已有 catalog（SystemExit）；`force=False` 时不破坏现有资料库。
+    """
     fs.mkdir(root)
     if not force:
         info = fs.stat(posixpath.join(root, "catalog.json"))
@@ -84,6 +97,10 @@ def restore(fs: SandboxFs, root: str, archive: Path, *, force: bool) -> dict:
 
 
 def main() -> int:
+    """CLI 入口：备份 / 恢复 / 迁移三选一，成功返回 0。
+
+    恢复默认不覆盖；确认要覆盖现有资料库时显式加 `--force`。
+    """
     parser = argparse.ArgumentParser(description="资料库备份/恢复/迁移")
     parser.add_argument("--root", required=True, help="WSL 内 library_root")
     parser.add_argument("--archive", help="宿主侧 zip 归档路径")

@@ -33,6 +33,12 @@
 | `web` | `agent web`（FastAPI + uvicorn） | `fastapi>=0.115`, `uvicorn>=0.30`, `python-multipart>=0.0.9` |
 | `desktop` | `agent gui`（pywebview 桌面窗口） | `pywebview>=5.0` |
 | `secrets` | GUI 注入 API Key（OS 密钥环） | `keyring>=24` |
+| `otel` | OpenTelemetry 追踪导出（OTLP/HTTP） | `opentelemetry-sdk>=1.25`, `opentelemetry-exporter-otlp-proto-http>=1.25` |
 | `build` | Windows Portable 构建（PyInstaller） | `pyinstaller>=6` |
+| `db` | A2 控制面 MySQL 驱动与迁移（pymysql / alembic） | `pymysql>=1.1`, `alembic>=1.13` |
+| `events` | 多实例 SSE 共享事件传输（Redis） | `redis>=5` |
+| `webpush` | 浏览器 Web Push（VAPID） | `pywebpush>=2.0` |
 | `embeddings` | 记忆向量检索（fastembed 本地模型） | `fastembed>=0.3` |
+| `documents` | 文档读取：宿主侧 PDF/DOCX/XLSX/PPTX 解析 | `pypdf>=5`, `pdfplumber>=0.11`, `python-docx>=1.1`, `openpyxl>=3.1`, `xlrd>=2.0`, `python-pptx>=1.0`, `Pillow>=10`, `defusedxml>=0.7`, `pypdfium2>=4` |
+| `report` | 报告导出：Markdown/DOCX/PDF | `python-docx>=1.1`, `markdown-it-py>=3`, `reportlab>=4` |
 

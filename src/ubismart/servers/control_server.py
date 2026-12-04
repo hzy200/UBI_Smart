@@ -2,6 +2,10 @@
 
 浏览器/桌面壳只连这里；运行请求再经 `AGENT_INTERNAL_URL` 转到 Agent Server。
 默认只绑 loopback；非 loopback 必须配置 Web 认证 token。
+
+职责边界：A2 只做认证、租户、会话目录、配额与转发，**不执行工具、不直接
+读写工作区**。运行/审批/SSE 的真实状态在 A3；本进程启动时做一次
+`/v1/meta` 版本握手，把 A3 可达性交给 `/healthz` 与前端展示。
 """
 
 from __future__ import annotations
@@ -191,6 +195,12 @@ def _validate_startup(
 
 
 def main() -> int:
+    """解析子命令/参数并启动 A2 控制面；返回进程退出码。
+
+    `--backup`、`--migrate`/`--migrate-only` 是运维入口（systemd timer 与
+    ExecStartPre 使用），完成后即退出；只有普通启动才加载 web/runtime 栈。
+    启动期硬校验见 `_validate_startup`，不满足即 `SystemExit(2)`。
+    """
     parser = argparse.ArgumentParser(description="UBISmart Control Plane")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8780)

@@ -74,6 +74,7 @@ _AUTO_HINTS = (
 
 
 def _looks_auto(text: str) -> bool:
+    """按可判定词表猜测一条验收规则是否可由宿主自动检查。"""
     lowered = text.lower()
     return any(hint in lowered for hint in _AUTO_HINTS)
 
@@ -94,6 +95,7 @@ def _coerce_acceptance(value: Any) -> Any:
 
 
 def _coerce_side_effects(value: Any) -> Any:
+    """把纯字符串副作用登记转成 SideEffect；归为外部动作、无法自动补偿。"""
     if not isinstance(value, list):
         return value
     result: list[Any] = []
@@ -108,6 +110,7 @@ def _coerce_side_effects(value: Any) -> Any:
 
 
 def _coerce_known(value: Any) -> Any:
+    """把模型给出的字符串/列表形式“已知事实”统一成 dict。"""
     if value is None:
         return {}
     if isinstance(value, dict):
@@ -120,6 +123,7 @@ def _coerce_known(value: Any) -> Any:
 
 
 def _coerce_string_list(value: Any) -> Any:
+    """把单个字符串或列表规整为非空字符串列表，去掉纯空白项。"""
     if value is None:
         return []
     if isinstance(value, str):
@@ -157,25 +161,37 @@ class TaskContract(BaseModel):
     @field_validator("acceptance", mode="before")
     @classmethod
     def _valid_acceptance(cls, value: Any) -> Any:
+        """归一化 acceptance 为 AcceptanceRule 列表。"""
         return _coerce_acceptance(value)
 
     @field_validator("side_effects", mode="before")
     @classmethod
     def _valid_side_effects(cls, value: Any) -> Any:
+        """归一化 side_effects 为 SideEffect 列表。"""
         return _coerce_side_effects(value)
 
     @field_validator("constraints", "unknown", mode="before")
     @classmethod
     def _valid_string_lists(cls, value: Any) -> Any:
+        """归一化字符串列表字段（单值转列表、去空白）。"""
         return _coerce_string_list(value)
 
     @field_validator("known", mode="before")
     @classmethod
     def _valid_known(cls, value: Any) -> Any:
+        """归一化 known 为字符串键字典。"""
         return _coerce_known(value)
 
 
 class TaskSpec(BaseModel):
+    """orchestrator 交给单个 worker 的任务描述。
+
+    字段分为四组：任务定义（id/role/goal/inputs）、验收（acceptance/
+    acceptance_refs）、图关系（depends_on/depends_mode/stage）与预算
+    （各 max_*/budget_slice）。计划评审与 `graph.validate_tasks` 都会校验
+    这些字段；模型给的预算值不可信，派发时会被 clamp 到父预算。
+    """
+
     id: str = Field(description="任务唯一 id，例如 t1")
     role: TaskRole = Field(default="explore", description="explore 或 test")
     goal: str = Field(description="这个任务要回答/完成什么")
@@ -240,6 +256,7 @@ class TaskSpec(BaseModel):
     @field_validator("side_effects", mode="before")
     @classmethod
     def _valid_side_effects(cls, value: Any) -> Any:
+        """归一化 side_effects 为 SideEffect 列表。"""
         return _coerce_side_effects(value)
 
     @field_validator(
@@ -252,15 +269,23 @@ class TaskSpec(BaseModel):
     )
     @classmethod
     def _valid_string_lists(cls, value: Any) -> Any:
+        """归一化字符串列表字段（单值转列表、去空白）。"""
         return _coerce_string_list(value)
 
     @field_validator("known", mode="before")
     @classmethod
     def _valid_known(cls, value: Any) -> Any:
+        """归一化 known 为字符串键字典。"""
         return _coerce_known(value)
 
 
 class TaskGraph(BaseModel):
+    """一次规划输出的任务图：契约 + 任务列表 + 降级标记。
+
+    S1/S2 要求契约先于任务图；`degraded=True` 表示模型没给出可用任务图，
+    调用方据此退化为单 explore 任务并显式上报降级。
+    """
+
     # S1/S2：契约先于任务图。旧调用方/旧模型可以不返回，宿主会补齐。
     contract: TaskContract | None = None
     tasks: list[TaskSpec] = Field(default_factory=list)
@@ -313,6 +338,12 @@ class SubSignal(BaseModel):
 
 
 class WorkflowDecision(BaseModel):
+    """`select_workflow` 的规则/模型输出：选哪条工作流模板与理由。
+
+    模板名与执行路径（direct/orchestrated）是两套概念：这里选的是任务图
+    模板，最终是否走编排子图仍由入口条件边决定。
+    """
+
     workflow: Literal[
         "direct",
         "parallel_readonly",
@@ -321,9 +352,18 @@ class WorkflowDecision(BaseModel):
         "architecture_change",
     ] = "direct"
     reason: str = ""
+    # RFC-0013：工作流选择时一并返回的场景建议；空串表示不参与解析。
+    scenario: str = ""
 
 
 class WorkerResult(BaseModel):
+    """worker 回传给 fan-in 的结构化结果。
+
+    既承载对用户可见的摘要/发现/引用，也承载调度与审计指标（尝试次数、
+    合并状态、快照、预算用量、队列/合并等待、子编排结果等）。fan-in 按
+    `task_id` 只保留最后一次 attempt，完整结果另落 artifact。
+    """
+
     task_id: str
     role: str = "explore"
     worker_id: str = ""

@@ -30,6 +30,8 @@ TITLE_CHARS = 80
 
 @dataclass(slots=True)
 class SessionInfo:
+    """从审计日志归纳出的单个会话摘要（非持久化实体）。"""
+
     thread_id: str
     title: str = ""
     workspace: str = ""
@@ -44,6 +46,7 @@ class SessionInfo:
 
     @property
     def started_day(self) -> str:
+        """返回开始日期（`YYYY-MM-DD`）。"""
         return self.started_at[:10]
 
     @property
@@ -56,6 +59,7 @@ class SessionIndex:
     """把审计日志按 thread_id 归纳成会话列表。"""
 
     def __init__(self, audit_dir: str | Path, *, lookback_days: int = DEFAULT_LOOKBACK_DAYS):
+        """记录审计目录与回看天数。"""
         self.directory = Path(audit_dir)
         self.lookback_days = lookback_days
 
@@ -110,6 +114,7 @@ class SessionIndex:
         return ordered[:limit] if limit > 0 else ordered
 
     def get(self, thread_id: str) -> SessionInfo | None:
+        """按 thread_id 查找单个会话；不存在返回 None。"""
         for info in self.list(limit=0):
             if info.thread_id == thread_id:
                 return info

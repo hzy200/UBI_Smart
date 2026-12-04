@@ -45,10 +45,12 @@ USER = "alice"
 
 
 def _text(raw: bytes) -> str:
+    """以替换非法字节的方式解码 WSL 输出并去空白。"""
     return (raw or b"").decode("utf-8", errors="replace").strip()
 
 
 def _wsl_source(source: str) -> str:
+    """把宿主路径转成 WSL 路径；已是绝对 Linux 路径则原样返回。"""
     text = str(source or "").strip()
     if text.startswith("/"):
         return text
@@ -62,6 +64,7 @@ def _wait(
     *,
     timeout_s: int = 180,
 ) -> dict:
+    """轮询导入/上传任务直到终态（active/failed/cancelled），超时抛异常。"""
     import time
 
     deadline = time.monotonic() + timeout_s
@@ -84,6 +87,7 @@ def _stream(
     payload: dict,
     headers: dict[str, str],
 ) -> tuple[list[str], dict]:
+    """流式读取事件，收集事件类型并在终态/审批处停止，返回 (类型列表, 末事件)。"""
     seen: list[str] = []
     last: dict = {}
     with http.stream(
@@ -112,6 +116,10 @@ def _stream(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """跑工作区端到端验收；源目录不存在返回 2，流程失败返回 1，成功 0。
+
+    不默认调用模型；`--real-model/--real-approval/--real-deny` 才消耗额度。
+    """
     parser = argparse.ArgumentParser(description="工作区端到端验收（无模型）")
     parser.add_argument("--distro", default="CodingAgent")
     parser.add_argument(

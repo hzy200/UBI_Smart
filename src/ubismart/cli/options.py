@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typer
 
+# 多个命令共用的 `-C/--workspace` 选项，集中定义以免各命令提示文案漂移。
 _WORKSPACE_OPTION = typer.Option(
     "",
     "--workspace",

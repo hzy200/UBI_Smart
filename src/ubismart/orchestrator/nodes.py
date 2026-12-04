@@ -87,6 +87,7 @@ def make_dispatch_node(
     async def dispatch(
         state: dict[str, Any], config: RunnableConfig
     ) -> dict[str, Any]:
+        """补齐 request 后交给调度器执行，并返回其状态更新。"""
         if not state.get("request") and state.get("messages"):
             state = {
                 **state,
@@ -100,11 +101,16 @@ def make_dispatch_node(
 def make_extend_tasks_node(
     settings: Settings,
 ) -> Callable[[dict[str, Any], RunnableConfig], dict[str, Any]]:
-    """兼容：单独消费 worker 提议的只读任务（scheduler 已内置该逻辑）。"""
+    """兼容：单独消费 worker 提议的只读任务（scheduler 已内置该逻辑）。
+
+    只处理上次已处理位置之后的新结果，每个 worker 最多取 2 条提议，统一
+    经 `validate_proposals` 做 host 侧边界校验后再入 pending。
+    """
 
     def extend_tasks(
         state: dict[str, Any], config: RunnableConfig
     ) -> dict[str, Any]:
+        """根据最新 worker 结果生成并过滤动态任务扩展，返回任务状态更新。"""
         tasks = [dict(task) for task in (state.get("tasks") or [])]
         results = list(state.get("worker_results") or [])
         seen = int(state.get("task_extensions_seen", 0))
@@ -136,9 +142,13 @@ def make_extend_tasks_node(
 def make_route_after_dispatch(
     settings: Settings,
 ) -> Callable[[dict[str, Any]], str]:
-    """兼容：旧条件边语义（生产子图由 scheduler 的 continue/done 驱动）。"""
+    """兼容：旧条件边语义（生产子图由 scheduler 的 continue/done 驱动）。
+
+    返回 `dispatch` 表示还有 pending 或需要继续；`synthesize` 表示收尾。
+    """
 
     def route_after_dispatch(state: dict[str, Any]) -> str:
+        """根据调度器继续标记与 pending 任务决定下一节点。"""
         if state.get("scheduler_continue"):
             return "dispatch"
         pending = any(

@@ -22,14 +22,16 @@ from ubismart.control.migrate import (  # noqa: E402
 )
 from ubismart.control.store import ControlStore  # noqa: E402
 
-REVISION = "0021_session_transcripts"
+REVISION = "0022_admin_skills"
 
 
 def _url(tmp_path: Path) -> str:
+    """构造指向临时目录 SQLite 控制库的 URL，供迁移用例复用。"""
     return f"sqlite:///{tmp_path / 'control.db'}"
 
 
 def test_upgrade_creates_schema_and_is_idempotent(tmp_path) -> None:
+    """空库升级到 head：建出全部表/列/索引，重复升级幂等，且新库可正常读写。"""
     url = _url(tmp_path)
     result = upgrade(url)
     assert result == {"action": "upgrade", "revision": REVISION}
@@ -66,6 +68,8 @@ def test_upgrade_creates_schema_and_is_idempotent(tmp_path) -> None:
         "control_api_tokens",
         "control_webhooks",
         "control_share_links",
+        "control_skills",
+        "control_skill_versions",
     ):
         assert has_table(url, table)
     assert current_revision(url) == REVISION
@@ -168,6 +172,7 @@ def test_upgrade_from_0012_adds_workspace_acl(tmp_path) -> None:
 
 
 def test_upgrade_from_0013_adds_user_access_limit(tmp_path) -> None:
+    """从 0013 升到 head 补上 max_access_mode 列。"""
     url = _url(tmp_path)
     command.upgrade(alembic_config(url), "0013_workspace_acl")
     assert not has_column(url, "control_users", "max_access_mode")
@@ -178,6 +183,7 @@ def test_upgrade_from_0013_adds_user_access_limit(tmp_path) -> None:
 
 
 def test_upgrade_from_0014_adds_password_resets(tmp_path) -> None:
+    """从 0014 升到 head 补上密码重置表。"""
     url = _url(tmp_path)
     command.upgrade(alembic_config(url), "0014_user_access_limit")
     assert not has_table(url, "control_password_resets")
@@ -287,6 +293,7 @@ def test_downgrade_refuses_unmanaged_database(tmp_path) -> None:
 
 
 def test_downgrade_requires_an_explicit_revision(tmp_path) -> None:
+    """目标 revision 为空时拒绝降级，避免误退到未知版本。"""
     url = _url(tmp_path)
     upgrade(url)
     with pytest.raises(ValueError, match="revision"):
@@ -294,6 +301,7 @@ def test_downgrade_requires_an_explicit_revision(tmp_path) -> None:
 
 
 def test_upgrade_rejects_empty_url() -> None:
+    """空数据库 URL 直接报错（错误信息含 URL），不做任何迁移。"""
     try:
         upgrade("")
     except ValueError as exc:

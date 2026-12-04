@@ -92,6 +92,7 @@ MAX_DYNAMIC_PER_FILE = 200
 
 
 def _macro_defs_for(path: str, text: str) -> list[dict[str, Any]]:
+    """按扩展名提取 Rust `macro_rules!` 或 C `#define` 定义（不展开）。"""
     lowered = str(path).lower()
     if lowered.endswith(".rs"):
         pattern = _RUST_MACRO_DEF
@@ -127,6 +128,7 @@ def extract_macro_defs(
 
 
 def _call_name(node: ast.AST) -> str:
+    """返回调用节点对应的简单函数名；无法识别时返回空串。"""
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
@@ -154,6 +156,10 @@ def _dynamic_call_target(inner: ast.AST) -> str:
 def _record_python_calls(
     body: ast.AST, caller: str, path: str
 ) -> list[dict[str, Any]]:
+    """遍历一个函数体，记录其中的调用（动态调用单独标记）。
+
+    跳过嵌套的函数/类定义，让每条调用归属到最近的直接定义上。
+    """
     calls: list[dict[str, Any]] = []
     for node in ast.walk(body):
         if node is not body and isinstance(
@@ -192,6 +198,7 @@ def _record_python_calls(
 def _python_defs_calls(
     path: str, source: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """用 AST 提取 Python 顶层（含类内方法）定义与调用；语法错返回空。"""
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -224,6 +231,7 @@ def _python_defs_calls(
 
 
 def _regex_defs(path: str, text: str) -> list[dict[str, Any]]:
+    """用正则/宏定义提取符号并按行号排序。"""
     defs = [
         {
             "file": path,
@@ -246,6 +254,7 @@ def _regex_defs(path: str, text: str) -> list[dict[str, Any]]:
 
 
 def _caller_at(ordered: list[dict[str, Any]], line: int) -> str:
+    """找出行号之前最近的定义名，作为该调用的归属者。"""
     caller = ""
     for item in ordered:
         if int(item["line"]) <= line:
@@ -264,6 +273,7 @@ def _append_regex_calls(
     *,
     dynamic: bool = False,
 ) -> None:
+    """把正则匹配到的调用追加进 `calls`，到 `MAX_CALLS_PER_FILE` 截断。"""
     for match in pattern.finditer(text):
         name = match.group(1)
         if not name or name in _KEYWORDS:
@@ -285,6 +295,7 @@ def _append_regex_calls(
 def _regex_defs_calls(
     path: str, text: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """提取正则定义并追加普通、下标与宏调用。"""
     ordered = _regex_defs(path, text)
     calls: list[dict[str, Any]] = []
     _append_regex_calls(path, text, _CALL_RE, ordered, calls)
@@ -296,6 +307,7 @@ def _regex_defs_calls(
 
 
 def _dynamic_python_kind(node: ast.Call) -> str:
+    """识别 Python 动态调用（eval/exec/getattr 等）的类型。"""
     name = _call_name(node.func)
     if name in _DYNAMIC_PY_CALLS:
         return name
@@ -307,6 +319,7 @@ def _dynamic_python_kind(node: ast.Call) -> str:
 
 
 def _dynamic_python_entries(path: str, text: str) -> list[dict[str, Any]]:
+    """解析 Python 源码并收集动态调用条目。"""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -330,6 +343,7 @@ def _dynamic_python_entries(path: str, text: str) -> list[dict[str, Any]]:
 
 
 def _dynamic_regex_entries(path: str, text: str) -> list[dict[str, Any]]:
+    """用正则模式收集非 Python 文件的动态调用条目。"""
     language = language_of(path)
     entries: list[dict[str, Any]] = []
     for index, pattern in enumerate(_DYNAMIC_PATTERNS):
@@ -368,6 +382,7 @@ def detect_dynamic_calls(
 def _collect_defs_calls(
     sources: dict[str, str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按语言分派：Python 走 AST，其余走正则，汇总全部定义与调用。"""
     defs: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
     for path, text in sources.items():
@@ -418,6 +433,11 @@ def _resolve_call_target(
 def build_call_graph(
     sources: dict[str, str], *, max_edges: int = MAX_EDGES
 ) -> list[dict[str, Any]]:
+    """构建跨语言调用边（按唯一符号名保守解析），最多 `max_edges` 条。
+
+    同名多定义、自调用或无法可靠解析的调用一律跳过（宁缺勿错）；每条边带
+    `confidence` 与 `dynamic` 标记，供影响分析判断可信度。
+    """
     defs, calls = _collect_defs_calls(sources)
 
     by_name: dict[str, list[dict[str, Any]]] = {}

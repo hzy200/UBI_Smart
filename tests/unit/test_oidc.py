@@ -33,10 +33,12 @@ KID = "key-1"
 
 
 def _b64(data: bytes) -> str:
+    """做无填充的 base64url 编码。"""
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def _jwt(claims: dict, key: rsa.RSAPrivateKey, *, kid: str = KID) -> str:
+    """用给定私钥签发 RS256 JWT。"""
     header = {"alg": "RS256", "kid": kid, "typ": "JWT"}
     head = _b64(json.dumps(header).encode())
     payload = _b64(json.dumps(claims).encode())
@@ -46,6 +48,7 @@ def _jwt(claims: dict, key: rsa.RSAPrivateKey, *, kid: str = KID) -> str:
 
 
 def _jwks(key: rsa.RSAPrivateKey) -> dict:
+    """从 RSA 公钥生成 JWKS 文档。"""
     numbers = key.public_key().public_numbers()
     return {
         "keys": [
@@ -62,7 +65,9 @@ def _jwks(key: rsa.RSAPrivateKey) -> dict:
 
 
 def _client(key: rsa.RSAPrivateKey) -> OidcClient:
+    """构造指向 mock discovery 与 JWKS 的 OIDC 客户端。"""
     def handler(request: httpx.Request) -> httpx.Response:
+        """按路径返回 discovery 或 JWKS 文档。"""
         if request.url.path.endswith("/.well-known/openid-configuration"):
             return httpx.Response(
                 200,
@@ -87,6 +92,7 @@ def _client(key: rsa.RSAPrivateKey) -> OidcClient:
 
 
 def _claims(**overrides: object) -> dict:
+    """构造合法的 ID token claims，并允许覆盖字段。"""
     now = int(time.time())
     data = {
         "iss": ISSUER,
@@ -103,6 +109,7 @@ def _claims(**overrides: object) -> dict:
 
 
 def test_authorization_url_uses_pkce_and_nonce() -> None:
+    """授权 URL 必须带 PKCE(S256)、state 与 nonce 等防重放参数。"""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     url = _client(key).authorization_url(
         state="s1", nonce="n1", code_challenge="challenge"
@@ -116,6 +123,7 @@ def test_authorization_url_uses_pkce_and_nonce() -> None:
 
 
 def test_valid_id_token_is_verified() -> None:
+    """合法签名与声明通过的 ID token 返回其 claims。"""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     token = _jwt(_claims(), key)
     claims = _client(key).verify_id_token(token, nonce="nonce-1")
@@ -132,6 +140,7 @@ def test_valid_id_token_is_verified() -> None:
     ],
 )
 def test_bad_claims_are_rejected(overrides: dict) -> None:
+    """nonce 不符、过期、受众或签发方不对都应验签失败。"""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     token = _jwt(_claims(**overrides), key)
     with pytest.raises(OidcError):
@@ -139,6 +148,7 @@ def test_bad_claims_are_rejected(overrides: dict) -> None:
 
 
 def test_bad_signature_is_rejected() -> None:
+    """用其他私钥签发的 token 不能通过 JWKS 公钥验签。"""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     token = _jwt(_claims(), other)
@@ -147,10 +157,12 @@ def test_bad_signature_is_rejected() -> None:
 
 
 def test_exchange_code_posts_pkce_fields() -> None:
+    """换取 token 的请求体携带授权码、code_verifier 与 client_id 等字段。"""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     seen: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        """记录 token 请求字段并返回签名 token。"""
         if request.url.path.endswith("/openid-configuration"):
             return httpx.Response(
                 200,
@@ -192,7 +204,9 @@ def test_exchange_code_posts_pkce_fields() -> None:
 
 
 def test_discovery_rejects_non_https_endpoint() -> None:
+    """discovery 文档里的端点必须走 https，明文 http 直接拒绝。"""
     def handler(_request: httpx.Request) -> httpx.Response:
+        """返回带明文 token endpoint 的 discovery 文档。"""
         return httpx.Response(
             200,
             json={
@@ -217,6 +231,7 @@ def test_discovery_rejects_non_https_endpoint() -> None:
 
 
 def test_state_is_one_time_and_expires(tmp_path: Path, monkeypatch) -> None:
+    """state 只能消费一次，且超过 TTL 后失效。"""
     store = ControlStore(f"sqlite:///{tmp_path / 'control.db'}")
     states = OidcStateStore(store.engine)
     created = states.create(
@@ -248,6 +263,7 @@ def test_state_is_one_time_and_expires(tmp_path: Path, monkeypatch) -> None:
 def test_callback_creates_session_and_state_is_single_use(
     tmp_path: Path,
 ) -> None:
+    """回调成功建立本地会话；同一 state 二次回调被拒并带错误跳转。"""
     store = ControlStore(f"sqlite:///{tmp_path / 'control.db'}")
     accounts = UserStore(store.engine, tenant="default")
     sessions = SessionStore(store.engine, ttl_s=3600)
@@ -263,15 +279,18 @@ def test_callback_creates_session_and_state_is_single_use(
     )
 
     class _FakeClient:
+        """回调测试用的 OIDC 客户端桩。"""
         settings = SimpleNamespace(
             redirect_uri="https://app.example/callback",
             issuer=ISSUER,
         )
 
         def exchange_code(self, **_kwargs):  # noqa: ANN003
+            """返回带 id_token 的固定 token 响应。"""
             return {"id_token": "signed"}
 
         def verify_id_token(self, _token, *, nonce):  # noqa: ANN001
+            """断言 nonce 存在并返回固定用户 claims。"""
             assert nonce
             return {
                 "sub": "subject-1",

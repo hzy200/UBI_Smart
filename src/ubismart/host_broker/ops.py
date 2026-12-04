@@ -1,6 +1,15 @@
-"""Phase 1 只读能力：在本地策略/路径守卫之后执行。
+"""A2L typed ops：在本地策略/路径守卫之后执行读写、快照与受控执行。
 
-它是 server 的 handler 实现，不直接暴露给 A3；A3 只能通过协议帧到达这里。
+它是 server 的 handler 实现，不直接暴露给 A3；A3 只能通过协议帧到达这里，
+且**每个 op 都在本地重新做 grant + ZX 判定**（服务端请求不等于授权）。
+
+安全不变量（与 THREAT_MODEL T4 / HOST_BROKER §4 对应）：
+- 未知/未启用的 `frame.kind` 一律 `OP_NOT_ENABLED_IN_PHASE1`（fail closed）；
+- 跨层只认 `workspace_id` + 相对路径，绝对路径只在本地由 handle 映射解析；
+- 写/执行默认关闭，未启用返回 `OP_NOT_ENABLED_IN_PHASE1`/`EXEC_UNAVAILABLE`；
+- 写前在工作区外留快照，`expected_sha256` 不符回 `CONFLICT` 不覆盖；
+- `host.install` 永不自动执行（L4 环境变更），只回可手动执行的提示；
+- 读取结果与 `env` 值经 `redact_secrets` 脱敏，不泄漏宿主凭据。
 """
 
 from __future__ import annotations
@@ -63,6 +72,13 @@ UPLOAD_TTL_S = 600.0
 
 
 class HostReadOnlyOps:
+    """A2L 的 typed op 处理器；按 `frame.kind` 白名单分发并强制本地授权。
+
+    写/执行能力分别由构造参数 `allow_write`/`allow_exec` 控制，默认关闭；
+    即使开启，仍需通过 `HostPolicy` 与 grant 判定。上传会话在内存里暂存，
+    有数量与大小上限，并会清理过期会话。
+    """
+
     def __init__(
         self,
         *,
@@ -81,6 +97,7 @@ class HostReadOnlyOps:
         allow_write: bool = False,
         allow_exec: bool = False,
     ) -> None:
+        """保存策略、授权、工具链、工作区与隔离配置。"""
         self.policy = policy
         self.path_policy = path_policy
         self.grants = grants
@@ -99,6 +116,11 @@ class HostReadOnlyOps:
         self._upload_lock = threading.Lock()
 
     async def handle(self, frame: Frame) -> Frame:
+        """typed op 分发入口：命中白名单才处理，否则 fail closed 拒绝。
+
+        这是 A3 唯一能触达 A2L 能力的地方；显式逐项判断而非反射调用，避免
+        未知/拼错的 op 名悄悄在某些后端存在。
+        """
         if frame.kind == "host.workspace.register":
             if self.workspace_registrar is None:
                 raise BrokerOpError(
@@ -162,6 +184,11 @@ class HostReadOnlyOps:
         )
 
     def _workspace(self, frame: Frame) -> tuple[str, str]:
+        """校验工作区引用并解析出本地根路径，返回 (workspace_id, root)。
+
+        `kind` 必须是 host（A2L 不处理 sandbox）；`workspace_id` 必须存在于
+        本地映射，否则回 `WORKSPACE_HANDLE_UNKNOWN`，绝不猜测路径。
+        """
         workspace = frame.workspace or {}
         if str(workspace.get("kind") or "host") != "host":
             raise BrokerOpError(
@@ -184,6 +211,12 @@ class HostReadOnlyOps:
         *,
         prompt_reason: str = "",
     ) -> tuple[str, str]:
+        """把相对路径解析为工作区内的绝对路径并做本地授权。
+
+        先经 `path_policy.resolve_child` 做 canonicalization（拒绝越界、
+        junction/UNC/ADS），再交 `HostPolicy` 判定；被拒时若属授权类错误，
+        会附带一份 grant 请求提示，供上层触发本地同意。
+        """
         _, root = self._workspace(frame)
         try:
             path = self.path_policy.resolve_child(root, relative)
@@ -221,6 +254,7 @@ class HostReadOnlyOps:
         return root, path
 
     def _resolve(self, frame: Frame) -> tuple[str, str]:
+        """读取类 op 的便捷入口：取 payload.path 并以 read 动词授权。"""
         payload = dict(frame.payload or {})
         relative = str(payload.get("path") or ".")
         return self._resolve_path(frame, relative, "read")
@@ -257,6 +291,7 @@ class HostReadOnlyOps:
         return root
 
     def _helper_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        """处理 AppContainer 只读 helper 的返回：失败转成 `BrokerOpError`。"""
         if result.get("ok"):
             return result
         code = str(result.get("code") or INVALID_REQUEST)
@@ -265,6 +300,11 @@ class HostReadOnlyOps:
         raise BrokerOpError(code, str(result.get("error") or "读取失败"))
 
     def _list_dir(self, frame: Frame) -> Frame:
+        """列出目录项；有 AppContainer 时走只读 helper，否则直接 scandir。
+
+        返回的路径一律相对工作区根，避免把宿主绝对路径回给服务端；符号链接
+        标记为 `l` 但不跟随。
+        """
         root, path = self._resolve(frame)
         payload = dict(frame.payload or {})
         limit = int(payload.get("limit", 200))
@@ -315,6 +355,7 @@ class HostReadOnlyOps:
         return make_response(frame, data={"entries": entries})
 
     def _find_files(self, frame: Frame) -> Frame:
+        """按 glob 递归查找文件；跳过符号链接、限制深度与结果数。"""
         _, path = self._resolve(frame)
         payload = dict(frame.payload or {})
         pattern = str(payload.get("pattern") or "").strip()
@@ -361,6 +402,7 @@ class HostReadOnlyOps:
         return make_response(frame, data={"files": found[:limit]})
 
     def _stat(self, frame: Frame) -> Frame:
+        """返回文件/目录状态；不存在返回 `exists=False` 而非报错。"""
         root, path = self._resolve(frame)
         if self.appcontainer is not None:
             result = self._helper_result(
@@ -398,6 +440,11 @@ class HostReadOnlyOps:
         )
 
     def _read_text(self, frame: Frame) -> Frame:
+        """读取 UTF-8 文本；有上限、拒二进制、返回前脱敏。
+
+        先看大小再读 `max_bytes+1`，防止读取期间文件变大绕过限制；含 NUL
+        视为二进制拒绝；解码失败视为非文本拒绝。
+        """
         root, path = self._resolve(frame)
         payload = dict(frame.payload or {})
         max_bytes = int(payload.get("max_bytes", DEFAULT_MAX_READ_BYTES))
@@ -459,14 +506,17 @@ class HostReadOnlyOps:
     # 写：分块上传、原子提交、删除/建目录
     # ------------------------------------------------------------------
     def _require_write(self) -> None:
+        """写能力总开关：未启用直接拒绝，先于任何路径/授权判定。"""
         if not self.allow_write:
             raise BrokerOpError(OP_NOT_ENABLED_IN_PHASE1, "host 写未启用")
 
     @staticmethod
     def _sha(data: bytes) -> str:
+        """返回数据的 SHA-256 hex，用于冲突检测与回执。"""
         return hashlib.sha256(data).hexdigest()
 
     def _current_sha(self, path: str) -> str:
+        """读取文件当前 SHA-256；不存在返回空串，其它 IO 错误上抛。"""
         try:
             with open(path, "rb") as handle:
                 return self._sha(handle.read())
@@ -476,6 +526,11 @@ class HostReadOnlyOps:
             raise BrokerOpError(INVALID_REQUEST, f"无法读取当前文件：{exc}") from exc
 
     def _check_expected(self, path: str, expected: str | None) -> None:
+        """乐观并发控制：当前 SHA 与期望不符时回 `CONFLICT`，不覆盖。
+
+        `expected=None` 表示不检测（调用方明确接受覆盖）；空串表示“期望文件
+        不存在”。
+        """
         if expected is None:
             return
         current = self._current_sha(path)
@@ -487,6 +542,10 @@ class HostReadOnlyOps:
             )
 
     def _save_snapshot(self, root: str, path: str) -> str:
+        """写前留底，返回 snapshot_id；未配置快照存储时返回空串。
+
+        快照存于工作区外，用于写入失败/回滚；留底失败则拒绝继续写。
+        """
         if self.snapshots is None:
             return ""
         try:
@@ -499,6 +558,7 @@ class HostReadOnlyOps:
             ) from exc
 
     def _cleanup_uploads(self) -> None:
+        """清理超过 TTL 的内存上传会话，避免半截上传长期占用内存。"""
         now = time.monotonic()
         with self._upload_lock:
             expired = [
@@ -510,6 +570,10 @@ class HostReadOnlyOps:
                 self._uploads.pop(key, None)
 
     def _read_chunk(self, frame: Frame) -> Frame:
+        """按 offset/length 读取二进制分块，返回 base64 与 eof 标记。
+
+        用于超过单帧上限的大文件；`length` 有上限以保证响应不超过 1 MiB 帧限。
+        """
         _, path = self._resolve(frame)
         payload = dict(frame.payload or {})
         offset = int(payload.get("offset", 0))
@@ -537,6 +601,11 @@ class HostReadOnlyOps:
         )
 
     def _write_begin(self, frame: Frame) -> Frame:
+        """开启一次分块上传：授权 + 冲突预检，登记内存会话并发 upload_id。
+
+        会话带上 grant_id 与 expected，提交时会重新判定，防止 begin 之后
+        grant 被撤销或路径被改。
+        """
         self._require_write()
         payload = dict(frame.payload or {})
         relative = str(payload.get("path") or "")
@@ -571,6 +640,7 @@ class HostReadOnlyOps:
         )
 
     def _write_chunk(self, frame: Frame) -> Frame:
+        """追加一个分块；offset 必须连续，累计大小受总上限约束。"""
         self._require_write()
         payload = dict(frame.payload or {})
         upload_id = str(payload.get("upload_id") or "")
@@ -600,6 +670,7 @@ class HostReadOnlyOps:
         return make_response(frame, data={"offset": total})
 
     def _write_commit(self, frame: Frame) -> Frame:
+        """提交分块上传：重新授权 + 冲突检测 + 留底 + 原子写。"""
         self._require_write()
         upload_id = str(frame.payload.get("upload_id") or "")
         with self._upload_lock:
@@ -630,6 +701,7 @@ class HostReadOnlyOps:
         )
 
     def _write_abort(self, frame: Frame) -> Frame:
+        """丢弃一个上传会话；幂等，未知 id 也视为已放弃。"""
         upload_id = str(frame.payload.get("upload_id") or "")
         with self._upload_lock:
             self._uploads.pop(upload_id, None)
@@ -666,6 +738,11 @@ class HostReadOnlyOps:
         )
 
     def _write_many_commit(self, frame: Frame) -> Frame:
+        """原子提交多个上传会话；任一失败尽力用快照回滚已写文件。
+
+        先统一授权/冲突检测再逐个写，失败时逆序恢复快照，尽量把工作区还原
+        到提交前状态（受快照可用性约束）。
+        """
         self._require_write()
         ids = frame.payload.get("uploads")
         if not isinstance(ids, list) or not ids:
@@ -721,6 +798,7 @@ class HostReadOnlyOps:
         )
 
     def _delete(self, frame: Frame) -> Frame:
+        """删除普通文件（拒绝目录）；不存在时返回 deleted=False。删前留底。"""
         self._require_write()
         root, path = self._resolve_path(
             frame, str(frame.payload.get("path") or ""), "write"
@@ -747,6 +825,7 @@ class HostReadOnlyOps:
         )
 
     def _mkdir(self, frame: Frame) -> Frame:
+        """创建目录（已存在不报错）；若同名路径是文件则拒绝。"""
         self._require_write()
         root, path = self._resolve_path(
             frame, str(frame.payload.get("path") or ""), "write"
@@ -766,11 +845,13 @@ class HostReadOnlyOps:
     # 快照
     # ------------------------------------------------------------------
     def _snapshot_store(self) -> HostSnapshotStore:
+        """返回快照存储；未配置则拒绝，而不是假装成功。"""
         if self.snapshots is None:
             raise BrokerOpError(INVALID_REQUEST, "宿主快照未配置")
         return self.snapshots
 
     def _snapshot_save(self, frame: Frame) -> Frame:
+        """对单个文件显式留底；拒绝为目录留底。"""
         self._require_write()
         root, path = self._resolve_path(
             frame, str(frame.payload.get("path") or ""), "write"
@@ -787,6 +868,7 @@ class HostReadOnlyOps:
         )
 
     def _snapshot_list(self, frame: Frame) -> Frame:
+        """列出快照（可按相对路径过滤）；标记该快照记录的文件是否本就不存在。"""
         root = self._require_verb(frame, "read")
         payload = dict(frame.payload or {})
         limit = max(1, min(int(payload.get("limit", 50)), 1000))
@@ -811,6 +893,11 @@ class HostReadOnlyOps:
         return make_response(frame, data={"entries": entries})
 
     def _restore(self, frame: Frame) -> Frame:
+        """按 snapshot_id 恢复文件；恢复前对当前内容再做一次写授权。
+
+        指定的相对路径必须在工作区内且通过 write 授权，确保不能借快照
+        恢复到未授权位置；`undo_snapshot_id` 支持再次回退。
+        """
         self._require_write()
         payload = dict(frame.payload or {})
         snapshot_id = str(payload.get("snapshot_id") or "")
@@ -849,6 +936,11 @@ class HostReadOnlyOps:
     # 执行与安装
     # ------------------------------------------------------------------
     def _exec(self, frame: Frame) -> Frame:
+        """受控执行：仅 AppContainer 档 + 已注册工具链；只对 output_roots 可写。
+
+        双重闸门：全局 `allow_exec` 与本档位必须是 appcontainer。每个
+        output_root 也经 exec 授权解析到工作区内，作为可写根。
+        """
         if not self.allow_exec:
             raise BrokerOpError(EXEC_UNAVAILABLE, "host.exec 未启用")
         root = self._require_verb(frame, "exec")
@@ -884,6 +976,11 @@ class HostReadOnlyOps:
         return make_response(frame, data=result)
 
     def _install(self, frame: Frame) -> Frame:
+        """安装属于 L4 环境变更：永不自动执行，只回可手动执行的提示。
+
+        即使通过 install 授权，这里也**不调用任何安装器**，只返回命令/URL
+        供用户在本机确认后手动运行，从机制上把安装排除在自动执行之外。
+        """
         self._require_verb(frame, "install")
         payload = dict(frame.payload or {})
         manager = str(payload.get("manager") or "").strip()
@@ -912,6 +1009,7 @@ class HostReadOnlyOps:
         )
 
     def _require_read_grant(self, frame: Frame) -> None:
+        """env.inspect 专用的显式只读授权检查（撤销/过期/缺 read 都拒绝）。"""
         grant = self.grants.get(frame.grant_id)
         if grant is None:
             raise BrokerOpError(GRANT_REQUIRED, "host.env.inspect 需要授权")
@@ -923,6 +1021,7 @@ class HostReadOnlyOps:
             raise BrokerOpError(GRANT_REQUIRED, "授权不含 read")
 
     def _env_inspect(self, frame: Frame) -> Frame:
+        """按名读取宿主环境变量：过滤敏感名、限制数量并对值脱敏。"""
         self._require_read_grant(frame)
         payload = dict(frame.payload or {})
         names = payload.get("names")

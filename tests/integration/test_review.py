@@ -23,6 +23,7 @@ pytestmark = pytest.mark.wsl
 
 @pytest.fixture
 def workdir(require_wsl: WslSandbox) -> str:
+    """在沙箱内建一个临时工作目录，用例结束后删除。"""
     root = f"{resolve_workspace(require_wsl.settings, require_wsl)}-rev-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {shlex.quote(root)}")
     yield root
@@ -44,6 +45,7 @@ def _snapshot(require_wsl: WslSandbox, root: str, sid: str, relpath: str, conten
 
 
 def _write(require_wsl: WslSandbox, root: str, relpath: str, content: str) -> None:
+    """按相对路径把内容写进工作区当前文件。"""
     _put(require_wsl, f"{root}/{relpath}", content)
 
 

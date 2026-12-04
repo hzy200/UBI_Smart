@@ -8,6 +8,7 @@ from ubismart.graph.nodes.orchestrator_fix import prepare_orchestrator_fix
 
 
 def test_prepare_fix_builds_request_and_resets_task_graph() -> None:
+    """修复轮生成带失败信息的请求，清空任务图并保留 worker 用量。"""
     out = prepare_orchestrator_fix(
         {
             "messages": [HumanMessage(content="原始需求")],
@@ -38,6 +39,7 @@ def test_prepare_fix_builds_request_and_resets_task_graph() -> None:
 
 
 def test_prepare_fix_increments_round_counter() -> None:
+    """每次准备修复都会递增修复轮次计数。"""
     out = prepare_orchestrator_fix(
         {
             "messages": [],

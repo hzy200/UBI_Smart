@@ -1,4 +1,10 @@
-"""工作区只读路由：项目探测、文件树、文件内容、Git 面板。"""
+"""工作区只读路由：项目探测、文件树、文件内容、Git 面板、搜索。
+
+边界：会话永久绑定一个工作区（`thread_id` → `config.workspace`），本组接口
+只读且必须经认证；配置了 A3 时一律代理到 `/v1/*`，否则本地用
+`LocalFileAccess`/`workspace.browse` 直接读。路径逃逸、符号链接、秘密文件
+由下层守卫处理，这里只做参数校验与 tenant 隔离。
+"""
 
 from __future__ import annotations
 
@@ -11,7 +17,6 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from ubismart.agent_protocol import AgentContext
-from ubismart.execution.file_access import LocalFileAccess
 from ubismart.identity.access import ACCESS_READ_ONLY
 from ubismart.identity.project_env import probe_project
 from ubismart.identity.tenancy import TenantError, WebTenant
@@ -34,10 +39,17 @@ from ubismart.workspace.file_preview import (
     read_document,
     read_raw,
 )
+from ubismart.workspace.local_access import LocalFileAccess
 
 
 @dataclass(frozen=True)
 class WorkspaceDeps:
+    """只读工作区路由依赖。
+
+    `agent_client` 非空表示交给 A3 处理；`agent_json`/`agent_raw` 是代理
+    辅助函数。`settings.document_max_bytes` 用于本地 raw 读取上限。
+    """
+
     tenant: Callable[[AuthUser], WebTenant]
     rate_limit: Callable[[AuthUser], None]
     resolve_workspace: Callable[[str, str], str]
@@ -54,9 +66,15 @@ class WorkspaceDeps:
 
 
 def _register_project(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 `/api/project` 项目探测端点。"""
+
     @app.get("/api/project")
     async def project(user: UserDep, workspace: str = "") -> dict:
-        """只读探测项目解释器/包管理器；不创建环境、不执行项目代码。"""
+        """只读探测项目解释器/包管理器；不创建环境、不执行项目代码。
+
+        `workspace` 参数会先经 `resolve_workspace` 做租户/白名单校验，再交给
+        探测函数；探测只做只读检查。
+        """
         deps.rate_limit(user)
         tenant = deps.tenant(user)
         try:
@@ -84,12 +102,15 @@ def _register_project(app: FastAPI, deps: WorkspaceDeps) -> None:
         return result
 
 def _register_files(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 `/api/files` 目录列表端点。"""
+
     @app.get("/api/files")
     async def files(
         user: UserDep,
         thread_id: str,
         path: str = "",
     ) -> dict:
+        """列出会话工作区内某目录；按目录懒加载（前端按需展开）。"""
         public_thread = check_thread_id(thread_id)
         deps.reject_deleted(user, public_thread)
         tenant = deps.tenant(user)
@@ -110,12 +131,15 @@ def _register_files(app: FastAPI, deps: WorkspaceDeps) -> None:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 def _register_file_content(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 `/api/file` 文本内容端点。"""
+
     @app.get("/api/file")
     async def file_content(
         user: UserDep,
         thread_id: str,
         path: str,
     ) -> dict:
+        """读取工作区内单个文本文件；二进制/超大文件由下层拒绝。"""
         public_thread = check_thread_id(thread_id)
         deps.reject_deleted(user, public_thread)
         tenant = deps.tenant(user)
@@ -136,6 +160,8 @@ def _register_file_content(app: FastAPI, deps: WorkspaceDeps) -> None:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 def _register_file_raw(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 `/api/file/raw` 原始字节端点（支持单段 Range）。"""
+
     @app.get("/api/file/raw")
     async def file_raw(
         user: UserDep,
@@ -143,6 +169,11 @@ def _register_file_raw(app: FastAPI, deps: WorkspaceDeps) -> None:
         path: str,
         request: Request,
     ) -> Response:
+        """按需返回原始字节，用于图片/文档预览。
+
+        只回传白名单响应头（Range/缓存/长度等），避免把上游内部头透出；
+        MIME 受 `INLINE_MIME_ALLOWLIST` 限制，防止误把 HTML/SVG 当页面执行。
+        """
         public_thread = check_thread_id(thread_id)
         deps.reject_deleted(user, public_thread)
         tenant = deps.tenant(user)
@@ -160,6 +191,7 @@ def _register_file_raw(app: FastAPI, deps: WorkspaceDeps) -> None:
                 range_header=range_header,
                 if_none_match=request.headers.get("if-none-match", ""),
             )
+            # 只透出白名单头；上游可能带内部/危险头，不能原样回给浏览器。
             allowed = {
                 "content-range",
                 "content-disposition",
@@ -205,6 +237,8 @@ def _register_file_raw(app: FastAPI, deps: WorkspaceDeps) -> None:
         )
 
 def _register_file_document(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 `/api/file/document` 结构化文档解析端点。"""
+
     @app.get("/api/file/document")
     async def file_document(
         user: UserDep,
@@ -212,6 +246,11 @@ def _register_file_document(app: FastAPI, deps: WorkspaceDeps) -> None:
         path: str,
         include_images: bool = False,
     ) -> dict:
+        """解析 PDF/DOCX/PPTX/XLSX 为结构化模型；宏文档与旧格式由下层拒绝。
+
+        `include_images` 可能把内嵌图片写入 `.agent/documents/`，仍受文档层
+        的大小/像素/条目上限约束。
+        """
         public_thread = check_thread_id(thread_id)
         deps.reject_deleted(user, public_thread)
         tenant = deps.tenant(user)
@@ -241,6 +280,8 @@ def _register_file_document(app: FastAPI, deps: WorkspaceDeps) -> None:
         return model.model_dump()
 
 def _register_search(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 `/api/search` 工作区路径/正文搜索端点。"""
+
     @app.get("/api/search")
     async def search(
         user: UserDep,
@@ -248,6 +289,10 @@ def _register_search(app: FastAPI, deps: WorkspaceDeps) -> None:
         q: str = "",
         limit: int = 50,
     ) -> dict:
+        """只读检索工作区；跳过 `.git`、依赖目录、秘密文件与符号链接。
+
+        空查询直接返回空结果，避免无谓全盘扫描。
+        """
         public_thread = check_thread_id(thread_id)
         deps.reject_deleted(user, public_thread)
         tenant = deps.tenant(user)
@@ -272,12 +317,15 @@ def _register_search(app: FastAPI, deps: WorkspaceDeps) -> None:
         return result
 
 def _register_git_panel(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 `/api/git` 只读 Git 面板端点。"""
+
     @app.get("/api/git")
     async def git_panel(
         user: UserDep,
         thread_id: str,
         diff: bool = False,
     ) -> dict:
+        """只读分支/改动/提交；`diff=True` 时附带 diff 文本。"""
         public_thread = check_thread_id(thread_id)
         deps.reject_deleted(user, public_thread)
         tenant = deps.tenant(user)
@@ -302,6 +350,7 @@ def _register_git_panel(app: FastAPI, deps: WorkspaceDeps) -> None:
 
 
 def register_workspace_routes(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册全部只读工作区路由。"""
     _register_project(app, deps)
     _register_files(app, deps)
     _register_file_content(app, deps)

@@ -18,6 +18,7 @@ PACKAGE_JSON = ROOT / "src" / "ubismart" / "web" / "frontend" / "package.json"
 
 
 def _frontend_version() -> str:
+    """从 ``version.ts`` 读取前端版本号；缺失即退出。"""
     text = VERSION_TS.read_text(encoding="utf-8")
     match = re.search(
         r"FRONTEND_VERSION\s*=\s*['\"]([^'\"]+)['\"]", text
@@ -28,6 +29,10 @@ def _frontend_version() -> str:
 
 
 def main() -> int:
+    """校验前端 ``package.json`` 与 ``version.ts`` 版本一致。
+
+    前后端独立升版，不比较两者相等。前端两处不一致或为空返回 1，一致返回 0。
+    """
     sys.path.insert(0, str(ROOT / "src"))
     from ubismart import __version__
 

@@ -47,6 +47,11 @@ DEFAULT_TASKS = ("long/discount_spec", "long/discount_pipeline")
 
 
 def _row(task_id: str, arm: str, repeat: int, result) -> dict:
+    """把单次评测结果压成一行表格/JSON 记录。
+
+    只挑成本与判定相关的字段；``detail`` 截到末尾 300 字符，避免长报告
+    把终端输出淹没。数值字段统一 ``int()`` 兜底，缺值时记 0 而不是 None。
+    """
     return {
         "task": task_id,
         "arm": arm,
@@ -63,6 +68,12 @@ def _row(task_id: str, arm: str, repeat: int, result) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """跑两臂 × 任务 × 轮次的 A/B，打印明细与合计。
+
+    ``--tasks`` 为逗号分隔的任务 id，``--repeats`` 为每个组合重复次数，
+    ``--json`` 可额外落盘。返回 0 表示跑完；返回 2 表示任务 id 未知
+    （参数错误，不进入真实调用模型的高成本阶段）。
+    """
     parser = argparse.ArgumentParser(description="长程任务上下文/worker 成本 A/B")
     parser.add_argument(
         "--tasks",
@@ -88,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     for task_id in task_ids:
         task = by_id[task_id]
         for arm, overrides in ARMS.items():
+            # 每个臂用独立的 settings 副本覆盖预算，避免上一臂的改动串到下一臂。
             scoped = settings.model_copy(update=overrides)
             for repeat in range(1, max(1, args.repeats) + 1):
                 print(

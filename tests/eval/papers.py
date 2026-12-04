@@ -190,6 +190,7 @@ def discover_papers(pdf_dir: Path | str = PDF_DIR) -> list[dict[str, Any]]:
 
 
 def _max_chars(kind: str, count: int) -> int:
+    """按用例类型与论文数给出答案长度上限；数值题更短，避免堆砌数字。"""
     if kind == "numbers":
         return min(8000, 1200 * count)
     return min(24_000, 2000 * count)
@@ -343,16 +344,19 @@ def build_cases(papers: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def cases_by_id(
     papers: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
+    """构建用例并以 id 建索引；不传论文列表时扫描默认 PDF 目录。"""
     return {case["id"]: case for case in build_cases(
         discover_papers() if papers is None else papers
     )}
 
 
 def case_inputs(case: dict[str, Any]) -> list[str]:
+    """用例输入路径列表：工作区相对的 `pdf/<workspace>`，与引用锚点同口径。"""
     return [f"pdf/{paper['workspace']}" for paper in case["papers"]]
 
 
 def _refs(text: str) -> set[tuple[str, str]]:
+    """从答案里抽出全部 `[来源: 文件#锚点]` 引用，返回 (路径, 锚点) 集合。"""
     return {
         (path.strip(), anchor.strip())
         for path, anchor in _REF_RE.findall(str(text or ""))
@@ -405,6 +409,11 @@ def _soft_citation_issue(
 def _concept_report(
     answer: str, concepts: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    """检查答案是否命中各概念组的关键词。
+
+    每个概念组给出 `any` 关键词与 `min_hits` 阈值；返回逐组命中报告，以及
+    未达标的原因（用于拼进判定的 reasons）。纯正则匹配，不调用模型。
+    """
     report: list[dict[str, Any]] = []
     reasons: list[str] = []
     for group in concepts:
@@ -626,6 +635,7 @@ def evaluate_result(result: Any, case: dict[str, Any]) -> dict[str, Any]:
 
 
 def _has_section(text: str, name: str) -> bool:
+    """判断文本里是否有名为 `name` 的 Markdown 标题或独立成行的章节名。"""
     return bool(
         re.search(
             rf"(?im)^\s*#{{1,6}}\s*{re.escape(name)}(?:\s|$)", text
@@ -795,6 +805,11 @@ def evaluate_innovation_case(
     document_result: Any,
     innovation: dict[str, Any],
 ) -> dict[str, Any]:
+    """创新用例判定：覆盖、候选数量、critic 支撑数、证据归属与归因。
+
+    `innovation` 是创新提炼结果（含 candidates / issues / token）；本函数只做
+    确定性判定，不调用模型。`max_candidates` 同时用作数量上限与提炼时的 top_k。
+    """
     inputs = case_inputs(case)
     candidates = [
         dict(item)
@@ -909,6 +924,7 @@ def evaluate_innovation_case(
 
 
 def _prepare_workspace(case: dict[str, Any], base: Path) -> Path:
+    """把用例论文以硬链接（失败回退拷贝）落到临时工作区的 `pdf/` 下。"""
     root = base / "ws"
     target = root / "pdf"
     target.mkdir(parents=True, exist_ok=True)
@@ -931,6 +947,11 @@ async def _run_case_async(
     judge_llm: bool = False,
     keep_workspace: bool = False,
 ) -> dict[str, Any]:
+    """跑单个（非 report/innovation）用例：建工作区→document worker→确定性判定。
+
+    临时目录建在仓库 `.agent/` 下，与 `pdf/` 同盘以便硬链接；默认跑完即删，
+    `keep_workspace=True` 时保留并把路径写进结果，便于排查。
+    """
     from ubismart.config import get_settings
     from ubismart.knowledge.judge import judge_document_answer
     from ubismart.llm.deepseek import build_llm
@@ -998,6 +1019,11 @@ async def _run_report_case_async(
     judge_llm: bool = False,
     keep_workspace: bool = False,
 ) -> dict[str, Any]:
+    """跑报告链路：document→author→review 三段 worker，再读回报告做判定。
+
+    报告写入 `reports/`（受 write_scope 限制），运行后从沙箱读回文本做章节、
+    引用与归属判定；读取失败也会记进 reasons 并判为失败。
+    """
     from ubismart.config import get_settings
     from ubismart.knowledge.judge import judge_document_answer
     from ubismart.llm.deepseek import build_llm
@@ -1127,6 +1153,7 @@ async def _run_innovation_case_async(
     judge_llm: bool = False,
     keep_workspace: bool = False,
 ) -> dict[str, Any]:
+    """跑创新用例：document worker 产出证据矩阵与来源，再据此提炼创新候选。"""
     from ubismart.config import get_settings
     from ubismart.knowledge.innovation import extract_innovations
     from ubismart.llm.deepseek import build_llm
@@ -1196,6 +1223,10 @@ def run_case(
     judge_llm: bool = False,
     keep_workspace: bool = False,
 ) -> dict[str, Any]:
+    """同步入口：按 `kind` 选 runner，用 `asyncio.run` 执行单个用例。
+
+    `kind` 为 `report` / `innovation` 时走专用链路，其余走通用 document 链路。
+    """
     runners = {
         "report": _run_report_case_async,
         "innovation": _run_innovation_case_async,
@@ -1212,6 +1243,7 @@ def run_case(
 
 
 def _parser() -> argparse.ArgumentParser:
+    """构造 CLI 参数解析器；`description` 复用模块 docstring。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="列出用例")
     parser.add_argument(
@@ -1231,6 +1263,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    """CLI 主流程：发现 PDF→构建用例→运行→打印或输出 JSON。
+
+    返回进程退出码：0 表示所选用例全部通过，1 表示有失败，2 表示没有可用
+    用例或未指定用例。
+    """
     args = _parser().parse_args()
     papers = discover_papers(args.pdf_dir)
     cases = build_cases(papers)

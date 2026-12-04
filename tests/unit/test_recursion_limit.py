@@ -19,6 +19,7 @@ MARGIN = 10  # planner + respond + 余量
 
 
 def test_matches_worst_case_topology() -> None:
+    """全失败最坏路径的推导必须与实现逐项吻合，防止改拓扑后限额算小。"""
     rounds, steps, repairs, replans = 12, 5, 3, 2
     # 一个周期：act×(r+1) + steering_cancel×(2r+1，act 后与 tools 后)
     # + approval_gate×r + tools×r + verify + review
@@ -42,6 +43,7 @@ def test_matches_worst_case_topology() -> None:
 
 
 def test_monotonic_in_all_inputs() -> None:
+    """步数/轮次/修复/重规划任一增大，估算只会变大，不会出现反常的降低。"""
     assert estimate_recursion_limit(5, 12, 3, 2) > estimate_recursion_limit(4, 12, 3, 2)
     assert estimate_recursion_limit(5, 12, 3, 2) > estimate_recursion_limit(5, 11, 3, 2)
     assert estimate_recursion_limit(5, 12, 3, 2) > estimate_recursion_limit(5, 12, 2, 2)
@@ -68,6 +70,7 @@ def test_event_driven_scheduler_boundaries_are_counted() -> None:
 
 
 def test_retries_and_document_boundaries_are_counted() -> None:
+    """任务重试会增加完成事件数，文档边界则每个完成点都返回，不被合并掉。"""
     base = estimate_recursion_limit(
         5,
         12,
@@ -107,6 +110,7 @@ def test_retries_and_document_boundaries_are_counted() -> None:
 
 
 def test_orchestrator_fix_rounds_are_counted() -> None:
+    """编排修复轮次会各自重跑子图，必须在估算里按轮追加额度。"""
     rounds, steps, repairs, replans = 12, 5, 3, 2
     per_cycle = 5 * rounds + 4
     phase = (repairs + 1) * per_cycle + repairs

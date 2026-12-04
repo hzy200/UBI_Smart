@@ -103,6 +103,10 @@ tools:
     level: 0
     label: "L0 只读"
     behaviour: "自动执行"
+  - tool: skill_read
+    level: 0
+    label: "L0 只读"
+    behaviour: "自动执行"
   - tool: symbol_search
     level: 0
     label: "L0 只读"

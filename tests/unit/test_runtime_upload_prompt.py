@@ -1,4 +1,4 @@
-"""runtime 附件清单进入提示词的单元级验证。"""
+"""runtime 附件清单进入提示词的单元级验证：只列当前会话的上传文件。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from ubismart.runtime import AgentRuntime
 def test_attachment_inventory_is_rendered_for_the_current_thread(
     tmp_path: Path,
 ) -> None:
+    """清单只含本 thread 上传目录下的文件，别的会话文件不得串入；空 thread 返回空串。"""
     uploads = tmp_path / ".agent" / "uploads" / "t1"
     uploads.mkdir(parents=True)
     (uploads / "a.pdf").write_bytes(b"%PDF-1.7")
@@ -18,6 +19,7 @@ def test_attachment_inventory_is_rendered_for_the_current_thread(
     other.mkdir(parents=True)
     (other / "secret.txt").write_text("x", encoding="utf-8")
 
+    # 绕过构造器以免探测 WSL：只装配 `_attachment_inventory` 读取所需的最小字段。
     runtime = object.__new__(AgentRuntime)
     runtime.workspace_kind = "host"
     runtime.file_access = None

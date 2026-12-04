@@ -3,6 +3,10 @@
 Revision ID: 0008_session_unread_preview
 Revises: 0007_session_meta
 Create Date: 2026-10-27
+
+给 `control_sessions` 增加列表展示字段：
+- `unread`：是否有未读，前端据此显示红点；
+- `last_message`：最后一条消息的短预览（截断到 160 字符）。
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    """给 control_sessions 增加 unread/last_message 列，版本号置 8。"""
     op.add_column(
         "control_sessions",
         sa.Column("unread", sa.Boolean(), nullable=False, server_default=sa.false()),
@@ -40,6 +45,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """删除未读与预览两列，版本号回到 7。"""
     op.drop_column("control_sessions", "last_message")
     op.drop_column("control_sessions", "unread")
     meta = sa.table(

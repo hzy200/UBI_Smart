@@ -59,16 +59,37 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def _replace_assigned(match: re.Match[str]) -> str:
+    """`assigned_secret` 的替换回调：保留字段名，仅抹掉值。
+
+    保留 `password=` 这类字段名便于运维判断“这里原本是什么配置”，
+    但值一律替换成占位符，避免明文进入日志或模型上下文。
+    """
     # 保留字段名，方便知道“这里原本是什么”，只抹掉值。
     return f"{match.group(1)}=[REDACTED:assigned_secret]"
 
 
 def _replace_db_url(match: re.Match[str]) -> str:
+    """`db_url` 的替换回调：保留协议、用户名与 `@`，只抹掉密码。
+
+    数据库连接串的密码是凭据；保留其余结构便于定位是哪个服务，
+    同时不泄露口令。
+    """
     return f"{match.group(1)}[REDACTED:db_url]{match.group(3)}"
 
 
 def redact_secrets(text: str) -> str:
-    """把文本里可识别的 secret 替换成占位符。"""
+    """把文本里可识别的 secret 替换成占位符。
+
+    这是**落盘与回灌前的最后一道脱敏**：审计、错误详情、以及 shell/search/
+    file_read 结果在交给日志或模型前都应过一遍。模式匹配是 best-effort，
+    覆盖常见 token/私钥/连接串格式，无法保证识别任意自定义凭据。
+
+    参数:
+        text: 待脱敏文本；空串原样返回，避免无谓处理。
+
+    返回:
+        脱敏后的文本；未命中任何模式时与输入相同。
+    """
     if not text:
         return text
     result = text
@@ -83,7 +104,11 @@ def redact_secrets(text: str) -> str:
 
 
 def secret_kinds(text: str) -> list[str]:
-    """返回文本中命中的 secret 类型（去重、稳定排序）。"""
+    """返回文本中命中的 secret 类型（去重、稳定排序）。
+
+    只报告“命中了哪些类型”，不回传具体值，供调用方决定是否升级审批
+    或拒绝回灌；按名称排序保证输出稳定，便于测试与审计比对。
+    """
     if not text:
         return []
     found = {kind for kind, pattern in _PATTERNS if pattern.search(text)}

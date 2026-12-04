@@ -113,6 +113,7 @@ from ubismart.sandbox.backend import build_sandbox
 from ubismart.sandbox.fs import SandboxFs
 from ubismart.sandbox.policy import SessionPolicy, parse_allow_rules
 from ubismart.sandbox.wsl_exec import resolve_workspace
+from ubismart.security.lab_network import lab_network_from_settings
 from ubismart.session.steering import SteeringController
 from ubismart.session.tool_journal import ToolJournal
 from ubismart.tools.delegate import EXPLORE_TOOL_NAMES, build_delegate_tool
@@ -128,9 +129,42 @@ from ubismart.tools.registry import build_tools
 from ubismart.tools.report import REPORT_CHECK, REPORT_EXPORT, REPORT_READ
 from ubismart.tools.search import FIND_FILES
 from ubismart.tools.vision import IMAGE_INSPECT
+from ubismart.workspace.citation import make_citation_validator
 
 # planner + respond 各算 1 次，再留少量余量给中断/重入
 _RECURSION_MARGIN = 10
+
+
+def _aux_model(
+    settings: Any,
+    fallback: Any,
+    model: str,
+    *,
+    model_override: str = "",
+    provider_name: str = "",
+    governor: Any = None,
+    secret_store: Any = None,
+    capabilities: tuple[str, ...] = ("chat",),
+) -> Any:
+    """按需构造一个非流式辅助模型；空串/与主模型相同则复用 `fallback`。
+
+    planner / answer judge / patch review 只需要 chat + JSON；单步问答还要
+    绑定工具，传 `capabilities=("tools", "chat")`。用独立模型可以把简单任务
+    挡在 thinking 模型之外。会话显式选模型时（`model_override` 非空）一律
+    以会话为准，不再拆辅助模型。
+    """
+    if model_override or not model or model == settings.deepseek_model:
+        return fallback
+    return build_llm(
+        settings,
+        streaming=False,
+        model_override=model,
+        provider_name=provider_name,
+        task_type="agent",
+        required_capabilities=capabilities,
+        governor=governor,
+        secret_store=secret_store,
+    )
 
 
 def estimate_recursion_limit(
@@ -250,6 +284,37 @@ def build_graph(
     host_exec: Any | None = None,
     rich_text: bool = False,
 ):
+    """组装并编译主图（direct 快速路径 + 编排子图）。
+
+    先把协作依赖建好再接线：安全 profile 生效后确定 `allow_write`，只解析一次
+    工作区根并回写沙箱（避免 verify 自行推导退回 $HOME），把仓库外记忆目录加入
+    可写绑定，再构建工具、LLM 与各路 worker runner，最后按拓扑加节点与条件边并
+    `compile`。
+
+    参数：
+        settings：配置；缺省读全局 `get_settings()`，套用安全 profile（生产档
+            会强制关闭 `allow_write`，fail closed）。
+        checkpointer：LangGraph checkpoint 存储；缺省用内存 `MemorySaver`。
+        allow_write：是否允许写；生产 profile 下会被覆盖为 False。
+        policy：审批策略；缺省按 settings 与 allow_write 构造 `SessionPolicy`。
+        sandbox：唯一沙箱实例，缺省按 governor 的 WSL 槽位构建。环境探测结果
+            缓存在实例上，调用方应复用同一份，避免重复冷启动探测。
+        library_sandbox：资料库专用沙箱（固定在 WSL，与 host 执行代理隔离）。
+        steering：steering 控制器；缺省建空队列，供测试/脚本直接调用。
+        governor：并发治理器；缺省按 settings 新建。
+        model_override / provider_name：会话级模型覆盖与 provider 选择。
+        secret_store：密钥提供者。
+        file_access / host_fs / host_snapshots / host_exec：host 工作区执行后端。
+        host_mode：是否处于 host 工作区模式。
+        rich_text：是否启用富文本渲染（透传给 act/respond）。
+
+    返回：
+        已 `compile` 的图对象。节点只读状态、返回增量；事件与审计由 runtime 写，
+        节点本身不产事件。
+
+    副作用：会改写 `sandbox.settings`（补 `wsl_workspace`）、在沙箱内创建记忆目录
+    并追加可写绑定 —— 这些属于运行时装配，不是图逻辑。
+    """
     # 一次运行只该有一份沙箱：环境探测（$HOME、bwrap、rg）的结果缓存在**实例**上，
     # 各建一份就等于各探一遍 —— 曾经这里是 runtime / build_tools / verify 三份，
     # 冷启动光探测就要 4 次 wsl.exe 进程启动。
@@ -262,6 +327,7 @@ def build_graph(
         allow_rules=parse_allow_rules(settings.allow_rules),
         read_deny_globs=settings.read_deny_globs,
         security_profile=settings.security_profile,
+        lab_network=lab_network_from_settings(settings),
     )
     governor = governor or ConcurrencyGovernor(settings)
     sandbox = sandbox or build_sandbox(settings, slots=governor.wsl)
@@ -332,6 +398,40 @@ def build_graph(
             governor=governor,
             secret_store=secret_store,
         )
+    # planner 与 answer judge 只需要 chat + JSON；独立配置可把简单请求挡在
+    # thinking 模型之外。空串/与主模型相同则复用主模型。
+    planner_llm = _aux_model(
+        settings,
+        llm,
+        settings.planner_model,
+        model_override=model_override,
+        provider_name=provider_name,
+        governor=governor,
+        secret_store=secret_store,
+    )
+    answer_judge_llm = (
+        _aux_model(
+            settings,
+            llm,
+            settings.answer_judge_model,
+            model_override=model_override,
+            provider_name=provider_name,
+            governor=governor,
+            secret_store=secret_store,
+        )
+        if settings.answer_judge_model
+        else None
+    )
+    qa_llm = _aux_model(
+        settings,
+        llm,
+        settings.qa_model,
+        model_override=model_override,
+        provider_name=provider_name,
+        governor=governor,
+        secret_store=secret_store,
+        capabilities=("tools", "chat"),
+    )
     # 模型分层：explore/review/implement worker 可独立使用更便宜的模型；
     # 空串表示沿用主模型。
     worker_llm = llm
@@ -376,6 +476,16 @@ def build_graph(
     explore_llm = _role_llm(settings.orchestrator_explore_model)
     review_llm = _role_llm(settings.orchestrator_review_model)
     implement_llm = _role_llm(settings.orchestrator_implement_model)
+    # 补丁审查只读 diff，可独立用更便宜/非 thinking 的模型；空串沿用 review。
+    patch_review_llm = _aux_model(
+        settings,
+        review_llm,
+        settings.patch_review_model,
+        model_override=model_override,
+        provider_name=provider_name,
+        governor=governor,
+        secret_store=secret_store,
+    )
     document_llm = _role_llm(settings.orchestrator_document_model)
     author_llm = _role_llm(settings.orchestrator_author_model)
 
@@ -388,16 +498,9 @@ def build_graph(
     explore_tools: list[Any] = []
     if settings.explore_enabled or settings.orchestrator_enabled:
         workspace_fs = SandboxFs(sandbox, root)
-
-        def _valid_citation(path: str, line: int) -> bool:
-            """路径必须真实存在且是文件；行号只做非负校验。"""
-            try:
-                _lexical, info = workspace_fs.probe(path)
-            except Exception:  # noqa: BLE001 - 校验失败按无效引用处理
-                return False
-            return bool(info.exists and info.is_file and int(line) >= 0)
-
-        citation_validator = _valid_citation
+        # 引用校验不只看路径存在：行号必须在文件范围内、不能指向空行，
+        # 且 note 里的关键符号应能在文件中找到（见 workspace/citation.py）。
+        citation_validator = make_citation_validator(workspace_fs)
         explore_tools = [tool for tool in tools if tool.name in EXPLORE_TOOL_NAMES]
         explore_runner = make_explore_runner(
             llm=explore_llm,
@@ -441,7 +544,7 @@ def build_graph(
             llm=llm, sandbox=sandbox, root=root, settings=settings
         )
     patch_reviewer = (
-        make_patch_reviewer(review_llm, settings)
+        make_patch_reviewer(patch_review_llm, settings)
         if (
             settings.orchestrator_enabled
             and settings.orchestrator_patch_review
@@ -513,6 +616,10 @@ def build_graph(
         tools = [*tools, build_delegate_tool()]
 
     llm_with_tools = llm.bind_tools(tools)
+    # 单步问答专用模型同样绑定工具：问答步骤也可能需要一次 file_read 取证。
+    qa_llm_with_tools = (
+        qa_llm.bind_tools(tools) if qa_llm is not llm else None
+    )
     # 被 nudge 的实现步强制出一次工具动作；provider 不支持时 act 会回退。
     llm_forced = llm.bind_tools(tools, tool_choice="required")
 
@@ -520,7 +627,7 @@ def build_graph(
     graph.add_node(
         "planner",
         make_planner_node(
-            llm,
+            planner_llm,
             max_steps=settings.max_plan_steps,
             allow_write=allow_write,
             delegate_enabled=settings.explore_enabled,
@@ -536,6 +643,7 @@ def build_graph(
         "act",
         make_act_node(
             llm_with_tools,
+            qa_llm=qa_llm_with_tools,
             max_tool_rounds=settings.max_tool_rounds,
             allow_write=allow_write,
             max_repair_rounds=settings.max_repair_rounds,
@@ -555,6 +663,11 @@ def build_graph(
     def _write_tool_artifact(
         thread_id: str, call_id: str, text: str
     ) -> str:
+        """把一条超长工具结果落盘到工作区，返回相对路径。
+
+        落点固定为 `.agent/artifacts/tool-results/<thread>/<call>.txt`；
+        thread/call 会清洗成安全文件名并截断，避免路径穿越或超长文件名。
+        """
         safe_thread = re.sub(
             r"[^A-Za-z0-9_.-]", "_", thread_id or "run"
         )[:60]
@@ -581,6 +694,8 @@ def build_graph(
             max_concurrent_tools=settings.max_concurrent_tools,
             journal=journal,
             governor=governor,
+            sandbox=sandbox,
+            allow_write=allow_write,
             artifact_writer=_write_tool_artifact,
         ),
     )
@@ -593,7 +708,7 @@ def build_graph(
     graph.add_node(
         REPLAN,
         make_replan_node(
-            llm,
+            planner_llm,
             max_replans=settings.max_replans,
             max_plan_steps=settings.max_plan_steps,
         ),
@@ -603,6 +718,7 @@ def build_graph(
         make_respond_node(
             llm,
             answer_llm=answer_llm,
+            answer_judge_llm=answer_judge_llm,
             max_repair_rounds=settings.max_repair_rounds,
             budget=context_budget_for(settings, "respond"),
             rich_text=rich_text,
@@ -611,6 +727,12 @@ def build_graph(
             retry_base_delay=settings.retry_base_delay_s,
             retry_max_delay=settings.retry_max_delay_s,
             retry_max_total_wait=settings.retry_max_total_wait_s,
+            strict_grounding=settings.answer_strict_grounding,
+            answer_judge_enabled=settings.answer_judge_enabled,
+            answer_judge_max_evidence_chars=(
+                settings.answer_judge_max_evidence_chars
+            ),
+            answer_judge_min_score=settings.answer_judge_min_score,
         ),
     )
 

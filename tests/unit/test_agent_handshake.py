@@ -20,6 +20,7 @@ from ubismart.servers import agent_server, control_server
 
 
 def _settings(tmp_path, **updates) -> Settings:
+    """构造带临时审计/agent 目录与内存 checkpoint 的配置。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -30,6 +31,7 @@ def _settings(tmp_path, **updates) -> Settings:
 
 
 def _meta(api_version: int = AGENT_API_VERSION, version: str = __version__):
+    """构造一份 agent 元信息字典，可覆盖协议版本与版本号。"""
     return {
         "service": "agent-server",
         "version": version,
@@ -40,6 +42,7 @@ def _meta(api_version: int = AGENT_API_VERSION, version: str = __version__):
 
 
 def test_agent_server_healthz_reports_version(tmp_path) -> None:
+    """healthz 暴露服务名、应用版本与协议版本。"""
     app = agent_server.create_agent_app(_settings(tmp_path), token="tok")
     body = TestClient(app).get("/healthz").json()
     assert body == {
@@ -51,6 +54,7 @@ def test_agent_server_healthz_reports_version(tmp_path) -> None:
 
 
 def test_agent_server_meta_requires_token(tmp_path) -> None:
+    """meta 端点需 Bearer token；合法时返回版本与完整能力表。"""
     client = TestClient(
         agent_server.create_agent_app(_settings(tmp_path), token="tok")
     )
@@ -66,7 +70,10 @@ def test_agent_server_meta_requires_token(tmp_path) -> None:
 
 
 def test_http_agent_client_probe_validates_token() -> None:
+    """HTTP 客户端探测带 token 请求 /v1/meta，并解析能力查询。"""
+
     def handler(request: httpx.Request) -> httpx.Response:
+        """MockTransport 处理函数：校验路径与鉴权头并返回元信息。"""
         assert request.url.path == "/v1/meta"
         assert request.headers["authorization"] == "Bearer tok"
         return httpx.Response(200, json=_meta())
@@ -81,6 +88,7 @@ def test_http_agent_client_probe_validates_token() -> None:
 
 
 def test_compatibility_rules() -> None:
+    """协议版本落后直接不兼容；仅应用版本漂移只给警告。"""
     same = check_compatibility(AgentMeta.from_dict(_meta()))
     assert same.ok and not same.warning
 
@@ -96,6 +104,7 @@ def test_compatibility_rules() -> None:
 
 
 def test_control_healthz_exposes_agent_state(tmp_path) -> None:
+    """控制面 healthz 反映 agent 状态，可在运行态被覆盖。"""
     from ubismart import web
 
     app = web.create_app(_settings(tmp_path))
@@ -106,12 +115,14 @@ def test_control_healthz_exposes_agent_state(tmp_path) -> None:
 
 
 def test_handshake_is_in_process_without_agent_url(tmp_path) -> None:
+    """未配置 agent URL 时握手走同进程，client 为 None。"""
     client, status = control_server._handshake(_settings(tmp_path))
     assert client is None
     assert status == {"state": "in_process"}
 
 
 def test_handshake_reports_unavailable_agent(tmp_path) -> None:
+    """agent 端口不可达时握手报告 unavailable 并带错误信息。"""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -128,7 +139,10 @@ def test_handshake_reports_unavailable_agent(tmp_path) -> None:
 
 
 def test_handshake_reports_incompatible_agent(tmp_path, monkeypatch) -> None:
+    """agent 协议版本超前时握手报告 incompatible 并带原因。"""
+
     async def fake_probe(self):
+        """探测桩：返回协议版本 999 的元信息以触发不兼容。"""
         return AgentMeta.from_dict(_meta(api_version=999))
 
     monkeypatch.setattr(HttpAgentClient, "probe", fake_probe)

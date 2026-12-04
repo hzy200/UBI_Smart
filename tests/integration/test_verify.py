@@ -34,6 +34,7 @@ FAIL_CMD = (
 
 @pytest.fixture
 def workdir(require_wsl: WslSandbox) -> str:
+    """在沙箱内建一个临时工作目录，用例结束后删除。"""
     root = f"{resolve_workspace(require_wsl.settings, require_wsl)}-ver-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {shlex.quote(root)}")
     yield root
@@ -41,12 +42,14 @@ def workdir(require_wsl: WslSandbox) -> str:
 
 
 def _touch(require_wsl: WslSandbox, root: str, name: str, content: str = "") -> None:
+    """按相对路径在工作区里写文件（自动建父目录）。"""
     target = shlex.quote(f"{root}/{name}")
     parent = shlex.quote(f"{root}/{name}".rsplit("/", 1)[0])
     require_wsl.run(f"mkdir -p {parent} && printf %s {shlex.quote(content)} > {target}")
 
 
 def _settings(settings, workdir: str, **overrides):
+    """把工作区写进设置副本，可再覆盖验证相关字段。"""
     return settings.model_copy(update={"wsl_workspace": workdir, **overrides})
 
 
@@ -61,21 +64,25 @@ def _settings(settings, workdir: str, **overrides):
     ],
 )
 def test_detects_by_manifest(require_wsl, workdir, manifest, content, expected_prefix) -> None:
+    """Cargo/go/Make 清单分别探测出对应测试命令。"""
     _touch(require_wsl, workdir, manifest, content)
     assert detect_test_command(require_wsl, workdir).startswith(expected_prefix)
 
 
 def test_detects_npm_when_test_script_present(require_wsl, workdir) -> None:
+    """package.json 有 test 脚本时探测出 npm test。"""
     _touch(require_wsl, workdir, "package.json", '{"scripts": {"test": "node -e 1"}}')
     assert detect_test_command(require_wsl, workdir) == "npm test --silent"
 
 
 def test_package_json_without_test_script_is_not_a_test_project(require_wsl, workdir) -> None:
+    """没有 test 脚本的 package.json 不构成可验证项目。"""
     _touch(require_wsl, workdir, "package.json", '{"name": "x"}')
     assert detect_test_command(require_wsl, workdir) == ""
 
 
 def test_makefile_without_test_target_is_ignored(require_wsl, workdir) -> None:
+    """没有 test 目标的 Makefile 被忽略。"""
     _touch(require_wsl, workdir, "Makefile", "build:\n\techo hi\n")
     assert detect_test_command(require_wsl, workdir) == ""
 
@@ -88,10 +95,12 @@ def test_lockfile_style_ordering_prefers_more_specific(require_wsl, workdir) -> 
 
 
 def test_empty_workspace_has_nothing_to_verify(require_wsl, workdir) -> None:
+    """空工作区探测不到测试命令。"""
     assert detect_test_command(require_wsl, workdir) == ""
 
 
 def test_override_beats_detection(require_wsl, workdir) -> None:
+    """显式 override 优先于按清单探测。"""
     _touch(require_wsl, workdir, "Cargo.toml", "")
     assert detect_test_command(require_wsl, workdir, override="make check") == "make check"
 
@@ -128,6 +137,7 @@ def test_model_written_manifest_cannot_become_the_auto_verify_command(
 # ---------------- 执行与解析 ----------------
 
 def test_passing_command(require_wsl, workdir, settings) -> None:
+    """通过的验证返回 ok 状态且无问题项。"""
     scoped = _settings(settings, workdir, verify_command=PASS_CMD)
     result = run_verification(WslSandbox(scoped), workdir)
 
@@ -139,6 +149,7 @@ def test_passing_command(require_wsl, workdir, settings) -> None:
 
 
 def test_failing_command_parses_issues(require_wsl, workdir, settings) -> None:
+    """失败的验证解析出问题位置，并保留原始输出尾部。"""
     scoped = _settings(settings, workdir, verify_command=FAIL_CMD)
     result = run_verification(WslSandbox(scoped), workdir)
 
@@ -152,6 +163,7 @@ def test_failing_command_parses_issues(require_wsl, workdir, settings) -> None:
 
 
 def test_not_configured_when_nothing_detected(require_wsl, workdir, settings) -> None:
+    """没有可跑命令时记为 not_configured，但不算失败。"""
     scoped = _settings(settings, workdir, verify_command="")
     result = run_verification(WslSandbox(scoped), workdir)
     assert result.status == "not_configured"
@@ -160,6 +172,7 @@ def test_not_configured_when_nothing_detected(require_wsl, workdir, settings) ->
 
 
 def test_timeout_is_reported(require_wsl, workdir, settings) -> None:
+    """验证有独立超时，超时记为 error 而不是断言失败。"""
     # 验证有独立超时：shell_timeout 很大也不影响这里。
     scoped = _settings(
         settings,
@@ -180,6 +193,7 @@ def test_timeout_is_reported(require_wsl, workdir, settings) -> None:
 # ---------------- verify 节点门控 ----------------
 
 def _run_node(scoped, state: dict) -> dict:
+    """用给定设置跑一次 verify 节点，返回其状态增量。"""
     node = make_verify_node(WslSandbox(scoped))
     return node(state, None)
 
@@ -191,6 +205,7 @@ def test_node_skips_when_step_changed_nothing(require_wsl, workdir, settings) ->
 
 
 def test_node_runs_when_step_was_dirty(require_wsl, workdir, settings) -> None:
+    """脏步骤会触发验证，结果以可经 checkpoint 的普通 dict 返回。"""
     scoped = _settings(settings, workdir, verify_command=FAIL_CMD)
     out = _run_node(scoped, {"dirty": True})
 
@@ -202,10 +217,12 @@ def test_node_runs_when_step_was_dirty(require_wsl, workdir, settings) -> None:
 
 
 def test_node_respects_disable_switch(require_wsl, workdir, settings) -> None:
+    """verify_enabled=False 时节点跳过验证。"""
     scoped = _settings(settings, workdir, verify_command=PASS_CMD, verify_enabled=False)
     assert _run_node(scoped, {"dirty": True}) == {"verification": {}}
 
 
 def test_node_missing_dirty_key_is_treated_as_clean(require_wsl, workdir, settings) -> None:
+    """状态里没有 dirty 键时按未改动处理，跳过验证。"""
     scoped = _settings(settings, workdir, verify_command=PASS_CMD)
     assert _run_node(scoped, {}) == {"verification": {}}

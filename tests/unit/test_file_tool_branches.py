@@ -23,7 +23,10 @@ pytestmark = pytest.mark.regression
 
 
 class _FakeFs:
+    """内存文件系统替身：按方法名注入异常，模拟各类 I/O 失败分支。"""
+
     def __init__(self, files: dict[str, str] | None = None, *, dirs=None, entries=None) -> None:
+        """保存文件、目录、列表与异常注入表。"""
         self.files = dict(files or {})
         self.dirs = set(dirs or [])
         self.entries = entries or {}
@@ -31,13 +34,16 @@ class _FakeFs:
         self.raises: dict[str, BaseException] = {}
 
     def _raise(self, name: str) -> None:
+        """若该方法名登记了异常则抛出。"""
         if name in self.raises:
             raise self.raises[name]
 
     def lexical(self, path: str) -> str:
+        """把路径按工作区根做词法归一化。"""
         return ensure_inside(path, "/ws", cwd="/ws")
 
     def stat(self, path: str) -> FileStat:
+        """返回内存中目标的存在与文件类型信息。"""
         self._raise("stat")
         target = self.lexical(path)
         if target in self.files:
@@ -47,10 +53,12 @@ class _FakeFs:
         return FileStat(False, False, 0, target)
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """返回内存文件内容。"""
         self._raise("read_text")
         return self.files[self.lexical(path)]
 
     def read_for_update(self, path: str, *, max_bytes: int):
+        """返回目标词法路径、状态与原始内容。"""
         self._raise("read_for_update")
         target = self.lexical(path)
         if target in self.files:
@@ -59,38 +67,48 @@ class _FakeFs:
         return target, FileStat(False, False, 0, target), None
 
     def cached_bytes(self, path: str) -> bytes | None:
+        """按词法路径读取缓存字节。"""
         return self.cache.get(self.lexical(path))
 
     def invalidate(self, path: str) -> None:
+        """按词法路径清除缓存。"""
         self.cache.pop(self.lexical(path), None)
 
     def write_text(self, path: str, content: str) -> int:
+        """写入内存文件并返回 UTF-8 字节数。"""
         self._raise("write_text")
         self.files[self.lexical(path)] = content
         return len(content.encode("utf-8"))
 
     def write_many(self, files: dict[str, str]) -> int:
+        """批量更新内存文件并返回总字节数。"""
         self._raise("write_many")
         self.files.update(files)
         return sum(len(value.encode("utf-8")) for value in files.values())
 
     def mkdir(self, path: str) -> str:
+        """登记目录并返回词法路径。"""
         self._raise("mkdir")
         target = self.lexical(path)
         self.dirs.add(target)
         return target
 
     def remove(self, path: str, *, known_file: bool = False) -> bool:
+        """删除内存文件并报告是否存在。"""
         self._raise("remove")
         return self.files.pop(self.lexical(path), None) is not None
 
     def list_dir(self, path: str, *, max_depth: int = 1, limit: int = 200):
+        """返回按路径预置的目录条目。"""
         self._raise("list_dir")
         return self.entries.get(self.lexical(path), [])
 
 
 class _FakeSnapshots:
+    """快照替身：按方法名可注入失败，并返回固定的快照/回滚结果。"""
+
     def __init__(self, fs: _FakeFs | None = None) -> None:
+        """初始化快照入口、回滚状态与异常集合。"""
         self.fs = fs
         self.raises: set[str] = set()
         self.entry = SimpleNamespace(path="a.py")
@@ -99,16 +117,19 @@ class _FakeSnapshots:
         self.restore_diff = ""
 
     def _check(self, name: str) -> None:
+        """若该方法名登记了失败则抛出。"""
         if name in self.raises:
             raise SandboxFsError(f"{name} failed")
 
     def write_with_snapshot(self, target, content, original="", existed=False, **kwargs) -> str:
+        """可写入底层 FS 并返回固定快照 id。"""
         self._check("write_with_snapshot")
         if self.fs is not None:
             self.fs.files[target] = content
         return "snap1"
 
     def write_many_with_snapshots(self, entries) -> dict[str, str]:
+        """批量写底层 FS 并为每项返回快照 id。"""
         self._check("write_many_with_snapshots")
         if self.fs is not None:
             for target, updated, *_ in entries:
@@ -116,18 +137,22 @@ class _FakeSnapshots:
         return {target: "snap1" for target, *_ in entries}
 
     def find(self, snapshot_id: str, wanted: str | None):
+        """按是否指定路径返回固定快照入口。"""
         self._check("find")
         return None if wanted else self.entry
 
     def latest_for(self, target: str):
+        """返回固定最新快照入口。"""
         self._check("latest_for")
         return self.entry
 
     def list(self, limit: int = 20):
+        """返回预置的快照列表。"""
         self._check("list")
         return self.list_entries
 
     def restore(self, entry):
+        """返回可配置成功与否的回滚结果。"""
         self._check("restore")
         return SimpleNamespace(
             ok=self.restore_ok,
@@ -141,17 +166,20 @@ class _FakeSnapshots:
         )
 
     def move_with_snapshot(self, src, dst, src_text, dst_text, **kwargs):
+        """可写入目标并返回源/目标快照 id。"""
         self._check("move_with_snapshot")
         if self.fs is not None:
             self.fs.files[dst] = src_text
         return "src-snap", "dst-snap"
 
     def save(self, target: str, original: str) -> str:
+        """返回固定快照 id。"""
         self._check("save")
         return "snap1"
 
 
 def _settings(**overrides) -> Settings:
+    """带上读写拒绝 glob（.env）的配置，便于验证敏感文件保护。"""
     return Settings(
         _env_file=None,
         wsl_workspace="/ws",
@@ -168,6 +196,7 @@ def _tools(
     write: bool = True,
     write_scope=None,
 ) -> dict[str, Any]:
+    """用假 FS/快照构建文件工具，返回按名称索引的字典。"""
     built = files_module.build_file_tools(
         _settings(),
         allow_write=write,
@@ -180,6 +209,7 @@ def _tools(
 
 
 def _text(raw: str) -> str:
+    """从工具返回的 JSON 文本里取出 text 字段。"""
     return json.loads(raw)["text"]
 
 
@@ -187,6 +217,7 @@ def _text(raw: str) -> str:
 
 
 def test_read_success_and_empty_and_offset() -> None:
+    """读取成功带行号；空文件提示为空；offset 超过行数提示无内容可显示。"""
     fs = _FakeFs({"/ws/a.py": "one\ntwo\n"})
     read = _tools(fs)["file_read"]
     assert "共 2 行" in read.invoke({"path": "a.py", "reason": "看"})
@@ -200,6 +231,7 @@ def test_read_success_and_empty_and_offset() -> None:
 
 
 def test_read_rejects_and_error_branches() -> None:
+    """越界路径、读保护文件、stat/读取失败（含超大与未知异常）都转为可读提示。"""
     fs = _FakeFs({"/ws/.env": "SECRET=1\n"})
     tools = _tools(fs)
     assert "路径被拒绝" in tools["file_read"].invoke(
@@ -224,6 +256,7 @@ def test_read_rejects_and_error_branches() -> None:
 
 
 def test_list_dir_success_empty_and_errors() -> None:
+    """目录列表区分目录/文件；空目录有提示；越界与列举异常被捕获。"""
     fs = _FakeFs({}, entries={"/ws": [("d", "src"), ("f", "a.py")]})
     tools = _tools(fs)
     assert "DIR  src" in tools["file_list"].invoke({"path": ".", "reason": "看"})
@@ -244,6 +277,7 @@ def test_list_dir_success_empty_and_errors() -> None:
 
 
 def test_write_create_overwrite_stale_and_syntax() -> None:
+    """新建/覆盖成功；缓存陈旧时拒绝；Python 语法错误时拒绝写入。"""
     fs = _FakeFs()
     tools = _tools(fs)
     write = tools["file_write"]
@@ -264,6 +298,7 @@ def test_write_create_overwrite_stale_and_syntax() -> None:
 
 
 def test_write_rejects_scope_protected_and_io_errors() -> None:
+    """越界/受保护路径被拒；读取原文件失败（超大或其它异常）时提示无法读取。"""
     fs = _FakeFs()
     scoped = _tools(fs, write_scope=["app"])["file_write"]
     assert "write_scope" in scoped.invoke(
@@ -289,6 +324,7 @@ def test_write_rejects_scope_protected_and_io_errors() -> None:
 
 
 def test_write_snapshot_failure_is_reported() -> None:
+    """写前快照失败时中止写入，并报告「写入失败（已中止）」。"""
     fs = _FakeFs()
     snap = _FakeSnapshots()
     snap.raises.add("write_with_snapshot")
@@ -302,6 +338,7 @@ def test_write_snapshot_failure_is_reported() -> None:
 
 
 def test_edit_branches() -> None:
+    """编辑的各分支：文件不存在、old 未出现、出现多次、无变化、replace_all 成功。"""
     fs = _FakeFs({"/ws/a.py": "one two one\n"})
     tools = _tools(fs)
     edit = tools["file_edit"]
@@ -330,6 +367,7 @@ def test_edit_branches() -> None:
 
 
 def test_edit_stale_syntax_and_write_failure() -> None:
+    """编辑同样有陈旧读校验、语法校验，以及快照失败中止。"""
     fs = _FakeFs({"/ws/a.py": "x = 1\n"})
     tools = _tools(fs)
     edit = tools["file_edit"]
@@ -355,6 +393,7 @@ def test_edit_stale_syntax_and_write_failure() -> None:
 
 
 def test_edit_many_success_and_failures() -> None:
+    """批量编辑成功；单条不存在/未出现/无变化/语法错误时给出对应提示。"""
     fs = _FakeFs({"/ws/a.py": "a\n", "/ws/b.py": "b\n"})
     tools = _tools(fs)
     many = tools["file_edit_many"]
@@ -397,6 +436,7 @@ def test_edit_many_success_and_failures() -> None:
 
 
 def test_edit_many_scope_path_and_write_failure() -> None:
+    """批量编辑遵守 write_scope、拒绝越界路径，批量写入失败时报告失败。"""
     fs = _FakeFs({"/ws/a.py": "a\n"})
     scoped = _tools(fs, write_scope=["app"])["file_edit_many"]
     assert "write_scope" in scoped.invoke(
@@ -425,10 +465,12 @@ def test_edit_many_scope_path_and_write_failure() -> None:
 
 
 def test_edit_many_rollback_failure_marks_partial() -> None:
+    """批量写入触发回滚且回滚本身失败时，产物标记 partial=True。"""
     fs = _FakeFs({"/ws/a.py": "a\n"})
     snap = _FakeSnapshots()
 
     def boom(_entries):  # noqa: ANN001
+        """模拟批量写入后回滚失败。"""
         raise SandboxFsError("批量写入失败：ROLLBACK_FAILED=/ws/a.py")
 
     snap.write_many_with_snapshots = boom  # type: ignore[method-assign]
@@ -448,6 +490,7 @@ def test_edit_many_rollback_failure_marks_partial() -> None:
 
 
 def test_restore_branches() -> None:
+    """恢复的各分支：找不到快照、无快照可恢复、scope 限制、回滚失败与成功。"""
     fs = _FakeFs()
     snap = _FakeSnapshots()
     tools = _tools(fs, snap)
@@ -473,6 +516,7 @@ def test_restore_branches() -> None:
 
 
 def test_restore_path_rejected() -> None:
+    """恢复时指定越界路径会被拒绝。"""
     fs = _FakeFs()
     snap = _FakeSnapshots()
     output = _tools(fs, snap)["file_restore"].invoke(
@@ -485,6 +529,7 @@ def test_restore_path_rejected() -> None:
 
 
 def test_move_and_copy_branches() -> None:
+    """源=目标、目标已存在、源不存在、陈旧读与正常复制/移动的分支。"""
     fs = _FakeFs({"/ws/a.py": "a\n", "/ws/b.py": "b\n"})
     tools = _tools(fs)
 
@@ -513,6 +558,7 @@ def test_move_and_copy_branches() -> None:
 
 
 def test_move_write_failure_and_remove_failure() -> None:
+    """移动时写目标失败、删除源失败两种错误都有明确提示。"""
     fs = _FakeFs({"/ws/a.py": "a\n"})
     snap = _FakeSnapshots()
     snap.raises.add("move_with_snapshot")
@@ -531,10 +577,12 @@ class _RemoveSourceFailsOnce(_FakeFs):
     """只让源文件的第一次 remove 失败，便于验证目标回滚。"""
 
     def __init__(self, files: dict[str, str]) -> None:
+        """初始化文件内容与首次失败标记。"""
         super().__init__(files)
         self._failed = False
 
     def remove(self, path: str, *, known_file: bool = False) -> bool:
+        """首次删除源文件时抛错，之后走父类删除。"""
         if self.lexical(path) == "/ws/a.py" and not self._failed:
             self._failed = True
             raise SandboxFsError("boom")
@@ -542,6 +590,7 @@ class _RemoveSourceFailsOnce(_FakeFs):
 
 
 def test_move_rolls_back_destination_when_source_remove_fails() -> None:
+    """删除源失败时回滚目标：已存在则还原旧内容，原本不存在则删掉新写入。"""
     fs = _RemoveSourceFailsOnce({"/ws/a.py": "a\n", "/ws/c.py": "old\n"})
     snap = _FakeSnapshots(fs)
     out = _tools(fs, snap)["file_move"].invoke(
@@ -570,6 +619,7 @@ def test_move_rolls_back_destination_when_source_remove_fails() -> None:
 
 
 def test_move_rollback_failure_marks_partial() -> None:
+    """移动回滚本身失败时，提示回滚失败且产物标记 partial=True。"""
     fs = _RemoveSourceFailsOnce({"/ws/a.py": "a\n", "/ws/c.py": "old\n"})
     fs.raises["write_text"] = SandboxFsError("rollback boom")
     snap = _FakeSnapshots(fs)
@@ -590,6 +640,7 @@ def test_move_rollback_failure_marks_partial() -> None:
 
 
 def test_delete_branches() -> None:
+    """删除的分支：不存在、陈旧读、成功删除、删除失败。"""
     fs = _FakeFs({"/ws/a.py": "a\n"})
     tools = _tools(fs)
     delete = tools["file_delete"]
@@ -608,6 +659,7 @@ def test_delete_branches() -> None:
 
 
 def test_mkdir_and_scope_rejections() -> None:
+    """建目录成功/失败；write_scope 限制对 mkdir 与 delete 生效；敏感路径被拒。"""
     fs = _FakeFs()
     tools = _tools(fs)
     assert "已创建目录" in tools["file_mkdir"].invoke({"path": "src", "reason": "x"})

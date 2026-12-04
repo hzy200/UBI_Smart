@@ -6,6 +6,7 @@ from ubismart.orchestrator.control_checkpoint import ControlCheckpointStore
 
 
 def test_control_checkpoint_round_trips(tmp_path) -> None:
+    """控制检查点保存后可 load 回，list 返回其 id。"""
     store = ControlCheckpointStore(tmp_path / "cp")
     checkpoint_id = store.save(
         {
@@ -32,6 +33,7 @@ def test_control_checkpoint_round_trips(tmp_path) -> None:
 
 
 def test_control_checkpoints_are_isolated_by_thread(tmp_path) -> None:
+    """不同 thread 的检查点互不串扰。"""
     store = ControlCheckpointStore(tmp_path / "cp")
     store.save({"checkpoint_id": "a", "thread_id": "t1"})
     store.save({"checkpoint_id": "b", "thread_id": "t2"})

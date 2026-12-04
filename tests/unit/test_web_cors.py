@@ -23,6 +23,7 @@ ALLOWED_REQUEST_HEADERS = {
 
 
 def _settings(tmp_path, **updates) -> Settings:
+    """构造带默认 CORS 允许来源的 Settings，可按需覆盖个别字段。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -38,6 +39,7 @@ def _settings(tmp_path, **updates) -> Settings:
 
 
 def test_parse_allowed_origins_normalizes_and_dedupes() -> None:
+    """来源被规范化为 scheme://host[:port]（小写、去尾斜杠）并去重；空串得空列表。"""
     assert parse_allowed_origins("") == []
     assert parse_allowed_origins(
         " https://App.Example.com/ , http://localhost:5173,"
@@ -60,17 +62,20 @@ def test_parse_allowed_origins_normalizes_and_dedupes() -> None:
     ],
 )
 def test_parse_allowed_origins_rejects_invalid_entries(raw: str) -> None:
+    """通配/通配子域/带路径/查询/片段/用户信息/非 http(s)/非法端口一律拒绝。"""
     with pytest.raises(CorsConfigError):
         parse_allowed_origins(raw)
 
 
 def test_invalid_cors_config_fails_app_startup(tmp_path) -> None:
+    """非法 CORS 配置在构造应用时就报错（fail-fast），而不是运行时静默放行。"""
     settings = _settings(tmp_path, web_cors_allowed_origins="*")
     with pytest.raises(CorsConfigError):
         web.create_app(settings)
 
 
 def test_preflight_allows_exact_origin_and_headers(tmp_path) -> None:
+    """预检对精确来源返回 204，回显允许的方法/头并带 max-age；不带凭据头。"""
     client = TestClient(web.create_app(_settings(tmp_path)))
     response = client.options(
         "/api/capabilities",
@@ -99,6 +104,7 @@ def test_preflight_allows_exact_origin_and_headers(tmp_path) -> None:
 def test_upload_preflight_allows_authorization_and_idempotency(
     tmp_path,
 ) -> None:
+    """上传端点的预检必须放行 authorization/idempotency-key 等命名头。"""
     client = TestClient(web.create_app(_settings(tmp_path)))
     response = client.options(
         "/api/sessions/t1/uploads",
@@ -124,6 +130,7 @@ def test_upload_preflight_allows_authorization_and_idempotency(
 
 
 def test_simple_request_and_disallowed_origin(tmp_path) -> None:
+    """简单请求：允许来源回显 ACAO 并带 Vary: Origin；不在名单的来源不发 ACAO。"""
     client = TestClient(web.create_app(_settings(tmp_path)))
 
     allowed = client.get("/healthz", headers={"Origin": ORIGIN})
@@ -139,6 +146,10 @@ def test_simple_request_and_disallowed_origin(tmp_path) -> None:
 
 
 def test_cors_headers_survive_auth_and_version_errors(tmp_path) -> None:
+    """鉴权失败(401)与前端版本过旧(426)的错误响应也要带 CORS 头，前端才能读到错误。
+
+    否则浏览器会把错误响应当跨域失败，前端拿不到 code 与 x-request-id。
+    """
     locked = _settings(
         tmp_path,
         web_auth_tokens='{"secret-token": "alice"}',
@@ -164,6 +175,7 @@ def test_cors_headers_survive_auth_and_version_errors(tmp_path) -> None:
 
 
 def test_cors_headers_survive_body_limit_errors(tmp_path) -> None:
+    """请求体超限(413)时仍保留 CORS 头，前端能取到 request.too_large。"""
     settings = _settings(tmp_path, web_max_body_bytes=32)
     client = TestClient(web.create_app(settings))
     response = client.post(
@@ -180,6 +192,7 @@ def test_cors_headers_survive_body_limit_errors(tmp_path) -> None:
 
 
 def test_no_cors_headers_when_allowlist_is_empty(tmp_path) -> None:
+    """允许列表为空表示不开启 CORS，任何请求都不应收到 ACAO 头。"""
     settings = _settings(tmp_path, web_cors_allowed_origins="")
     client = TestClient(web.create_app(settings))
     response = client.get("/healthz", headers={"Origin": ORIGIN})

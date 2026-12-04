@@ -57,6 +57,7 @@ pytestmark = [
 
 
 def _clean_env() -> dict[str, str]:
+    """复制环境变量并摘掉代理，让 WSL 走自己的网络栈。"""
     env = dict(os.environ)
     for key in _PROXY_KEYS:
         env.pop(key, None)
@@ -64,6 +65,7 @@ def _clean_env() -> dict[str, str]:
 
 
 def _free_port() -> int:
+    """申请一个空闲的本地端口供 agent 服务启动。"""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
@@ -95,6 +97,7 @@ def _sources(base: Path) -> tuple[Path, Path]:
 
 
 def test_phase_g_system_e2e() -> None:
+    """把 phase_g_e2e.py 的 JSON 结果当作结构化断言对象，校验全链路。"""
     if os.environ.get("AGENT_SYSTEM_E2E") != "1":
         pytest.skip("设置 AGENT_SYSTEM_E2E=1 才执行系统级 E2E")
 

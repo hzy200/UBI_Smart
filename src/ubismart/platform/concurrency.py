@@ -35,6 +35,7 @@ class ResourceTimeout(RuntimeError):
     """在给定时间内没有拿到资源槽位。"""
 
     def __init__(self, pool: str, wait_ms: int) -> None:
+        """记录超时的资源池名与已等待毫秒数。"""
         super().__init__(
             f"等待 {pool} 资源槽位超时（已等待 {wait_ms}ms）"
         )
@@ -46,12 +47,15 @@ class ResourceExhausted(ResourceTimeout):
     """等待队列已满：快速失败，不把等待者继续堆进内存。"""
 
     def __init__(self, pool: str) -> None:
+        """复用超时基类，消息改为等待队列已满。"""
         super().__init__(pool, 0)
         self.args = (f"{pool} 等待队列已满，拒绝继续排队",)
 
 
 @dataclass(slots=True)
 class PoolStats:
+    """资源池某一时刻的快照，供 `/metrics`、健康检查与测试观察。"""
+
     name: str
     limit: int
     in_flight: int
@@ -62,6 +66,7 @@ class PoolStats:
     max_wait_ms: int
 
     def as_dict(self) -> dict[str, Any]:
+        """转成可 JSON 序列化的 dict；平均等待按成功获取次数摊分。"""
         return {
             "name": self.name,
             "limit": self.limit,
@@ -84,33 +89,45 @@ class Lease:
     __slots__ = ("_pool", "_released", "wait_ms")
 
     def __init__(self, pool: AsyncLeasePool | SyncLeasePool, wait_ms: int) -> None:
+        """记录所属资源池与本次获取的等待耗时。"""
         self._pool = pool
         self._released = False
         self.wait_ms = wait_ms
 
     def release(self) -> None:
+        """幂等释放槽位；重复调用不再归还。"""
         if self._released:
             return
         self._released = True
         self._pool._release()
 
     def __enter__(self) -> Lease:
+        """进入 with 块并返回自身。"""
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        """离开 with 块时释放槽位。"""
         self.release()
 
     async def __aenter__(self) -> Lease:
+        """进入 async with 块并返回自身。"""
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
+        """离开 async with 块时释放槽位。"""
         self.release()
 
 
 @dataclass(order=True)
 class _Waiter:
+    """优先级堆里的一个等待者；`sort_key` 越小越先出堆。
+
+    键为 `(-priority, seq)`：优先级数字越大越靠前，同优先级按到达顺序
+    稳定排序，避免插队。
+    """
+
     sort_key: tuple[int, int]
-    future: asyncio.Future = field(compare=False)
+    future: asyncio.Future[Any] = field(compare=False)
     granted: bool = field(default=False, compare=False)
     cancelled: bool = field(default=False, compare=False)
 
@@ -121,6 +138,7 @@ class AsyncLeasePool:
     def __init__(
         self, name: str, limit: int, *, max_waiters: int = 0
     ) -> None:
+        """初始化优先级资源池与统计计数；max_waiters=0 表示不限。"""
         self.name = name
         self.limit = max(0, int(limit or 0))
         # 0 = 不限制（兼容旧调用）；生产 ConcurrencyGovernor 会传有界值。
@@ -134,11 +152,13 @@ class AsyncLeasePool:
         self._max_wait_ms = 0
 
     def _note_wait(self, wait_ms: int) -> None:
+        """累计成功获取次数、总等待与最大等待毫秒。"""
         self._total_acquired += 1
         self._total_wait_ms += wait_ms
         self._max_wait_ms = max(self._max_wait_ms, wait_ms)
 
     def _grant_waiters(self) -> None:
+        """在有空闲槽位时按优先级出堆授权，直到再次饱和或队列为空。"""
         while self._waiters:
             if self.limit > 0 and self.in_flight >= self.limit:
                 return
@@ -152,6 +172,11 @@ class AsyncLeasePool:
     async def acquire(
         self, *, priority: int = 0, timeout: float | None = None
     ) -> Lease:
+        """获取一个槽位；`priority` 越大越优先，`timeout` 到期抛 `ResourceTimeout`。
+
+        有空闲槽位时同步返回；否则入优先级堆等待。等待队列超过 `max_waiters`
+        时立即抛 `ResourceExhausted`，不把等待者继续堆进内存。
+        """
         started = time.monotonic()
         if self.limit <= 0 or self.in_flight < self.limit:
             self.in_flight += 1
@@ -191,6 +216,7 @@ class AsyncLeasePool:
         return Lease(self, wait_ms)
 
     def _release(self) -> None:
+        """归还槽位并尝试唤醒等待者；`Lease` 保证只调用一次。"""
         self.in_flight = max(0, self.in_flight - 1)
         self._grant_waiters()
 
@@ -203,6 +229,7 @@ class AsyncLeasePool:
     async def lease(
         self, *, priority: int = 0, timeout: float | None = None
     ) -> AsyncIterator[Lease]:
+        """`async with` 形式的 acquire/release，退出时自动归还槽位。"""
         lease = await self.acquire(priority=priority, timeout=timeout)
         try:
             yield lease
@@ -210,6 +237,7 @@ class AsyncLeasePool:
             lease.release()
 
     def snapshot(self) -> PoolStats:
+        """返回当前计数快照（在事件循环线程内读取，无锁）。"""
         return PoolStats(
             name=self.name,
             limit=self.limit,
@@ -230,6 +258,7 @@ class SyncLeasePool:
     """
 
     def __init__(self, name: str, limit: int, *, reserve: int = 0) -> None:
+        """初始化线程池资源池，保留槽不会把普通容量压到 0。"""
         self.name = name
         self.limit = max(0, int(limit or 0))
         # 保留槽不能把普通容量压到 0。
@@ -249,6 +278,11 @@ class SyncLeasePool:
     def acquire(
         self, *, timeout: float | None = None, reserved: bool = False
     ) -> Lease:
+        """阻塞获取一个槽位；`timeout=None` 表示无限等待。
+
+        FIFO 语义：所有等待者共用同一 `Condition`，释放时 `notify_all` 后
+        由醒来的线程重新竞争，不做严格排队，够短命令使用。
+        """
         started = time.monotonic()
         deadline = (
             started + timeout if timeout is not None else None
@@ -282,6 +316,7 @@ class SyncLeasePool:
                         self._waiters -= 1
 
     def _release(self) -> None:
+        """归还槽位并唤醒所有等待者重新竞争。"""
         with self._cond:
             self.in_flight = max(0, self.in_flight - 1)
             self._cond.notify_all()
@@ -300,6 +335,7 @@ class SyncLeasePool:
     def lease(
         self, *, timeout: float | None = None, reserved: bool = False
     ) -> Iterator[Lease]:
+        """`with` 形式的 acquire/release，退出（含异常）时自动归还槽位。"""
         lease = self.acquire(timeout=timeout, reserved=reserved)
         try:
             yield lease
@@ -307,6 +343,7 @@ class SyncLeasePool:
             lease.release()
 
     def snapshot(self) -> PoolStats:
+        """在持有条件锁时读取计数，保证与释放/唤醒不撕裂。"""
         with self._cond:
             return PoolStats(
                 name=self.name,
@@ -324,6 +361,11 @@ class ConcurrencyGovernor:
     """一次运行共享的资源池集合。"""
 
     def __init__(self, settings: Any) -> None:
+        """从 settings 读取各池上限；缺失字段按内置默认值回退。
+
+        兼容新旧配置名（如 `concurrency_workers` 与
+        `orchestrator_max_concurrent_workers`），任一时以先命中的非零值为准。
+        """
         self.settings = settings
         workers = int(
             getattr(settings, "concurrency_workers", 0)
@@ -362,6 +404,7 @@ class ConcurrencyGovernor:
                 getattr(settings, "concurrency_wsl_reserve", 1) or 0
             ),
         )
+        # 全局上限不得低于单 provider 上限，否则 provider 池永远拿不满。
         self.llm_global = AsyncLeasePool(
             "llm:global",
             max(llm_global, llm_provider),
@@ -371,6 +414,7 @@ class ConcurrencyGovernor:
         self._llm_pools: dict[str, AsyncLeasePool] = {}
 
     def llm_pool(self, provider: str) -> AsyncLeasePool:
+        """按需为 provider 创建单池（懒创建并缓存在 `_llm_pools`）。"""
         pool = self._llm_pools.get(provider)
         if pool is None:
             pool = AsyncLeasePool(
@@ -385,7 +429,9 @@ class ConcurrencyGovernor:
         return pool
 
     def snapshot(self) -> list[dict[str, Any]]:
-        pools = [
+        """汇总全部池（含已懒创建的 LLM provider 池）的计数快照。"""
+        # 各池的具体类型不同，但都提供 snapshot()；用 Any 统一取值即可。
+        pools: list[Any] = [
             self.worker,
             self.tool,
             self.wsl,

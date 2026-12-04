@@ -51,10 +51,12 @@ ICO_CANVAS = 256
 
 
 def _report(target: Path) -> None:
+    """打印已写出文件的路径与大小。"""
     print(f"wrote {target} ({target.stat().st_size} bytes)")
 
 
 def main() -> None:
+    """从统一源图缩放生成各端图标；缺源图时 SystemExit。"""
     if not SOURCE.is_file():
         raise SystemExit(f"缺少源图：{SOURCE}")
     source = Image.open(SOURCE).convert("RGBA")

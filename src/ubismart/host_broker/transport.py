@@ -19,15 +19,31 @@ from ubismart.host_broker.protocol import MAX_FRAME_BYTES
 
 
 class Transport(Protocol):
-    async def send(self, data: str) -> None: ...
+    """传输抽象：换行分隔帧 + 加密/身份元数据，不关心帧语义。
 
-    async def recv(self) -> str | None: ...
+    `is_encrypted`/`peer_cert_fingerprint` 供握手阶段做通道与身份绑定；
+    内存实现可模拟对端证书，生产 TLS 从真实连接读取。
+    """
 
-    async def close(self) -> None: ...
+    async def send(self, data: str) -> None:
+        """发送一帧文本；连接不可用时抛错。"""
+        ...
 
-    def is_encrypted(self) -> bool: ...
+    async def recv(self) -> str | None:
+        """接收一帧文本；对端关闭返回 None。"""
+        ...
 
-    def peer_cert_fingerprint(self) -> str: ...
+    async def close(self) -> None:
+        """关闭传输并释放底层连接。"""
+        ...
+
+    def is_encrypted(self) -> bool:
+        """通道是否为加密传输。"""
+        ...
+
+    def peer_cert_fingerprint(self) -> str:
+        """对端证书 DER 的 sha256（hex），无证书返回空串。"""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +76,8 @@ def certificate_fingerprint(path: str) -> str:
 
 
 def _client_context(tls: TlsConfig) -> ssl.SSLContext:
+    """构造 A2L 客户端 TLS 上下文；开启主机名校验，证书/私钥必须成对。"""
+
     context = ssl.create_default_context(
         ssl.Purpose.SERVER_AUTH, cafile=tls.ca or None
     )
@@ -76,6 +94,8 @@ def _client_context(tls: TlsConfig) -> ssl.SSLContext:
 
 
 def _server_context(tls: ServerTlsConfig) -> ssl.SSLContext:
+    """构造服务端 TLS 上下文；要求客户端证书时必须有 CA 且强制校验。"""
+
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(tls.cert, tls.key)
     if tls.require_client_cert:
@@ -98,20 +118,27 @@ class MemoryTransport:
         *,
         peer_identity: dict[str, str] | None = None,
     ) -> None:
+        """绑定双向内存队列与可选的对端身份。"""
         self._inbox = inbox
         self._outbox = outbox
         self._closed = False
         self._peer_identity = dict(peer_identity or {})
 
     async def send(self, data: str) -> None:
+        """写入对端 inbox；已关闭则抛 `ConnectionError`。"""
+
         if self._closed:
             raise ConnectionError("transport closed")
         await self._outbox.put(data)
 
     async def recv(self) -> str | None:
+        """读取本端 inbox；`None` 表示对端关闭。"""
+
         return await self._inbox.get()
 
     async def close(self) -> None:
+        """标记关闭并向两个方向投递 `None`，唤醒双方 recv 循环。"""
+
         if not self._closed:
             self._closed = True
             # 唤醒本地 recv 与对端 recv；单边 close 也必须能停止本端循环。
@@ -119,9 +146,13 @@ class MemoryTransport:
             await self._outbox.put(None)
 
     def is_encrypted(self) -> bool:
+        """测试注入的对端加密标记。"""
+
         return bool(self._peer_identity.get("encrypted"))
 
     def peer_cert_fingerprint(self) -> str:
+        """测试注入的对端证书指纹（hex）。"""
+
         return str(self._peer_identity.get("fingerprint") or "")
 
 
@@ -156,21 +187,28 @@ class TcpTransport:
         *,
         ssl_object: ssl.SSLObject | None = None,
     ) -> None:
+        """保存流读写器与底层 TLS 对象。"""
         self._reader = reader
         self._writer = writer
         self._ssl_object = ssl_object
 
     async def send(self, data: str) -> None:
+        """写入一帧并追加换行；`drain()` 负责背压。"""
+
         self._writer.write(data.encode("utf-8") + b"\n")
         await self._writer.drain()
 
     async def recv(self) -> str | None:
+        """读一行（一帧）；EOF 返回 None；读取上限由 open_connection 的 limit 控制。"""
+
         raw = await self._reader.readline()
         if not raw:
             return None
         return raw.rstrip(b"\r\n").decode("utf-8")
 
     async def close(self) -> None:
+        """关闭写端并尽量等待 TLS/连接收尾；收尾异常不阻断上层清理。"""
+
         self._writer.close()
         try:
             await self._writer.wait_closed()
@@ -178,9 +216,13 @@ class TcpTransport:
             pass
 
     def is_encrypted(self) -> bool:
+        """是否运行在 TLS 之上。"""
+
         return self._ssl_object is not None
 
     def peer_cert_fingerprint(self) -> str:
+        """对端证书 DER 的 sha256（hex）；无证书/读取失败返回空串。"""
+
         if self._ssl_object is None:
             return ""
         try:
@@ -191,6 +233,8 @@ class TcpTransport:
 
 
 def parse_tcp_url(url: str) -> tuple[str, int]:
+    """解析 `tcp/ws/wss://host:port`；缺协议补 `tcp://`，缺端口报错。"""
+
     text = str(url or "").strip()
     if "://" not in text:
         text = f"tcp://{text}"
@@ -207,6 +251,8 @@ def parse_tcp_url(url: str) -> tuple[str, int]:
 async def connect_tcp(
     url: str, *, tls: TlsConfig | None = None
 ) -> TcpTransport:
+    """A2L 主动外连 TCP；给了 `tls` 就走 TLS，并用 `server_name` 做 SNI/校验。"""
+
     host, port = parse_tcp_url(url)
     context = _client_context(tls) if tls is not None else None
     reader, writer = await asyncio.open_connection(
@@ -229,11 +275,14 @@ async def start_tcp_server(
     port: int = 0,
     tls: ServerTlsConfig | None = None,
 ) -> tuple[asyncio.Server, int]:
+    """A3 侧监听 TCP/TLS，返回 `(server, 实际端口)`；端口 0 时由系统分配。"""
+
     context = _server_context(tls) if tls is not None else None
 
     async def _client(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        """接受单个连接，包装成 TcpTransport 并交给 handler。"""
         transport = TcpTransport(
             reader,
             writer,

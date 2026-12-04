@@ -37,6 +37,7 @@ BASE_URL = (
 
 
 def _run(args: list[str], *, timeout: int = 900) -> subprocess.CompletedProcess:
+    """打印并执行一条子命令，捕获输出且不抛错（由调用方按 returncode 判断）。"""
     print("+", " ".join(args))
     return subprocess.run(
         args, capture_output=True, text=True, timeout=timeout, check=False
@@ -44,6 +45,7 @@ def _run(args: list[str], *, timeout: int = 900) -> subprocess.CompletedProcess:
 
 
 def _download(url: str, target: Path) -> None:
+    """下载 Ubuntu base rootfs；目标已存在则跳过（缓存）。"""
     if target.is_file():
         print(f"已缓存：{target}")
         return
@@ -55,6 +57,7 @@ def _download(url: str, target: Path) -> None:
 
 
 def _decompress(source: Path, target: Path) -> None:
+    """把 gzip 的 rootfs 解压成 tar；目标非空则跳过。"""
     if target.is_file() and target.stat().st_size > 0:
         print(f"已解压：{target}")
         return
@@ -64,6 +67,11 @@ def _decompress(source: Path, target: Path) -> None:
 
 
 def main() -> int:
+    """完整构建流程：导入 base rootfs → apt/venv 安装 → 导出 tar。
+
+    ``--keep`` 保留构建用发行版，``--skip-download`` 复用已缓存 rootfs。
+    任一步返回非零即中止并返回 1，成功返回 0。
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument("--distro", default="CodingAgentBuild")
     parser.add_argument(

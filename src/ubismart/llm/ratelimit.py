@@ -28,6 +28,12 @@ MAX_RUNS = 200
 
 @dataclass
 class ProviderState:
+    """单个 provider 的共享状态：冷却、失败计数、累计用量与自适应并发。
+
+    同一份状态会被多个进程经 JSON 文件合并，因此字段都用“取 max/整体替换”
+    等幂等方式收敛；`concurrency=0` 表示尚无进程写过共享并发上限。
+    """
+
     blocked_until: float = 0.0
     consecutive: int = 0
     last_error: str = ""
@@ -45,6 +51,13 @@ class ProviderState:
 
 @dataclass
 class RateLimitCoordinator:
+    """跨进程限流/用量协调器（进程内单例，进程间靠共享 JSON 文件）。
+
+    负责：provider 429 指数退避冷却、全局短路冷却、run/session/provider 三级
+    用量累加、AIMD 并发上限的跨进程收敛。所有共享文件读写都用文件锁 + 原子替换；
+    读失败按“无共享状态”处理、写失败静默吞掉，保证限流协调永不阻塞主流程。
+    """
+
     base_cooldown: float = DEFAULT_COOLDOWN_S
     max_cooldown: float = MAX_COOLDOWN_S
     path: Path | None = None
@@ -61,8 +74,18 @@ class RateLimitCoordinator:
     # ---------------- 配置 / 共享状态 ----------------
 
     def configure(self, path: str | Path | None) -> None:
+        """设置共享状态文件路径；`None`/空串/`:memory:` 表示只用进程内状态。
+
+        路径变化时清空文件缓存并立即同步一次，切换工作区后不会沿用旧冷却。
+        """
         with self._lock:
-            new_path = Path(path) if path not in (None, "", ":memory:") else None
+            new_path: Path | None
+            if path is None:
+                new_path = None
+            elif isinstance(path, str) and path in ("", ":memory:"):
+                new_path = None
+            else:
+                new_path = Path(path)
             if new_path == self.path:
                 return
             self.path = new_path
@@ -72,9 +95,14 @@ class RateLimitCoordinator:
 
     @property
     def lock_path(self) -> Path | None:
+        """共享文件对应的锁文件路径（在原文件后缀后再加 `.lock`）。"""
         return self.path.with_suffix(self.path.suffix + ".lock") if self.path else None
 
     def _read_shared_locked(self) -> dict[str, Any] | None:
+        """读取共享文件；mtime/size 未变则返回 `None` 复用本地缓存。
+
+        文件缺失、解析失败、非 dict 都返回 `None`，由调用方决定是否清空状态。
+        """
         if self.path is None:
             return None
         try:
@@ -92,6 +120,7 @@ class RateLimitCoordinator:
         return payload if isinstance(payload, dict) else None
 
     def _clear_shared_state_locked(self) -> None:
+        """共享文件不存在时清空本地镜像，防止沿用已被 reset 的旧冷却。"""
         # 共享文件被删除（例如另一个进程 reset）：同步清空本地状态。
         self._providers.clear()
         self._global_until = 0.0
@@ -99,6 +128,7 @@ class RateLimitCoordinator:
         self._cache_size = -1
 
     def _merge_global_locked(self, payload: dict[str, Any]) -> None:
+        """合并全局冷却，取较晚的截止时间；非法值忽略。"""
         try:
             self._global_until = max(
                 self._global_until, float(payload.get("global_until", 0.0))
@@ -108,6 +138,7 @@ class RateLimitCoordinator:
 
     @staticmethod
     def _provider_times(raw: dict[str, Any]) -> tuple[float, float]:
+        """取出 provider 的 `(blocked_until, updated_at)`，非法值归零。"""
         try:
             return (
                 float(raw.get("blocked_until", 0.0)),
@@ -123,6 +154,7 @@ class RateLimitCoordinator:
         blocked_until: float,
         updated_at: float,
     ) -> None:
+        """共享文件里的状态更新时整体替换本地副本（而非逐字段取 max）。"""
         # 共享文件里是更新的状态：整体替换，success 才能清掉本地冷却。
         state.blocked_until = blocked_until
         state.consecutive = int(raw.get("consecutive", 0) or 0)
@@ -142,6 +174,7 @@ class RateLimitCoordinator:
         raw: dict[str, Any],
         blocked_until: float,
     ) -> None:
+        """本地更新时不覆盖共享文件里的更新状态：逐字段取较保守/较大值。"""
         if blocked_until >= state.blocked_until:
             state.blocked_until = blocked_until
             state.last_error = str(raw.get("last_error", ""))[:200]
@@ -170,6 +203,7 @@ class RateLimitCoordinator:
         )
 
     def _merge_providers_locked(self, providers: dict[str, Any]) -> None:
+        """按 `updated_at` 判断该整体替换还是逐字段合并单个 provider。"""
         for key, raw in providers.items():
             if not isinstance(raw, dict):
                 continue
@@ -186,6 +220,7 @@ class RateLimitCoordinator:
     def _merge_run_usage(
         current: dict[str, Any], raw_run: dict[str, Any]
     ) -> None:
+        """run 级用量逐字段取 max，避免并发写入互相覆盖。"""
         for field_name in (
             "input_tokens",
             "output_tokens",
@@ -204,6 +239,7 @@ class RateLimitCoordinator:
     def _merge_run_providers(
         self, current: dict[str, Any], raw_providers: dict[str, Any]
     ) -> None:
+        """合并 run 内按 provider 拆分的用量，逐字段取 max。"""
         providers = current.setdefault("providers", {})
         for provider_key, raw_usage in raw_providers.items():
             if not isinstance(raw_usage, dict):
@@ -230,6 +266,11 @@ class RateLimitCoordinator:
     def _merge_run_locked(
         self, key: str, raw_run: dict[str, Any]
     ) -> None:
+        """按 `started_at` 区分“同一代”与“新一代”run。
+
+        共享文件更新（别的进程刚 `start_run(reset=True)`）时整体替换，否则会
+        被旧计数立刻抵消；本地已进入更新一代时忽略旧快照，避免计数被抬回。
+        """
         raw_started = float(raw_run.get("started_at", 0.0) or 0.0)
         current = self._runs.setdefault(key, self._empty_run())
         current_started = float(current.get("started_at", 0.0) or 0.0)
@@ -253,6 +294,7 @@ class RateLimitCoordinator:
         self._merge_run_providers(current, raw_providers)
 
     def _merge_runs_locked(self, runs: dict[str, Any]) -> None:
+        """逐个 run 合并，非 dict 条目跳过。"""
         for run_id, raw_run in runs.items():
             if not isinstance(raw_run, dict):
                 continue
@@ -262,6 +304,7 @@ class RateLimitCoordinator:
     def _merge_session_usage(
         current: dict[str, Any], raw_session: dict[str, Any]
     ) -> None:
+        """把共享文件里的单个会话用量合并进本地副本（含 `updated_at`）。"""
         # 会话用量只增不减：取 max 合并，避免跨进程写入互相覆盖。
         for field_name in (
             "input_tokens",
@@ -283,6 +326,7 @@ class RateLimitCoordinator:
         )
 
     def _merge_sessions_locked(self, sessions: dict[str, Any]) -> None:
+        """逐个会话合并累计用量，非 dict 条目跳过。"""
         for session_id, raw_session in sessions.items():
             if not isinstance(raw_session, dict):
                 continue
@@ -292,6 +336,10 @@ class RateLimitCoordinator:
             self._merge_session_usage(current, raw_session)
 
     def _sync_from_shared_locked(self) -> None:
+        """把共享文件里的最新状态合并进本地镜像。
+
+        文件被删除时清空本地状态；读不到或为空时保持现状（退化到进程内）。
+        """
         if self.path is not None:
             try:
                 self.path.stat()
@@ -314,6 +362,7 @@ class RateLimitCoordinator:
 
     @staticmethod
     def _empty_run(*, started_at: float = 0.0) -> dict[str, Any]:
+        """新建一个零值的 run 用量记录。"""
         return {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -326,6 +375,7 @@ class RateLimitCoordinator:
 
     @staticmethod
     def _empty_session() -> dict[str, Any]:
+        """新建一个零值的会话用量记录。"""
         return {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -359,6 +409,11 @@ class RateLimitCoordinator:
                 self._sessions.pop(session_id, None)
 
     def _write_shared_locked(self, *, acquire_lock: bool = True) -> None:
+        """把当前状态原子写回共享文件（先写临时文件再 `os.replace`）。
+
+        写盘失败静默忽略：限流协调是尽力而为，不能让磁盘问题阻塞调用。
+        `acquire_lock=False` 供已持锁的调用方复用，避免同一线程重复加锁。
+        """
         if self.path is None:
             return
         self._prune_runs_locked()
@@ -406,6 +461,7 @@ class RateLimitCoordinator:
     # ---------------- 查询 ----------------
 
     def remaining(self, key: str) -> float:
+        """该 provider 距冷却结束还剩多少秒；0 表示可用。"""
         now = time.time()
         with self._lock:
             self._sync_from_shared_locked()
@@ -413,6 +469,7 @@ class RateLimitCoordinator:
             return max(0.0, (state.blocked_until if state else 0.0) - now)
 
     def global_remaining(self) -> float:
+        """全局短路冷却剩余秒数；0 表示未全局封锁。"""
         now = time.time()
         with self._lock:
             self._sync_from_shared_locked()
@@ -446,6 +503,7 @@ class RateLimitCoordinator:
                 return state.concurrency
 
     def usage(self, key: str) -> dict[str, float]:
+        """返回该 provider 的累计用量（含 prefix cache 命中/未命中）。"""
         with self._lock:
             self._sync_from_shared_locked()
             state = self._providers.get(key)
@@ -477,6 +535,7 @@ class RateLimitCoordinator:
             self._write_shared_locked()
 
     def run_usage(self, run_id: str) -> dict[str, Any]:
+        """返回单次 run 的用量与按 provider 的拆分（不含 sessions 累计）。"""
         with self._lock:
             self._sync_from_shared_locked()
             raw = self._runs.get(run_id) or {}
@@ -629,6 +688,7 @@ class RateLimitCoordinator:
                 self._write_shared_locked(acquire_lock=False)
 
     def record_success(self, key: str) -> None:
+        """记录一次成功：清除冷却与连续失败计数，successes 自增。"""
         with self._lock:
             self._sync_from_shared_locked()
             state = self._providers.setdefault(key, ProviderState())
@@ -642,6 +702,10 @@ class RateLimitCoordinator:
     def record_rate_limit(
         self, key: str, *, retry_after: float | None = None
     ) -> float:
+        """记录一次 429：按连续次数指数退避，`retry_after` 优先，返回冷却秒数。
+
+        延迟夹在 `[0.01, max_cooldown]`，既不会立刻重试，也不会无限拉长。
+        """
         with self._lock:
             self._sync_from_shared_locked()
             state = self._providers.setdefault(key, ProviderState())
@@ -657,6 +721,7 @@ class RateLimitCoordinator:
             return delay
 
     def record_error(self, key: str, message: str = "") -> None:
+        """记录非 429 错误消息（截断到 200 字符），不进入冷却。"""
         with self._lock:
             self._sync_from_shared_locked()
             state = self._providers.setdefault(key, ProviderState())
@@ -665,6 +730,7 @@ class RateLimitCoordinator:
             self._write_shared_locked()
 
     def block_all(self, seconds: float) -> None:
+        """把全局置入短暂冷却（取较晚截止），用于 scheduler 观察到的全局限流。"""
         delay = max(0.01, min(float(seconds), self.max_cooldown))
         with self._lock:
             self._sync_from_shared_locked()
@@ -674,6 +740,7 @@ class RateLimitCoordinator:
             self._write_shared_locked()
 
     def reset(self) -> None:
+        """清空本地状态并删除共享文件（供 `agent` 重置/测试使用）。"""
         with self._lock:
             self._providers.clear()
             self._runs.clear()
@@ -688,4 +755,5 @@ class RateLimitCoordinator:
                     pass
 
 
+# 进程内共享的默认协调器；router 与 deepseek.build_llm 都复用它并配置共享路径。
 GLOBAL_LIMITER = RateLimitCoordinator()

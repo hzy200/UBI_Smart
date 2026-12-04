@@ -11,6 +11,7 @@ from ubismart.desktop.bootstrap import start_server
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
+    """桌面模式的最小配置：内存 checkpoint、本地审计目录。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -21,6 +22,7 @@ def settings(tmp_path) -> Settings:
 
 
 def _client(server) -> httpx.Client:
+    """用服务端端口和 token 构造带鉴权的测试 HTTP 客户端。"""
     return httpx.Client(
         base_url=f"http://127.0.0.1:{server.port}",
         headers={"Authorization": f"Bearer {server.token}"},
@@ -29,6 +31,7 @@ def _client(server) -> httpx.Client:
 
 
 def test_desktop_server_requires_token(settings) -> None:
+    """健康检查匿名可访问，业务接口必须携带随机 token；桌面默认只读。"""
     server = start_server(settings, acquire_lock=False)
     try:
         with httpx.Client(
@@ -49,6 +52,7 @@ def test_desktop_server_requires_token(settings) -> None:
 
 
 def test_desktop_server_is_single_instance(settings) -> None:
+    """重复启动第二个实例会被单实例锁拒绝。"""
     first = start_server(settings)
     try:
         with pytest.raises(RuntimeError):
@@ -58,6 +62,7 @@ def test_desktop_server_is_single_instance(settings) -> None:
 
 
 def test_desktop_cancel_all_endpoint_is_desktop_only(settings) -> None:
+    """`cancel_all` 只暴露给桌面模式，空状态返回 0。"""
     server = start_server(settings, acquire_lock=False)
     try:
         with _client(server) as client:
@@ -71,6 +76,7 @@ def test_desktop_cancel_all_endpoint_is_desktop_only(settings) -> None:
 def test_desktop_default_is_read_only_but_write_modes_need_server_flag(
     settings,
 ) -> None:
+    """桌面默认只读；写模式会话需要服务端写开关，否则返回 403。"""
     server = start_server(settings, acquire_lock=False)
     try:
         with _client(server) as client:

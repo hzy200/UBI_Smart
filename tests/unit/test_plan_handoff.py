@@ -12,6 +12,7 @@ from ubismart.graph.plan import EXPLORE, IMPLEMENT
 
 
 def _state(*tasks: dict, workflow: str = "parallel_readonly") -> dict:
+    """把若干任务包装成指定工作流的协调交接状态。"""
     return {
         "workflow": workflow,
         "orchestration_handoff": {"tasks": list(tasks)},
@@ -25,6 +26,7 @@ def _task(
     *,
     merged: bool = False,
 ) -> dict:
+    """构造协调任务字典，默认标记为未合并。"""
     return {
         "task_id": task_id,
         "role": role,
@@ -35,6 +37,7 @@ def _task(
 
 
 def test_parallel_readonly_without_implement_falls_back_when_write_allowed() -> None:
+    """允许写且无 implement 时回退到 LLM planner（返回 None）。"""
     state = _state(
         _task("t1", "explore", "partial"),
         _task("t2", "review", "partial"),
@@ -44,6 +47,7 @@ def test_parallel_readonly_without_implement_falls_back_when_write_allowed() -> 
 
 
 def test_parallel_readonly_without_implement_still_maps_when_read_only() -> None:
+    """只读时仍可映射为纯 explore 计划。"""
     state = _state(
         _task("t1", "explore", "partial"),
         _task("t2", "review", "partial"),
@@ -57,6 +61,7 @@ def test_parallel_readonly_without_implement_still_maps_when_read_only() -> None
 
 
 def test_parallel_readonly_with_implement_keeps_shortcut() -> None:
+    """存在 implement 时保留快捷映射。"""
     state = _state(
         _task("t1", "explore", "partial"),
         _task("t2", "implement", "failed"),
@@ -68,6 +73,7 @@ def test_parallel_readonly_with_implement_keeps_shortcut() -> None:
 
 
 def test_parallel_readonly_with_merged_implement_keeps_shortcut() -> None:
+    """已合并的 implement 不占步骤但仍走快捷映射。"""
     state = _state(
         _task("t1", "explore", "partial"),
         _task("t2", "implement", "success", merged=True),
@@ -80,6 +86,7 @@ def test_parallel_readonly_with_merged_implement_keeps_shortcut() -> None:
 
 
 def test_document_pipeline_without_implement_keeps_shortcut() -> None:
+    """文档流水线无 implement 仍保留快捷映射。"""
     state = _state(
         _task("t1", "document", "partial"),
         workflow="document_pipeline",
@@ -91,5 +98,6 @@ def test_document_pipeline_without_implement_keeps_shortcut() -> None:
 
 
 def test_unknown_role_falls_back() -> None:
+    """未知角色回退到 LLM planner。"""
     state = _state(_task("t1", "unknown_role", "success"))
     assert plan_from_handoff(state, max_steps=8, allow_write=True) is None

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+# 每次重启尝试前的退避等待（秒）；最多尝试 `attempts` 次后放弃。
 BACKOFF_S = (1.0, 3.0, 7.0)
 
 
@@ -36,7 +37,21 @@ def supervise(
     sleep: Callable[[float], Any] = time.sleep,
     attempts: int = 3,
 ) -> str:
-    """阻塞式看门狗；返回 `stopped` 或 `failed`，便于启动器记录日志。"""
+    """阻塞式看门狗；返回 `stopped` 或 `failed`，便于启动器记录日志。
+
+    Args:
+        server: 被守护的句柄，需有 `proc` 属性（`subprocess.Popen`）。
+        restart: 重启回调，返回新句柄。
+        on_restart: 重启成功后的回调（如重载页面）。
+        stop_event: 置位后停止守护，不再拉起新进程。
+        poll_interval: 轮询间隔（秒）。
+        backoff: 每次尝试前的退避时间序列。
+        sleep: 休眠函数（测试可注入以加速）。
+        attempts: 最大重启尝试次数。
+
+    Returns:
+        `"stopped"` 表示收到停止信号；`"failed"` 表示用尽重试仍失败。
+    """
     while not stop_event.is_set():
         proc = getattr(server, "proc", None)
         if proc is None or proc.poll() is None:
@@ -69,7 +84,11 @@ def supervise_many(
     sleep: Callable[[float], Any] = time.sleep,
     attempts: int = 3,
 ) -> str:
-    """同时守护 A2/A3；任一进程重启失败返回 `failed:<name>`。"""
+    """同时守护 A2/A3；任一进程重启失败返回 `failed:<name>`。
+
+    与 `supervise` 参数语义一致；区别是逐个 target 检查，且重启成功后只更新
+    `target.server`，不触发额外的页面回调。
+    """
     while not stop_event.is_set():
         for target in targets:
             proc = getattr(target.server, "proc", None)

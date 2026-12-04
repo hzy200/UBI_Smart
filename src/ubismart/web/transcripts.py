@@ -24,6 +24,11 @@ MAX_CHARS = 4_000_000
 
 
 def transcript_path(tenant: WebTenant, public_thread: str) -> Path:
+    """返回某会话轨迹文件的路径（租户审计目录下 `transcripts/`）。
+
+    thread_id 先经 `tenant.thread_id` 加租户前缀，再去除不安全字符并截断，
+    得到单段文件名，避免路径穿越与跨租户覆盖。
+    """
     name = re.sub(
         r"[^A-Za-z0-9_.:-]+", "_", tenant.thread_id(public_thread)
     )[:120]
@@ -35,6 +40,15 @@ def transcript_path(tenant: WebTenant, public_thread: str) -> Path:
 
 
 def clean_transcript(raw: Any) -> list[dict[str, Any]]:
+    """清洗客户端上报的轨迹：限制角色、长度与总量。
+
+    前端轨迹属不可信输入：只接受已知 role，丢弃非字典项，逐字段截断，
+    并在累计字符超过 `MAX_CHARS` 或条数超过 `MAX_MESSAGES` 时停止，
+    防止超大请求体或内存膨胀。返回可安全落盘/回放的规范列表。
+
+    异常:
+        HTTPException(400): `raw` 不是数组。
+    """
     if not isinstance(raw, list):
         raise HTTPException(status_code=400, detail="messages 必须是数组")
     cleaned: list[dict[str, Any]] = []
@@ -78,6 +92,11 @@ def _load_file(
     limit: int | None = None,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], bool]:
+    """从 JSON 轨迹文件分页读取（从最新往回）。
+
+    返回 (消息切片, 是否还有更早的更); 文件缺失或损坏时返回空列表，
+    不抛异常（轨迹是增强能力，不阻塞会话打开）。
+    """
     path = transcript_path(tenant, public_thread)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -102,6 +121,7 @@ def _save_file(
     public_thread: str,
     messages: list[dict[str, Any]],
 ) -> None:
+    """原子写轨迹文件：先写临时文件再 `os.replace`，避免残留半截文件。"""
     path = transcript_path(tenant, public_thread)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
@@ -163,13 +183,15 @@ def save_transcript(
     control_store: Any | None = None,
     owner: str = "",
 ) -> None:
+    """保存轨迹：优先写控制面 DB，失败回退到租户审计目录的 JSON 文件。"""
     scope = str(owner or tenant.user)
     if control_store is not None:
         try:
             control_store.save_session_transcript(
                 scope, public_thread, messages, tenant=scope
             )
-            return
         except Exception:  # noqa: BLE001 - DB 失败回退文件
             _LOG.warning("写入 MySQL 会话轨迹失败，回退文件", exc_info=True)
+        else:
+            return
     _save_file(tenant, public_thread, messages)

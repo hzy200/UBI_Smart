@@ -9,11 +9,16 @@ from starlette.responses import Response
 
 
 class CorsConfigError(ValueError):
-    pass
+    """CORS 配置非法；启动期抛出后应终止启动。"""
 
 
 def parse_allowed_origins(raw: str) -> list[str]:
-    """解析逗号分隔的精确 origin；任何非法条目都失败关闭。"""
+    """解析逗号分隔的精确 origin；任何非法条目都失败关闭。
+
+    只接受 `http(s)://host[:port]` 的精确来源，拒绝通配符、`null`、路径、
+    查询串、fragment 与内嵌用户名/密码 —— 这些都是绕过来源校验的常见手法。
+    返回去重并小写化的 origin 列表；空输入返回空列表（即不启用 CORS）。
+    """
     text = str(raw or "").strip()
     if not text:
         return []
@@ -65,6 +70,7 @@ class StrictCORSMiddleware(CORSMiddleware):
     """把允许的预检响应改成 204（Starlette 默认 200 OK）。"""
 
     def preflight_response(self, request_headers) -> Response:
+        """把成功的 200 预检改写为 204（去掉多余的 body 头）。"""
         response = super().preflight_response(request_headers)
         if response.status_code == 200:
             headers = {

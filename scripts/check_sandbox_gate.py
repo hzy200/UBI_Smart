@@ -28,6 +28,10 @@ REQUIRED_CHECK = "Sandbox / sandbox-gate"
 
 
 def check_local() -> int:
+    """本机/runner 侧检查：``wsl.exe`` 可用且至少有一个发行版。
+
+    输出 JSON；可用返回 0，否则（含 wsl.exe 缺失/超时）返回 1。
+    """
     try:
         # WSL 默认按 UTF-16LE 输出；宿主 locale 是 GBK 时 text=True 会在
         # 读取线程里抛 UnicodeDecodeError。强制 UTF-8 + replace 兜底。
@@ -64,6 +68,10 @@ def check_local() -> int:
 
 
 def check_github(repo: str, branch: str, token: str) -> int:
+    """只读 GitHub API，确认分支保护把汇总门禁设为 required check。
+
+    配置正确返回 0；未配置/权限不足或缺少该 check 返回 1。不修改仓库设置。
+    """
     url = (
         f"https://api.github.com/repos/{repo}"
         f"/branches/{branch}/protection/required_status_checks"
@@ -118,6 +126,10 @@ def check_github(repo: str, branch: str, token: str) -> int:
 
 
 def main() -> int:
+    """CLI 入口：``--local`` 走本机检查，否则走 GitHub 分支保护检查。
+
+    缺 ``GITHUB_TOKEN`` 或 ``--repo`` 时返回 2（参数/环境不足）。
+    """
     parser = argparse.ArgumentParser(description="核验沙箱门禁")
     parser.add_argument("--local", action="store_true")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))

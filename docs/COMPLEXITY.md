@@ -4,7 +4,7 @@ doc_id: complexity
 title: 项目复杂度分析
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-05
+last_reviewed: 2026-12-01
 review_cadence: 每轮大改后重跑脚本
 note: |
   数字由 `scripts/measure_complexity.py` 从源码生成，不要再手抄。
@@ -17,32 +17,32 @@ note: |
 
 > 面向维护：用静态度量给出规模、复杂度分布与热点，并区分**本质复杂度**与**偶然复杂度**。
 > 度量口径：Python `ast` 静态分析；圈复杂度为 McCabe 近似（判定点 + 布尔项）。
-> 数据为 2026-11-05（编排控制面 P0–P3 与资料库合入后）实测
+> 数据为 2026-12-01（scheduler / web 装配 / tools 节点拆分后）实测
 > （`python scripts/measure_complexity.py`）。
 
 ## 1. 规模总览
 
 | 项 | 值 |
 | --- | --- |
-| 源文件 | **370** |
-| 源码行数 | **106,319** |
-| 函数/方法 | **4,172** |
-| 测试文件 / 行数 | **357 / 86,444** |
-| 测试:源码 | **0.81 : 1** |
-| 快反馈用例 | **3,604**（`pytest -m "not wsl and not wsl_env and not llm"`） |
+| 源文件 | **401** |
+| 源码行数 | **115,933** |
+| 函数/方法 | **4,469** |
+| 测试文件 / 行数 | **383 / 93,109** |
+| 测试:源码 | **0.8 : 1** |
+| 快反馈用例 | 见 [METRICS.md](METRICS.md)（`pytest -m "not wsl and not wsl_env and not llm"`） |
 | 覆盖率 | 见 [COVERAGE.md](COVERAGE.md)（CI 生成快照） |
 
 测试体量已接近源码；但覆盖率只覆盖 CI 子集，真实 WSL/bwrap 与桌面入口
 不在其中，不能把全局数字当成所有子系统的健康度。
 
-## 2. 复杂度分布（4,172 个函数）
+## 2. 复杂度分布（4,469 个函数）
 
 | 指标 | 中位 | 均值 | 超阈值 |
 | --- | --- | --- | --- |
-| 函数长度 | **13 行** | 21.9 | >40 行：12.0% |
-| 圈复杂度 | **3** | 4.5 | >10：**8.1%**，最大 **80** |
+| 函数长度 | **13 行** | 22.2 | >40 行：12.4% |
+| 圈复杂度 | **3** | 4.6 | >10：**8.5%**，最大 **75** |
 
-**结论：本轮把文档流水线与工具层的超大函数拆开，最大 CC 从 127 降到 80。**
+**结论：本轮把调度器、Web 装配与工具节点按职责拆开，最大 CC 从 80 降到 75。**
 约 92% 的函数圈复杂度 ≤10；剩余复杂度主要落在 A2 装配、调度并发、
 fan-in 汇总与执行契约分发 —— 都是规则或并发本身复杂，不是分支写法问题。
 
@@ -50,24 +50,24 @@ fan-in 汇总与执行契约分发 —— 都是规则或并发本身复杂，�
 
 | 函数 | 长度 | CC | 类型 | 评价 |
 | --- | --- | --- | --- | --- |
-| `web/app.py::create_app` | 1,273 | **80** | **装配** | A2 的路由/依赖装配；需继续按领域拆 APIRouter（见第 7 节） |
-| `orchestrator/scheduler_run.py::__init__` | 282 | 69 | **编排调度** | 调度器初始化；派发/结算已独立 |
-| `runtime/cards.py::observe` | 305 | 55 | 通知投影 | 卡片事件分派；可按 kind 表驱动化 |
-| `orchestrator/plan.py::plan_tasks` | 281 | 55 | 任务图生成 | 规则拆解 + 校验/降级/预估 |
-| `execution/service.py::_dispatch` | 204 | 50 | 执行契约分发 | A4 契约的 kind 分支，可表驱动化 |
-| `runtime/event_map.py::_worker_events` | 137 | 48 | 事件翻译 | worker 事件 → 主图事件 |
-| `agents/explore.py::run` | 308 | 47 | 子智能体循环 | 只读循环 + 报告 |
-| `orchestrator/document_workers.py::run` | 164 | 46 | 文档流水线 | 已从 948/127 拆到阶段函数，剩余归并逻辑 |
-| `runtime/event_map.py::_compute_orchestration_metrics` | 131 | 45 | 指标投影 | 四个核心指标与熔断位置 |
-| `orchestrator/scheduler_run.py::run` | 195 | 43 | **编排调度** | 主循环只负责时序 |
-| `orchestrator/nested.py::run` | 185 | 39 | 嵌套编排 | 子图运行与 SubResult 归并 |
-| `graph/build.py::build_graph` | 463 | 37 | 图装配 | 节点/边装配；新增节点需同步 |
+| `web/app.py::create_app` | 969 | **75** | **装配** | 路由注册已拆到 `web/app_routes.py`；新增启动对账与技能服务装配 |
+| `orchestrator/scheduler_run.py::__init__` | 294 | **70** | **编排调度** | 调度器初始化；派发/结算/预算已拆到 mixin |
+| `orchestrator/plan.py::plan_tasks` | 379 | **59** | 任务图生成 | 规则拆解 + 校验/降级/预估 |
+| `runtime/cards.py::observe` | 305 | **55** | 通知投影 | 卡片事件分派；可按 kind 表驱动化 |
+| `orchestrator/scheduler_run.py::run` | 233 | **52** | **编排调度** | 主循环只负责时序 |
+| `execution/service.py::_dispatch` | 204 | **50** | 执行契约分发 | A4 契约的 kind 分支，可表驱动化 |
+| `runtime/event_map.py::_worker_events` | 137 | **48** | 事件翻译 | worker 事件 → 主图事件 |
+| `agents/explore.py::run` | 294 | **46** | 子智能体循环 | 只读循环 + 报告 |
+| `orchestrator/document_workers.py::run` | 164 | **46** | 文档流水线 | 已从 948/127 拆到阶段函数，剩余归并逻辑 |
+| `runtime/event_map.py::_compute_orchestration_metrics` | 131 | **45** | 指标投影 | 四个核心指标与熔断位置 |
+| `graph/build.py::build_graph` | 520 | **39** | 图装配 | 节点/边装配；新增节点需同步 |
+| `tools/registry.py::build_tools` | 192 | **39** | 工具装配 | 按 group 构造工具；新增工具需同步等级与契约 |
 
 P2 拆分后的关键分发函数：
 
 | 函数 | 长度 | CC | 说明 |
 | --- | --- | --- | --- |
-| `graph/nodes/tools.py::run_tools` | 147 | 24 | 原 451/80；委派批次 93/13、只读批次 109/17、单次调用 60/16 |
+| `graph/nodes/tools.py::_run_tools` | 113 | 12 | 写闸门与 mutation 追踪已拆到 `write_gate.py` / `mutations.py` |
 | `cli/renderer.py::CliRenderer` | — | — | 原 `cli/app.render` 185/57 → 装配 6/1 + 21 个单事件 handler |
 | `tui/app.py::_apply` | 4 | 2 | 原 300/82 → 表驱动 + 一组 `_on_*` handler |
 | `orchestrator/implement.py::run` | 429 | 22 | 原 446/29；消息组装与单次工具调用已抽出 |
@@ -83,15 +83,15 @@ P2 拆分后的关键分发函数：
 
 | 文件 | 行 | 备注 |
 | --- | --- | --- |
-| `orchestrator/document_workers.py` | **2,777** | 文档流水线 worker，拆函数后行数增加但复杂度下降 |
-| `orchestrator/scheduler_run.py` | **2,479** | 事件驱动 DAG 调度主循环 + 阶段门/预算 |
+| `orchestrator/document_workers.py` | **2,789** | 文档流水线 worker，拆函数后行数增加但复杂度下降 |
+| `config.py` | **1,841** | 配置模型与校验（约 400 个配置项） |
 | `library/store.py` | **1,807** | 资料库 catalog/摄取/检索 |
-| `config.py` | **1,773** | 配置模型与校验（约 400 个配置项） |
-| `tui/app.py` | **1,601** | Textual 界面 + 表驱动事件映射 |
+| `orchestrator/implement.py` | **1,639** | worktree 写 worker |
+| `tui/app.py` | **1,619** | Textual 界面 + 表驱动事件映射 |
 | `servers/agent_server_routes/workspace_import.py` | **1,538** | A3 的工作区导入路由（上传/校验/落盘） |
+| `orchestrator/plan.py` | **1,437** | 任务图生成与校验 |
 | `tools/documents/extract.py` | **1,422** | 文档文本/结构抽取（已按格式拆函数） |
-| `web/app.py` | **1,417** | A2 装配，`create_app` 1,273 行；路由在 `web/routes` |
-| `orchestrator/implement.py` | **1,356** | worktree 写 worker |
+| `runtime/event_map.py` | **1,357** | 事件翻译与指标投影 |
 | `tools/documents/tool.py` | **1,300** | 文档工具装配与读写 |
 
 ## 5. 耦合与依赖方向
@@ -133,9 +133,9 @@ tui/web -> audit config events runtime
 
 | 维度 | 评价 |
 | --- | --- |
-| 规模控制 | **偏大**：`orchestrator/document_workers.py` 2,777 行、`orchestrator/scheduler_run.py` 2,479 行、`library/store.py` 1,807 行、`web/app.py` 1,417 行（`create_app` 单函数 1,273） |
-| 函数粒度 | **尚可**：中位 13 行 / 均值 21.9 / CC 中位 3；>40 行占 12.0% |
-| 复杂度集中度 | **需关注**：8.1% 函数 CC>10，最大 CC **80**（`create_app`） |
+| 规模控制 | **偏大**：`orchestrator/document_workers.py` 2,789 行、`config.py` 1,841 行、`library/store.py` 1,807 行、`orchestrator/implement.py` 1,639 行、`web/app.py` 1,053 行（`create_app` 969）；`scheduler_run.py` 已降到 759 行 |
+| 函数粒度 | **尚可**：中位 13 行 / 均值 22.2 / CC 中位 3；>40 行占 12.4% |
+| 复杂度集中度 | **需关注**：8.5% 函数 CC>10，最大 CC **75**（`web/app.py::create_app`） |
 | 真·复杂点 | `create_app`、`scheduler_run.__init__/run`、`plan_tasks`、`cards.observe`、`execution._dispatch`、fan-in、限流快照合并 |
 | 耦合 | **改善**：A2/A3 反向边已消除；宿主执行收敛到 `execution/host_ops.py`（ADR-0011）；`graph ↔ orchestrator` 与 `tools ↔ workspace` 仍待收敛 |
 | 可测性 | **改善**：0.81:1 测试比；覆盖率与承重模块数字以 [COVERAGE.md](COVERAGE.md) / [METRICS.md](METRICS.md) 为准；**沙箱层另设门禁**（`.github/workflows/sandbox.yml`），桌面 GUI 仍手测 |
@@ -144,15 +144,15 @@ tui/web -> audit config events runtime
 
 | # | 动作 | 收益 | 风险 |
 | --- | --- | --- | --- |
-| 0 | `scheduler_run.__init__` / `cards.observe` 拆初始化与 kind 分派 | **最高**：282/69、305/55 | 中 |
-| 1 | `web/app.py::create_app` 按领域拆 APIRouter + `Deps` | **部分完成**：事件流已拆到 `web/streaming.py`，`create_app` 1,509 → 1,273（CC 80）；限流/错误处理仍在内联 | 低 |
+| 0 | `scheduler_run.__init__` / `cards.observe` 拆初始化与 kind 分派 | **部分完成**：调度方法已按预算/派发/合并/执行/阶段门拆到 mixin；`__init__` 仍 294/70 | 中 |
+| 1 | `web/app.py::create_app` 按领域拆 APIRouter + `Deps` | **已完成首轮**：路由总装拆到 `web/app_routes.py`，前端与错误处理拆到 `app_frontend.py` / `app_errors.py`；`create_app` 1,285 → 969（CC 79 → 75，含启动对账与技能服务装配） | 低 |
 | 2 | `runtime._stream` 的 per-node 分支拆成 `_emit_*` 或 `{node: handler}` | **已完成**：819/164 → 165/27，分发表 + `_on_*` handler | 中 |
 | 3 | `servers/agent_server.create_agent_app` 拆 routes / RunState / SSE primitive | 已完成：RunState/SSE/上下文与全部路由已拆；create_agent_app 321 行 | 低 |
 | 4 | `orchestrator/scheduler.py::scheduler` 拆成并发派发 / 重试 / 合并三块 | **已完成首轮**：619/90 → 641/54；派发/结算/取消已独立 | 中 |
 | 5 | `cli.render` / `tui._apply` 改表驱动 | **已完成**：render 185/57 → 6/1，`_apply` 300/82 → 4/2 | 低 |
-| 6 | `graph/nodes/tools.py::run_tools` 拆成审批 / 并发执行 / 结果回填 | **已完成**：451/80 → 147/24 | 中 |
+| 6 | `graph/nodes/tools.py::run_tools` 拆成审批 / 并发执行 / 结果回填 | **已完成**：451/80 → `_run_tools` 113/12；写闸门与 mutation 追踪已独立成模块 | 中 |
 | 7 | `orchestrator/graph.py::validate_tasks` 按规则族拆分 | 高：224 行 / CC 101，纯校验逻辑易单测 | 低 |
-| 7b | `AgentRuntime` 继续按 mixin 拆分（记忆 / 审计各一组） | **已完成首轮**：事件翻译与流式已拆到 `event_map.py` / `stream.py`，`core.py` 906 行（runtime 包 3,280）；记忆/审计仍待拆 | 中 |
+| 7b | `AgentRuntime` 继续按 mixin 拆分（记忆 / 审计各一组） | **已完成首轮**：事件翻译与流式已拆到 `event_map.py` / `stream.py`，`core.py` 1,122 行；记忆/审计仍待拆 | 中 |
 | 8 | `orchestrator/fanin.py::synthesize` 拆成结果合并 / 上下文拼装 | 中：229/57 | 中 |
 | 9 | `execution/service.py::_dispatch` 改 kind 分发表 | 中：203/50，分支彼此独立 | 低 |
 

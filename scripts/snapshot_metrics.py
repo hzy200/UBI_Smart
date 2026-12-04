@@ -42,6 +42,7 @@ MODULE_TOLERANCE = 3.0
 
 
 def _collect_tests() -> int:
+    """运行 pytest --collect-only 统计快反馈用例数（兼容两种输出格式）。"""
     result = subprocess.run(
         [
             sys.executable,
@@ -78,6 +79,7 @@ def _collect_tests() -> int:
 
 
 def _measure(coverage_path: Path, budget: dict) -> dict:
+    """从 coverage.json 计算总覆盖率与承重模块覆盖率。"""
     try:
         report = json.loads(coverage_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -113,6 +115,7 @@ def _render(
     coverage: dict,
     budget: dict,
 ) -> tuple[str, dict]:
+    """生成 METRICS.md 文本与对应的 metrics.json 负载。"""
     floors = {
         str(module): float(value)
         for module, value in (budget.get("modules") or {}).items()
@@ -140,7 +143,7 @@ def _render(
         "title: 指标快照（生成）",
         "owner: 项目作者",
         "status: active",
-        "last_reviewed: 2026-10-28",
+        "last_reviewed: 2026-12-01",
         "review_cadence: 由 CI 覆盖率任务生成；不要手改",
         "---",
         "",
@@ -196,6 +199,10 @@ def _check(
     coverage: dict,
     budget: dict,
 ) -> list[str]:
+    """比对当前指标与已保存的 metrics.json；返回漂移问题列表。
+
+    测试数必须完全一致；覆盖率只允许平台噪声容差内的差异。
+    """
     if not METRICS_JSON.is_file():
         return [f"缺少生成的指标文件：{METRICS_JSON}"]
     try:
@@ -234,6 +241,7 @@ def _check(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：确定用例数失败或 `--check` 漂移返回 1；否则 0。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coverage", default="coverage.json")
     parser.add_argument("--budget", default=str(BUDGET_PATH))

@@ -14,6 +14,9 @@ import type {
   Me,
   ProviderKeyRow,
   Quota,
+  SkillPreview,
+  SkillRow,
+  SkillVersion,
   UsageReport,
   UsageToday,
   WorkspaceAcl,
@@ -276,6 +279,46 @@ export const api = {
     request<{ ok: boolean; reindexed: number }>(
       '/api/admin/search/reindex',
       { method: 'POST' },
+    ),
+  skills: () => request<{ skills: SkillRow[] }>('/api/admin/skills'),
+  skillPreview: (skillId: string, version: string) =>
+    request<{ skill: SkillPreview }>(
+      `/api/admin/skills/${encodeURIComponent(skillId)}` +
+        `/versions/${encodeURIComponent(version)}`,
+    ),
+  uploadSkill: (file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return request<{ skill: SkillVersion }>('/api/admin/skills', {
+      method: 'POST',
+      body: form,
+    });
+  },
+  approveSkill: (
+    skillId: string,
+    version: string,
+    approved: boolean,
+    reason = '',
+  ) =>
+    request<{ skill: SkillVersion }>(
+      `/api/admin/skills/${encodeURIComponent(skillId)}` +
+        `/versions/${encodeURIComponent(version)}/approve`,
+      { method: 'POST', body: JSON.stringify({ approved, reason }) },
+    ),
+  activateSkill: (skillId: string, version: string) =>
+    request<{ skill: SkillVersion }>(
+      `/api/admin/skills/${encodeURIComponent(skillId)}/activate`,
+      { method: 'POST', body: JSON.stringify({ version }) },
+    ),
+  disableSkill: (skillId: string) =>
+    request<{ skill: SkillRow }>(
+      `/api/admin/skills/${encodeURIComponent(skillId)}/disable`,
+      { method: 'POST' },
+    ),
+  deleteSkill: (skillId: string) =>
+    request<{ skill: SkillRow }>(
+      `/api/admin/skills/${encodeURIComponent(skillId)}`,
+      { method: 'DELETE' },
     ),
   approvalsStreamUrl: () => adminStreamUrl('/api/admin/approvals/stream'),
 };

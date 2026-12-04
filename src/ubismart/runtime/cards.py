@@ -33,6 +33,12 @@ from ubismart.events import (
 
 
 class CardProjector:
+    """把领域事件投影为出站卡片，并维护进度节流与审批/故障去重状态。
+
+    投影层只读事件与 `ctx`（`_StreamCtx`）上的状态，不查询 Worker、不持有
+    任务状态；每张卡片带稳定的 `card_id`，前端据此幂等 upsert。
+    """
+
     def __init__(
         self,
         *,
@@ -43,6 +49,16 @@ class CardProjector:
         approval_ack_timeout_s: int = 300,
         approval_default_action: str = "pause",
     ) -> None:
+        """初始化投影器，记录初始计划版本、计数与时间戳。
+
+        参数：
+            thread_id: 会话标识，用于拼装稳定的 `card_id`。
+            ctx: 当前流上下文（`_StreamCtx`），只读取其 `progress`/`plan`。
+            max_silence_s: 静默超过该秒数时由 `heartbeat` 补发卡片。
+            min_interval_s: 进度卡最小间隔，避免刷屏。
+            approval_ack_timeout_s: 审批卡等待确认的超时（秒）。
+            approval_default_action: 审批超时后的默认动作（如 pause）。
+        """
         self.thread_id = thread_id
         self.ctx = ctx
         self.max_silence_s = max(1.0, float(max_silence_s or 120.0))
@@ -77,6 +93,11 @@ class CardProjector:
         ack_timeout_ms: int = 0,
         default_action: str = "",
     ) -> CardEvent:
+        """构造一张 `CardEvent` 并刷新最近事件/进度时间戳。
+
+        `dedupe_key` 与 `card_id` 相同，前端据此幂等更新同一张卡；`kind` 为
+        `progress` 时额外记录进度节流时间点。返回构造好的卡片。
+        """
         now = time.monotonic()
         self.last_event_at = now
         if kind == "progress":
@@ -97,12 +118,18 @@ class CardProjector:
         )
 
     def _progress_allowed(self, now: float) -> bool:
+        """进度卡节流判定：距上次进度卡已超过 `min_interval_s` 才允许发。"""
         return now - self._last_progress_at >= self.min_interval_s
 
     # ------------------------------------------------------------------
     # 事件投影
     # ------------------------------------------------------------------
     def observe(self, event: Event) -> list[CardEvent]:
+        """把一个领域事件投影成若干出站卡片；不需通知的事件返回空列表。
+
+        终端事件（RunFinished/RunFailed/ApprovalRequested 等）同样会产出卡片，
+        调用方须保证卡片先于原事件发出，使终端事件仍是流的最后一帧。
+        """
         now = time.monotonic()
         self.last_event_at = now
         if isinstance(event, RunStarted):
@@ -412,6 +439,11 @@ class CardProjector:
     # 最长静默兜底
     # ------------------------------------------------------------------
     def heartbeat(self) -> list[CardEvent]:
+        """静默超过 `max_silence_s` 时补发一张心跳卡，否则返回空列表。
+
+        用当前计划与步骤位置给出“仍在执行”的信号，避免长时间无事件；
+        发卡后刷新 `last_event_at`，下一个静默周期重新计时。
+        """
         now = time.monotonic()
         if now - self.last_event_at < self.max_silence_s:
             return []

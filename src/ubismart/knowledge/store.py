@@ -32,6 +32,8 @@ KNOWLEDGE_DIRNAME = ".agent/artifacts/knowledge"
 KINDS = ("doc", "claims", "arch", "brief", "contract")
 MAX_READ_BYTES = 4_000_000
 MAX_CHUNK_CHARS = 4_000
+# hybrid 融合使用 RRF：只依赖名次，不依赖词法/向量两套分数的量纲。
+RRF_K = 60
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _LATIN_RE = re.compile(r"[a-z0-9_]{2,}")
 
@@ -40,6 +42,7 @@ _RUN_ID: ContextVar[str] = ContextVar("ubismart_knowledge_run", default="")
 
 @contextmanager
 def knowledge_context(run_id: str) -> Iterator[None]:
+    """在作用域内把当前 run_id 绑定到 ContextVar，退出时恢复。"""
     token = _RUN_ID.set(str(run_id or ""))
     try:
         yield
@@ -48,6 +51,7 @@ def knowledge_context(run_id: str) -> Iterator[None]:
 
 
 def current_knowledge_run_id() -> str:
+    """返回当前上下文绑定的 run_id；未绑定时为空串。"""
     return _RUN_ID.get()
 
 
@@ -55,6 +59,7 @@ _SAFE_ARTIFACT_RE = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 
 
 def _safe_name(value: str) -> str:
+    """把任意 id 消毒成安全目录/文件名并附哈希后缀，避免碰撞与路径穿越。"""
     text = re.sub(r"[^A-Za-z0-9_.-]", "_", str(value or ""))[:48]
     text = text.replace("..", "_").strip("._")
     digest = hashlib.sha1(str(value or "").encode("utf-8")).hexdigest()[:8]
@@ -70,6 +75,7 @@ def _artifact_name(value: str) -> str:
 
 
 def _tokens(text: str) -> set[str]:
+    """检索词袋：拉丁词 + CJK 单字与相邻双字（无需分词器）。"""
     lowered = str(text or "").lower()
     latin = set(_LATIN_RE.findall(lowered))
     cjk = _CJK_RE.findall(lowered)
@@ -78,6 +84,7 @@ def _tokens(text: str) -> set[str]:
 
 
 def _score(query: set[str], text: str) -> float:
+    """词法得分：命中词数 / sqrt(查询词数)，长查询不会无限抬高。"""
     if not query:
         return 0.0
     matched = query & _tokens(text)
@@ -86,9 +93,22 @@ def _score(query: set[str], text: str) -> float:
     return len(matched) / (len(query) ** 0.5)
 
 
+def _rrf_scores(
+    rankings: list[list[int]], size: int, *, k: int = RRF_K
+) -> list[float]:
+    """Reciprocal Rank Fusion：只依赖名次，不依赖两路分数量纲。"""
+    scores = [0.0 for _ in range(size)]
+    for ranking in rankings:
+        for rank, index in enumerate(ranking, start=1):
+            if 0 <= index < size:
+                scores[index] += 1.0 / (k + rank)
+    return scores
+
+
 def _doc_items(
     artifact_id: str, payload: dict[str, Any]
 ) -> Iterator[dict[str, Any]]:
+    """把 doc 产物的 chunk 摊平成统一检索条目（kind/path/anchor/text）。"""
     for chunk in payload.get("chunks") or []:
         if not isinstance(chunk, dict):
             continue
@@ -104,6 +124,7 @@ def _doc_items(
 def _claims_items(
     artifact_id: str, payload: dict[str, Any]
 ) -> Iterator[dict[str, Any]]:
+    """把 claim 产物的每条证据摊平成检索条目（text=claim + quote）。"""
     for claim in payload.get("claims") or []:
         if not isinstance(claim, dict):
             continue
@@ -122,6 +143,7 @@ def _claims_items(
 def _arch_items(
     artifact_id: str, payload: dict[str, Any]
 ) -> Iterator[dict[str, Any]]:
+    """把 arch 索引的「文件→符号」摊平成逐文件的检索条目。"""
     for path, symbols in (payload.get("symbols") or {}).items():
         yield {
             "kind": "arch",
@@ -137,6 +159,7 @@ def _arch_items(
 def _brief_items(
     artifact_id: str, payload: dict[str, Any]
 ) -> Iterator[dict[str, Any]]:
+    """整个架构简报作为单条检索条目。"""
     yield {
         "kind": "brief",
         "artifact_id": artifact_id,
@@ -149,6 +172,7 @@ def _brief_items(
 def _contract_items(
     artifact_id: str, payload: dict[str, Any]
 ) -> Iterator[dict[str, Any]]:
+    """把变更契约摊平成单条检索条目（请求 + 接口名 + 波次文件 + 测试）。"""
     names = [
         str(item.get("name", ""))
         for item in payload.get("interfaces") or []
@@ -189,12 +213,14 @@ _ITEM_BUILDERS = {
 
 
 def _matches(text: str, needle: str) -> bool:
+    """空 needle 视为全匹配（不筛选），否则做大小写不敏感的子串匹配。"""
     return not needle or needle in text.lower()
 
 
 def _read_doc_items(
     payload: dict[str, Any], needle: str
 ) -> list[Any]:
+    """按 selector 子串过滤 chunk（匹配正文或 anchor）。"""
     items: list[Any] = []
     for chunk in payload.get("chunks") or []:
         text = str(chunk.get("text", ""))
@@ -206,6 +232,7 @@ def _read_doc_items(
 def _read_claims_items(
     payload: dict[str, Any], needle: str
 ) -> list[Any]:
+    """按 selector 子串过滤 claim（匹配 claim 或 quote）。"""
     items: list[Any] = []
     for claim in payload.get("claims") or []:
         text = " ".join(
@@ -220,6 +247,7 @@ def _read_claims_items(
 def _read_arch_items(
     payload: dict[str, Any], needle: str
 ) -> list[Any]:
+    """按 selector 子串过滤架构文件，命中项附带其 imports。"""
     items: list[Any] = []
     for path, symbols in (payload.get("symbols") or {}).items():
         text = " ".join([str(path), *map(str, symbols)])
@@ -237,6 +265,7 @@ def _read_arch_items(
 def _read_contract_items(
     payload: dict[str, Any], needle: str
 ) -> list[Any]:
+    """在整份契约 JSON 里做子串匹配；命中或空 selector 返回整份契约。"""
     if not needle or needle in json.dumps(
         payload, ensure_ascii=False
     ).lower():
@@ -253,14 +282,24 @@ _READERS = {
 
 
 class KnowledgeStore:
+    """知识产物的 run 级持久化与确定性检索。
+
+    产物写到工作区 `.agent/artifacts/knowledge/<run_id>/<kind>/`；所有路径
+    由宿主拼装，模型只能传 artifact_id/selector，不能传路径。检索默认词法，
+    可选向量/hybrid，失败自动回退。
+    """
+
     def __init__(self, sandbox: WslSandbox, root: str) -> None:
+        """绑定沙箱文件系统与工作区根。"""
         self._fs = SandboxFs(sandbox, root)
         self._root = root
 
     def _run_dir(self, run_id: str) -> str:
+        """某次运行的知识产物根目录（run_id 经安全消毒）。"""
         return posixpath.join(KNOWLEDGE_DIRNAME, _safe_name(run_id))
 
     def _rel(self, run_id: str, kind: str, artifact_id: str) -> str:
+        """拼装产物相对路径；kind 非法直接抛 ValueError（fail closed）。"""
         if kind not in KINDS:
             raise ValueError(f"不支持的知识产物类型：{kind}")
         return posixpath.join(
@@ -276,6 +315,7 @@ class KnowledgeStore:
         artifact_id: str,
         payload: dict[str, Any],
     ) -> str:
+        """写一份产物 JSON，返回相对路径；沙箱写入失败返回空串。"""
         rel = self._rel(run_id, kind, artifact_id)
         body = json.dumps(payload, ensure_ascii=False, default=str)
         try:
@@ -287,6 +327,7 @@ class KnowledgeStore:
         return rel
 
     def list_artifacts(self, run_id: str, kind: str) -> list[str]:
+        """列出某 run 某 kind 下的 artifact_id（已排序）；目录缺失返回空。"""
         if kind not in KINDS:
             return []
         rel = posixpath.join(self._run_dir(run_id), kind)
@@ -305,6 +346,7 @@ class KnowledgeStore:
     def load(
         self, run_id: str, kind: str, artifact_id: str
     ) -> dict[str, Any] | None:
+        """读取一份产物；kind 非法、缺失、损坏或非对象一律返回 None。"""
         if kind not in KINDS:
             return None
         rel = posixpath.join(
@@ -331,6 +373,7 @@ class KnowledgeStore:
         chunks: list[dict[str, Any]],
         summary: str,
     ) -> str:
+        """保存文档索引（DocIndex）：summary 截断 2k、单 chunk 文本截断。"""
         payload = {
             "kind": "doc",
             "doc_id": doc_id,
@@ -349,6 +392,7 @@ class KnowledgeStore:
     def save_claims(
         self, run_id: str, artifact_id: str, claims: list[dict[str, Any]]
     ) -> str:
+        """保存 claim 证据库（最多 200 条）。"""
         return self.save(
             run_id,
             "claims",
@@ -359,6 +403,7 @@ class KnowledgeStore:
     def _iter_items(
         self, run_id: str, kinds: list[str]
     ) -> Iterator[dict[str, Any]]:
+        """遍历指定 kind 下全部产物的统一检索条目。"""
         for kind in kinds:
             builder = _ITEM_BUILDERS.get(kind)
             if builder is None:
@@ -378,7 +423,19 @@ class KnowledgeStore:
         kind: str = "all",
         embedder: Any | None = None,
         mode: str = "lexical",
+        min_score: float = 0.0,
+        min_relative: float = 0.0,
     ) -> list[dict[str, Any]]:
+        """在 run 作用域内检索知识产物，返回按得分排序的前 `top_k` 条。
+
+        `mode`：`lexical`（默认，无需网络/模型）、`vector` 或 `hybrid`
+        （词法与向量名次的 RRF 融合）。给定 `embedder` 且 mode 非词法时才
+        计算向量；embedding 失败时向量分为 0，仍能返回词法结果。
+
+        `min_score`/`min_relative`：绝对与相对分数下限。相对下限按本次最高
+        分计算，用来挡掉只沾到常见字的低相关片段；两者都为 0 时保持旧行为。
+        每个结果的 text 截断到 chunk 上限。
+        """
         kinds = list(KINDS) if kind == "all" else [kind]
         items = list(self._iter_items(run_id, kinds))
         tokens = _tokens(query)
@@ -398,22 +455,41 @@ class KnowledgeStore:
                 vector_scores = [
                     cosine(query_vector, vector) for vector in vectors[:-1]
                 ]
-        max_lexical = max(lexical, default=0.0)
+        hybrid_scores: list[float] = []
+        if mode == "hybrid":
+            lexical_ranking = [
+                index
+                for index in sorted(
+                    range(len(items)), key=lambda i: (-lexical[i], i)
+                )
+                if lexical[index] > 0
+            ]
+            vector_ranking = [
+                index
+                for index in sorted(
+                    range(len(items)), key=lambda i: (-vector_scores[i], i)
+                )
+                if vector_scores[index] > 0
+            ]
+            hybrid_scores = _rrf_scores(
+                [lexical_ranking, vector_ranking], len(items)
+            )
         scored: list[tuple[float, dict[str, Any]]] = []
-        for item, lex, vector in zip(
-            items, lexical, vector_scores, strict=True
+        for index, (item, lex, vector) in enumerate(
+            zip(items, lexical, vector_scores, strict=True)
         ):
             if mode == "vector":
                 score = max(0.0, vector)
             elif mode == "hybrid":
-                score = (
-                    (lex / max_lexical if max_lexical > 0 else 0.0) * 0.5
-                    + max(0.0, vector) * 0.5
-                )
+                score = hybrid_scores[index]
             else:
                 score = lex
             if score > 0:
                 scored.append((score, {**item, "vector_score": round(vector, 4)}))
+        max_score = max((score for score, _item in scored), default=0.0)
+        floor = max(float(min_score), max_score * max(0.0, min(1.0, float(min_relative))))
+        if floor > 0:
+            scored = [pair for pair in scored if pair[0] >= floor]
         scored.sort(
             key=lambda pair: (
                 -pair[0],
@@ -442,6 +518,11 @@ class KnowledgeStore:
         selector: str = "",
         limit: int = 20,
     ) -> dict[str, Any]:
+        """按 artifact_id + selector 读取结构化条目，最多返回 `limit` 条。
+
+        未给 artifact_id 时，arch/brief 默认读 `arch`，其余只列可用产物；
+        selector 为空表示不筛选。返回附带 total/truncated 便于调用方判断。
+        """
         cap = max(1, min(int(limit), 100))
         if not artifact_id:
             if kind in {"arch", "brief"}:
@@ -467,6 +548,7 @@ class KnowledgeStore:
         }
 
     def render_search(self, run_id: str, results: list[dict[str, Any]]) -> str:
+        """把检索结果渲染成给模型看的紧凑文本（每条约 600 字符）。"""
         if not results:
             return "知识产物中没有匹配内容。"
         lines = [f"[知识检索] run={run_id} 共 {len(results)} 条"]

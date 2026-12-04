@@ -38,6 +38,7 @@ pytestmark = [pytest.mark.llm]
 
 
 def _skip_unless_ready() -> None:
+    """缺语料、缺模型凭据或缺执行后端时跳过，而不是失败。"""
     if not PAPERS:
         pytest.skip("未提供 pdf/ 语料目录")
     for paper in PAPERS:
@@ -61,6 +62,7 @@ def _skip_unless_ready() -> None:
 
 @pytest.mark.parametrize("case_id", [case["id"] for case in CASES] or [None])
 def test_cross_document_case(case_id: str | None) -> None:
+    """每个跨文档用例都要覆盖全部论文、有证据，并通过确定性 judge。"""
     if case_id is None:
         pytest.skip("没有可用的 PDF 用例")
     _skip_unless_ready()

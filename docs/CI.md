@@ -34,7 +34,9 @@ review_cadence: 工作流文件变动时
 |---|---|
 | 安装 | `pip install -e ".[dev,ui,web,db,documents,report]"` + `fonts-wqy-zenhei`（报告 PDF 需要 TrueType CJK） |
 | lint | `ruff check src tests` |
-| 类型基线 | `mypy`（`pyproject.toml` 的 `[tool.mypy]`：security/access/terminal_text strict） |
+| 质量 lint 预算（棘轮） | `python scripts/check_lint_budget.py`（C901/TRY300/A002 等存量只降不升） |
+| 宽泛异常预算（棘轮） | `python scripts/check_broad_except_budget.py`（BLE001 存量只降不升） |
+| 类型基线 | `mypy`（`pyproject.toml` 的 `[tool.mypy]`：security/access/terminal_text strict；`platform="linux"` 与生产/CI 语义对齐，Windows 本机也按 Linux 检查） |
 | 性能冒烟 | `python scripts/perf_smoke.py`（策略/终端/限流热路径，宽松阈值） |
 | SSE 并发冒烟 | `python scripts/sse_load_smoke.py`（20 路 × 200 token，假 runtime） |
 | 测试 + 覆盖率 | `pytest -m "not wsl and not wsl_env and not llm" --cov --cov-report=term-missing --cov-report=json:coverage.json` |
@@ -242,6 +244,8 @@ python scripts/check_docs.py --strict   # 与 CI 同口径
 | Docs：复杂度文档过期 | 改了源码/测试但没重跑 `measure_complexity.py` | 改完代码重跑 `python scripts/measure_complexity.py --check docs/COMPLEXITY.md`；测试行数变化也要同步 |
 | Docs：断链 | 文档移动/重命名后只改了内容，没改链接 | `python scripts/check_docs.py --strict`；移动文件后用脚本统一改相对链接 |
 | backend：mypy 找不到文件 | `pyproject.toml` 的 `[tool.mypy].files` 还指向旧路径 | 包/模块迁移时同步 mypy、coverage、CI 命令与文档路径 |
+| Windows 本机 mypy 报 `os.flock` / `fcntl` / `msvcrt` 不存在 | 按宿主平台检查了 Linux/WSL 专用分支 | `[tool.mypy].platform = "linux"`；平台专用调用加 `# type: ignore[attr-defined]`，不要按 Windows 收紧平台语义 |
+| Phase D 在本机失败（A2「企业账号要求 MySQL」/ A3 healthz 超时） | 宿主 `AGENT_WEB_ACCOUNTS_*` / `AGENT_CONTROL_DB_*` 泄漏，或子进程导入 site-packages 旧包 | 脚本已剥离这些环境并把仓库 `src` 注入 `PYTHONPATH`；仍失败时检查当前目录 `.env` 是否覆盖了测试配置 |
 | backend：lint 预算超支 | 新代码增加 C901/TRY300/A002 等 | 拆函数；不要抬 `scripts/lint_budget.json`（抬预算等于关闸门） |
 | backend：承重覆盖率棘轮失败 | 新分支只在某个平台执行，Linux CI 未覆盖 | 用 mock/单元测试覆盖平台分支；不要下调 `coverage_budget.json` |
 | backend：指标快照漂移 | 测试数/覆盖率变了但 `METRICS.md` 未重生成 | 重跑 `snapshot_metrics.py --write`，再 `--check` |
@@ -264,6 +268,7 @@ python scripts/check_docs.py --strict   # 与 CI 同口径
 ruff check src tests
 python -m mypy
 python scripts/check_lint_budget.py
+python scripts/check_broad_except_budget.py
 pytest -m "not wsl and not wsl_env and not llm"
 python scripts/check_module_coverage.py --json coverage.json
 python scripts/snapshot_metrics.py --coverage coverage.json --collect --check

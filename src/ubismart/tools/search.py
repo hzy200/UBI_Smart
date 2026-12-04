@@ -53,6 +53,8 @@ _NO_MATCH_EXIT = 1
 
 
 class SearchCodeInput(BaseModel):
+    """`search_code` 的参数；字段约束（1..MAX_RESULTS_CAP）由 pydantic 强制执行。"""
+
     pattern: str = Field(description="要搜索的内容，默认按正则解释")
     reason: str = Field(description="搜索的意图，一句话说明")
     glob: str | None = Field(default=None, description="限定文件，例如 *.py 或 *test*")
@@ -65,6 +67,8 @@ class SearchCodeInput(BaseModel):
 
 
 class FindFilesInput(BaseModel):
+    """`find_files` 的参数；`pattern` 是文件名 glob，不是内容正则。"""
+
     pattern: str = Field(description="文件名模式，例如 *.py 或 pyproject.*")
     reason: str = Field(description="查找的意图，一句话说明")
     path: str | None = Field(default=None, description="限定子目录，省略则查整个工作区")
@@ -74,6 +78,11 @@ class FindFilesInput(BaseModel):
 
 
 def _code_command(rg: bool, args: SearchCodeInput, target: str) -> str:
+    """拼出 ripgrep 的搜索命令（参数逐个 shlex 引用，模型不参与拼接）。
+
+    秘密文件/目录先以 `--glob=!` 排除，再叠加用户 glob；每个参数都单独
+    引用，避免模型给的 pattern 被 shell 解释。
+    """
     parts = ["rg", "--line-number", "--no-heading", "--color=never", "--with-filename"]
     if args.ignore_case:
         parts.append("--ignore-case")
@@ -90,6 +99,7 @@ def _code_command(rg: bool, args: SearchCodeInput, target: str) -> str:
 
 
 def _grep_command(args: SearchCodeInput, target: str) -> str:
+    """拼出 grep 的搜索命令；与 rg 后端输出同一套「文件:行号:内容」格式。"""
     # 必须显式 -E：grep 默认是 BRE，`(` `)` `+` `?` 都是字面量，
     # 同一个模式在 rg 下和在 grep 下含义会不同 —— 双后端就失去意义了。
     # -E 与 rg 的正则语义足够接近。
@@ -109,6 +119,7 @@ def _grep_command(args: SearchCodeInput, target: str) -> str:
 
 
 def _files_command(rg: bool, args: FindFilesInput, target: str) -> str:
+    """拼出列文件的命令：有 rg 用 `rg --files`，否则退到 `find`。"""
     if rg:
         parts = ["rg", "--files"]
         for name in SECRET_EXCLUDES:
@@ -138,12 +149,24 @@ def build_search_tools(
     *,
     file_access: FileAccess | None = None,
 ) -> list[BaseTool]:
+    """构建 `search_code` 与 `find_files` 两个只读检索工具。
+
+    参数：
+    - `settings`：读取 `read_deny_globs` 等只读策略。
+    - `sandbox`：所有命令在此 WSL2 沙箱内执行，路径限定在工作区。
+    - `file_access`：可选；提供时 `find_files` 直接走宿主文件访问接口
+      （sandbox 侧找不到 `rg`/`find` 时仍可用），仍受同样的拒绝规则过滤。
+
+    返回：两个 `BaseTool`。每次调用都会重新做路径合法性与秘密脱敏，
+    工具本身无状态、不缓存。
+    """
     workspace = resolve_workspace(settings, sandbox)
     # 探测一次就记住：每次调用都探一遍纯属浪费。
     # 显式 cwd：bwrap 模式下 workdir 不能为空。
     has_rg = sandbox.run("command -v rg", cwd=workspace).ok
 
     def _resolve(path: str | None) -> tuple[str, str | None]:
+        """校验并返回检索目标路径；非法时返回工作区根与错误信息。"""
         if not path:
             return workspace, None
         try:
@@ -185,6 +208,7 @@ def build_search_tools(
         fixed: bool = False,
         ignore_case: bool = False,
     ) -> str:
+        """执行代码检索并返回脱敏后的紧凑文本与产物。"""
         args = SearchCodeInput(
             pattern=pattern, reason=reason, glob=glob, path=path,
             max_results=max_results, fixed=fixed, ignore_case=ignore_case,
@@ -216,6 +240,7 @@ def build_search_tools(
         path: str | None = None,
         max_results: int = DEFAULT_MAX_RESULTS,
     ) -> str:
+        """按文件名模式查找；优先走 file_access，否则回退沙箱命令。"""
         args = FindFilesInput(pattern=pattern, reason=reason, path=path, max_results=max_results)
         if file_access is not None:
             try:

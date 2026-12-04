@@ -8,6 +8,7 @@ from ubismart.desktop import hardening
 
 
 def _report(stdout: str, *, code: int = 0) -> SimpleNamespace:
+    """构造 wsl 命令结果的简单桩。"""
     return SimpleNamespace(
         returncode=code,
         stdout=stdout.encode("utf-8"),
@@ -16,6 +17,7 @@ def _report(stdout: str, *, code: int = 0) -> SimpleNamespace:
 
 
 def test_parse_wsl_conf_sections() -> None:
+    """解析 wsl.conf 的分节与键值，键名统一小写。"""
     text = """
     # comment
     [interop]
@@ -32,6 +34,7 @@ def test_parse_wsl_conf_sections() -> None:
 
 
 def test_evaluate_good_configuration() -> None:
+    """非 root 且禁追加路径、禁 interop 时评估通过。"""
     report = hardening.evaluate(
         "1000",
         {"interop": {"appendwindowspath": "false", "enabled": "false"}},
@@ -41,6 +44,7 @@ def test_evaluate_good_configuration() -> None:
 
 
 def test_evaluate_root_is_problem() -> None:
+    """以 root 运行会被判为问题。"""
     report = hardening.evaluate(
         "0", {"interop": {"appendwindowspath": "false"}}
     )
@@ -49,12 +53,14 @@ def test_evaluate_root_is_problem() -> None:
 
 
 def test_evaluate_missing_append_path_is_problem() -> None:
+    """缺少 appendWindowsPath 设置会被判为问题。"""
     report = hardening.evaluate("1000", {"interop": {}})
     assert report.ok is False
     assert any("appendWindowsPath" in item for item in report.problems)
 
 
 def test_evaluate_interop_warning_and_required() -> None:
+    """interop 开启仅告警；要求关闭时升级为问题。"""
     conf = {
         "interop": {
             "appendwindowspath": "false",
@@ -71,6 +77,7 @@ def test_evaluate_interop_warning_and_required() -> None:
 
 
 def test_check_parses_probe(monkeypatch) -> None:
+    """check 解析探测输出中的 uid 与配置并评估通过。"""
     stdout = (
         "__UID__1000\n"
         "__CONF_START__\n"
@@ -87,6 +94,7 @@ def test_check_parses_probe(monkeypatch) -> None:
 
 
 def test_check_probe_failure(monkeypatch) -> None:
+    """探测命令失败时把 stderr 作为问题返回。"""
     monkeypatch.setattr(
         hardening,
         "run",

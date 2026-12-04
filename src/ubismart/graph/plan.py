@@ -26,6 +26,7 @@ IMPLEMENT = "implement"
 VERIFY = "verify"
 UNKNOWN = "unknown"
 
+# 允许的步骤类型集合；planner/replan 产出的 kind 先按此归一，非法值退为 unknown。
 VALID_KINDS = frozenset({EXPLORE, IMPLEMENT, VERIFY, UNKNOWN})
 
 
@@ -45,6 +46,11 @@ class PlanStepModel(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _coerce_legacy_string(cls, value: Any) -> Any:
+        """把旧式“只有字符串”的步骤补成 `{text, kind=unknown}`。
+
+        兼容老 checkpoint / 老模型输出：避免它们在结构化校验阶段整次失败，
+        进而触发规划降级。
+        """
         if isinstance(value, str):
             return {"text": value, "kind": UNKNOWN}
         return value

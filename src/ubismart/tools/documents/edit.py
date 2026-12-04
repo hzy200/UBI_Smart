@@ -66,6 +66,8 @@ class DocumentEditOperation(BaseModel):
 
 
 class DocumentEditInput(BaseModel):
+    """`document_edit` 的参数；`out_path` 必须与源格式一致且是新文件。"""
+
     path: str = Field(description="工作区内源文档的相对路径")
     out_path: str = Field(
         description="工作区内输出路径，必须与源格式相同且指向一个新文件"
@@ -77,6 +79,11 @@ class DocumentEditInput(BaseModel):
 
 
 def normalize_out_path(path: str) -> str:
+    """把输出路径规整为工作区内相对路径。
+
+    去掉 `./` 前缀与开头斜杠；空路径、含 NUL 或 `..` 段一律拒绝，
+    保证结果不会逃出工作区（写盘前仍由调用方做真实路径校验）。
+    """
     rel = str(path or "").replace("\\", "/").strip()
     while rel.startswith("./"):
         rel = rel[2:]
@@ -111,12 +118,14 @@ def validate_paths(path: str, out_path: str) -> tuple[str, str, str]:
 
 
 def _suffix(path: str) -> str:
+    """取小写后缀（含点）；无后缀返回空串。"""
     text = str(path or "").replace("\\", "/").strip().lower()
     index = text.rfind(".")
     return text[index:] if index >= 0 else ""
 
 
 def _norm(path: str) -> str:
+    """归一化用于比较：统一分隔符、去前缀、casefold（判断源/输出是否同一路径）。"""
     return str(path or "").replace("\\", "/").strip().lstrip("./").casefold()
 
 
@@ -149,6 +158,7 @@ def apply_edits(
 def _replace_in_paragraphs(
     paragraphs: list[Any], find: str, replace: str, limit: int
 ) -> int:
+    """在多个段落上分摊替换预算；`limit<=0` 表示不限次数。返回总替换数。"""
     budget = 0 if limit <= 0 else limit
     total = 0
     for paragraph in paragraphs:
@@ -219,6 +229,7 @@ def _replace_in_paragraph(
 def _docx_edit(
     data: bytes, operations: list[DocumentEditOperation]
 ) -> tuple[bytes, int, list[str]]:
+    """在内存中编辑 DOCX；返回 (新字节, 替换次数, 警告)。"""
     try:
         import docx
     except ImportError as exc:  # pragma: no cover - 依赖缺失时给出可操作提示
@@ -252,6 +263,7 @@ def _docx_edit(
 
 
 def _docx_paragraphs(document: Any) -> Any:
+    """遍历正文、表格（含嵌套）、页眉页脚中的全部段落。"""
     yield from document.paragraphs
     for table in document.tables:
         yield from _docx_table_paragraphs(table)
@@ -261,6 +273,7 @@ def _docx_paragraphs(document: Any) -> Any:
 
 
 def _docx_table_paragraphs(table: Any) -> Any:
+    """递归遍历表格单元格（含嵌套表格）内的段落。"""
     for row in table.rows:
         for cell in row.cells:
             yield from cell.paragraphs
@@ -269,6 +282,7 @@ def _docx_table_paragraphs(table: Any) -> Any:
 
 
 def _set_docx_section_text(document: Any, kind: str, text: str) -> None:
+    """把首页页眉/页脚覆盖为 `text`；多余段落清空，没有段落则新建。"""
     if not document.sections:
         raise DocumentError("文档没有分节，无法设置页眉/页脚")
     section = document.sections[0]
@@ -290,6 +304,7 @@ def _set_docx_section_text(document: Any, kind: str, text: str) -> None:
 def _xlsx_edit(
     data: bytes, operations: list[DocumentEditOperation]
 ) -> tuple[bytes, int, list[str]]:
+    """在内存中设置单元格值/公式；替换数恒为 0（xlsx 无文本替换概念）。"""
     try:
         from openpyxl import load_workbook
     except ImportError as exc:  # pragma: no cover
@@ -329,6 +344,7 @@ def _xlsx_edit(
 
 
 def _coerce_value(value: str) -> Any:
+    """把单元格文本转成 bool/int/float，失败则保留字符串。"""
     text = str(value)
     lowered = text.strip().lower()
     if lowered in {"true", "false"}:
@@ -349,6 +365,7 @@ def _coerce_value(value: str) -> Any:
 def _pptx_edit(
     data: bytes, operations: list[DocumentEditOperation]
 ) -> tuple[bytes, int, list[str]]:
+    """在内存中编辑 PPTX（文本替换/新增文本框）；返回 (新字节, 替换次数, 警告)。"""
     try:
         from pptx import Presentation
         from pptx.util import Inches
@@ -390,6 +407,7 @@ def _pptx_edit(
 
 
 def _pptx_paragraphs(presentation: Any) -> Any:
+    """遍历所有幻灯片形状的文本框与表格单元格段落。"""
     for slide in presentation.slides:
         for shape in slide.shapes:
             if getattr(shape, "has_text_frame", False):

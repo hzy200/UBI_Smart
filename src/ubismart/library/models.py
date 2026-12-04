@@ -55,6 +55,12 @@ class LibraryNotFound(LibraryError):
 
 @dataclass(slots=True)
 class Chunk:
+    """检索单元：一段正文 + 源坐标。
+
+    `anchor` 指回原文（PDF 页码、XLSX 的 sheet/行范围等），`heading` 是切块
+    时的标题链，`ordinal` 是条目内顺序。序列化后写入 `chunks.jsonl`。
+    """
+
     chunk_id: str
     text: str
     anchor: str = ""
@@ -63,6 +69,7 @@ class Chunk:
     ordinal: int = 0
 
     def to_dict(self) -> dict[str, Any]:
+        """转成可 JSON 序列化的 dict，字段与 `chunks.jsonl` 行格式一致。"""
         return {
             "chunk_id": self.chunk_id,
             "text": self.text,
@@ -75,6 +82,13 @@ class Chunk:
 
 @dataclass(slots=True)
 class LibraryItem:
+    """条目元数据快照，对应 `catalog.json` 中的一条记录。
+
+    `name` 只保留文件名 basename，路径不进 catalog；`sha256` 用于同用户去重；
+    `status` 取值见模块级 `STATUS_*` 常量。真正的持久化以 dict 形式进行，
+    本类主要供类型化构造与测试使用。
+    """
+
     item_id: str
     name: str
     suffix: str
@@ -91,6 +105,7 @@ class LibraryItem:
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        """转成 dict；`warnings` 复制一份，避免调用方改动内部列表。"""
         return {
             "item_id": self.item_id,
             "name": self.name,

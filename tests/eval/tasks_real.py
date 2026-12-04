@@ -27,10 +27,12 @@ from harness import (
     EvalTask,
 )
 
+# 模块名 → 标准库源码；导入时读一次并缓存，避免同一进程内重复读盘。
 _SOURCE_CACHE: dict[str, str] = {}
 
 
 def _source(module: str) -> str:
+    """读取并缓存标准库模块源码；不足 10KB 视为「不像真实代码」直接报错。"""
     if module not in _SOURCE_CACHE:
         imported = importlib.import_module(module)
         path = inspect.getsourcefile(imported)
@@ -46,6 +48,7 @@ def _source(module: str) -> str:
 
 
 def _prompt(text: str) -> str:
+    """在任务描述后追加统一约束：跑通自带测试、别改测试、改动落源码。"""
     return (
         f"项目就在当前工作目录。{text}\n"
         "请让项目自带的测试全部通过。测试文件不要改"
@@ -64,6 +67,11 @@ def _regression_task(
     hidden_tests: dict[str, str],
     category: str = REAL_CODE,
 ) -> EvalTask:
+    """构造单点回归任务：把标准库原文的 `old` 替换成 `new` 注入一处回归。
+
+    要求 `old` 在原文中恰好出现一次；标准库版本变化导致锚点不唯一时显式报错，
+    而不是静默生成一个无效任务。参考解就是未修改的原文。
+    """
     original = _source(module)
     count = original.count(old)
     if count != 1:
@@ -86,6 +94,7 @@ def _regression_task(
 
 
 def _blind_prompt(text: str) -> str:
+    """盲测提示：只给症状，明确说明没有现成测试、需自行定位与验证。"""
     return (
         f"项目就在当前工作目录。{text}\n"
         "项目里没有现成测试；请根据症状定位并修复，改动落在源码上。"
@@ -101,6 +110,7 @@ def _blind_task(
     new: str,
     hidden_tests: dict[str, str],
 ) -> EvalTask:
+    """构造盲测任务：不提供可见测试（`tests={}`），仅用隐藏测试判定。"""
     original = _source(module)
     count = original.count(old)
     if count != 1:
@@ -132,6 +142,11 @@ def _multi_regression_task(
     tests: dict[str, str],
     hidden_tests: dict[str, str],
 ) -> EvalTask:
+    """构造多点回归任务：依次注入多处 `(old, new)`，每个锚点都必须唯一。
+
+    在已注入前一处的种子上继续替换，因此各锚点不能互相重叠；任一锚点重复出现
+    就显式报错。参考解是未修改的原文。
+    """
     original = _source(module)
     seed = original
     for old, new in replacements:
@@ -156,6 +171,7 @@ def _multi_regression_task(
     )
 
 
+# 5 个真实标准库模块的单点回归任务；参考解为未修改的原文。
 TASKS_REAL: list[EvalTask] = [
     _regression_task(
         task_id="real/configparser/interpolation",

@@ -116,6 +116,10 @@ field_groups:
         type: "str | None"
       - name: workflow
         type: "str | None"
+      - name: scenario
+        type: "str | None"
+      - name: scenario_source
+        type: "str | None"
       - name: task_id
         type: "str | None"
       - name: role

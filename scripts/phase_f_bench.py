@@ -50,6 +50,7 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _stats(values: list[float]) -> dict:
+    """把秒级样本汇总为 count/mean/p50/p95（毫秒）；空样本只返回 count。"""
     if not values:
         return {"count": 0}
     ordered = sorted(values)
@@ -65,10 +66,14 @@ def _stats(values: list[float]) -> dict:
 
 
 class _FakeBackend:
+    """零成本执行后端替身，用于隔离 ExecutionService 代理自身开销。"""
+
     def capabilities(self) -> dict:
+        """返回空能力表，模拟零能力后端。"""
         return {}
 
     def run(self, command: str, **kwargs) -> Any:
+        """返回固定成功结果，不真正执行命令。"""
         return SimpleNamespace(
             command=command,
             exit_code=0,
@@ -81,6 +86,7 @@ class _FakeBackend:
 
 
 def measure_execution_proxy(workdir: Path, rounds: int = 400) -> dict:
+    """对比 backend 直调与经 ExecutionService 代理的往返耗时。"""
     workspace = workdir / "ws"
     workspace.mkdir(parents=True, exist_ok=True)
     backend = _FakeBackend()
@@ -113,10 +119,12 @@ def measure_execution_proxy(workdir: Path, rounds: int = 400) -> dict:
 
 
 def _db_bytes_sqlite(path: Path) -> int:
+    """SQLite 库文件字节数；文件不存在返回 0。"""
     return path.stat().st_size if path.is_file() else 0
 
 
 def _db_bytes_mysql(url: str) -> int:
+    """从 information_schema 汇总 MySQL 库的数据+索引体积。"""
     from sqlalchemy import create_engine
 
     database = make_url(url).database
@@ -139,6 +147,7 @@ def _db_bytes_mysql(url: str) -> int:
 def measure_control_store(
     url: str, *, mysql: bool = False, rounds: int = 60
 ) -> dict:
+    """测控制面会话写入与审计索引耗时，并记录库体积。"""
     store = ControlStore(url)
     sessions = [
         {"thread_id": f"bench-{index}", "title": "bench"}
@@ -182,9 +191,12 @@ def measure_control_store(
 
 
 class _FakeA3Handler(BaseHTTPRequestHandler):
+    """假 A3：提供 meta/healthz 并回放 4 帧 SSE，用于测 A2 代理首事件延迟。"""
+
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:  # noqa: N802
+        """响应 /v1/meta 与 /healthz，其余路径 404。"""
         if self.path == "/v1/meta":
             self._json(
                 {
@@ -201,6 +213,7 @@ class _FakeA3Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self) -> None:  # noqa: N802
+        """回放 3 帧 token + 1 帧结束事件的 SSE。"""
         length = int(self.headers.get("content-length") or 0)
         if length:
             self.rfile.read(length)
@@ -230,6 +243,7 @@ class _FakeA3Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def _json(self, payload: dict) -> None:
+        """返回 JSON 响应并写入正文。"""
         body = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -238,10 +252,12 @@ class _FakeA3Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, *args) -> None:
+        """静默访问日志，避免压测输出刷屏。"""
         return
 
 
 def _load_smoke():
+    """按文件路径加载 phase_d_smoke，复用其进程/端口辅助函数。"""
     path = ROOT / "scripts" / "phase_d_smoke.py"
     spec = importlib.util.spec_from_file_location("phase_d_smoke_bench", path)
     assert spec and spec.loader
@@ -251,6 +267,7 @@ def _load_smoke():
 
 
 def _run_sse_once(base: str, token: str, thread_id: str) -> float:
+    """发一次 /api/run，返回首个 `data:` 帧的到达耗时（秒）。"""
     body = json.dumps({"prompt": "bench", "thread_id": thread_id}).encode()
     request = urllib.request.Request(
         base + "/api/run",
@@ -278,6 +295,7 @@ def _run_sse_once(base: str, token: str, thread_id: str) -> float:
 
 
 def measure_sse_proxy(workdir: Path, rounds: int = 20) -> dict:
+    """启动 A2 + 假 A3，测 A2 代理 SSE 的首事件延迟与 A2 启动耗时。"""
     smoke = _load_smoke()
     fake = ThreadingHTTPServer(("127.0.0.1", 0), _FakeA3Handler)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
@@ -344,12 +362,14 @@ def measure_sse_proxy(workdir: Path, rounds: int = 20) -> dict:
 
 
 def _timed(fn) -> float:
+    """执行一次无参回调并返回耗时（秒）。"""
     started = time.perf_counter()
     fn()
     return time.perf_counter() - started
 
 
 def _safe_measure(fn, *args, **kwargs) -> dict:
+    """执行单个测量段；异常转成 error 字典，不中断其余基线。"""
     try:
         return fn(*args, **kwargs)
     except Exception as exc:  # noqa: BLE001 - 单段失败不影响其余基线
@@ -360,6 +380,7 @@ class _BrokerThread:
     """在后台事件循环里跑 A2L TCP server（自包含，不依赖测试代码）。"""
 
     def __init__(self, ops, journal) -> None:
+        """保存 ops/journal，创建后台事件循环与线程。"""
         self.ops = ops
         self.journal = journal
         self.loop = asyncio.new_event_loop()
@@ -372,15 +393,18 @@ class _BrokerThread:
         )
 
     def _run(self) -> None:
+        """后台线程入口：启动 TCP server 后常驻事件循环。"""
         asyncio.set_event_loop(self.loop)
         self.loop.run_until_complete(self._start())
         self.loop.run_forever()
 
     async def _start(self) -> None:
+        """启动 A2L TCP server 并登记就绪事件。"""
         from ubismart.host_broker.server import HostBrokerServer
         from ubismart.host_broker.transport import start_tcp_server
 
         async def handler(transport) -> None:
+            """为每个连接创建 HostBrokerServer 并运行至结束。"""
             server = HostBrokerServer(
                 transport,
                 broker_id="b-bench",
@@ -398,12 +422,15 @@ class _BrokerThread:
         self._ready.set()
 
     def start(self) -> None:
+        """启动后台线程并等待 server 就绪，超时抛异常。"""
         self._thread.start()
         if not self._ready.wait(5):
             raise RuntimeError("A2L bench server 未就绪")
 
     def stop(self) -> None:
+        """关闭活动连接与 server，停止事件循环并回收线程。"""
         async def _stop() -> None:
+            """关闭所有活动 server 与监听 socket。"""
             for server in list(self._active):
                 await server.shutdown()
             if self._server is not None:
@@ -475,6 +502,7 @@ def measure_host_rpc(workdir: Path, rounds: int = 100) -> dict:
         )
 
         def stat_call() -> None:
+            """调用一次 host.stat RPC。"""
             caller.call(
                 "host.stat",
                 workspace=workspace,
@@ -483,6 +511,7 @@ def measure_host_rpc(workdir: Path, rounds: int = 100) -> dict:
             )
 
         def read_call() -> None:
+            """调用一次 host.read_text RPC。"""
             caller.call(
                 "host.read_text",
                 workspace=workspace,
@@ -491,9 +520,11 @@ def measure_host_rpc(workdir: Path, rounds: int = 100) -> dict:
             )
 
         def read_tool() -> None:
+            """经 HostFileAccess 读一次小文件。"""
             access.read_text("small.txt", max_bytes=8192)
 
         def read_large() -> None:
+            """经 HostFileAccess 分块读 1 MB 大文件。"""
             access.read_bytes(
                 "large.txt", max_bytes=2 * 1024 * 1024, use_cache=False
             )
@@ -643,6 +674,10 @@ def measure_snapshot_write(rounds: int = 5) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """运行全部测量段并输出 JSON 基线；失败返回 1。
+
+    各段独立容错，单段错误只体现在结果里，不影响其他段。
+    """
     parser = argparse.ArgumentParser(description="Phase F 性能基线")
     parser.add_argument("--mysql-url", default="")
     parser.add_argument("--rounds", type=int, default=400)

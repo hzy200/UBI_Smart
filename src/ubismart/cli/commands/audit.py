@@ -85,6 +85,7 @@ def audit(
     console.print(table)
 
 def _audit_outcome(record) -> str:
+    """把一条审计记录压缩成表格“结果”列的简短文本。"""
     if record.kind == "tool_call":
         if record.decision in ("rejected", "denied"):
             # denied 是人工拒绝，rejected 是策略/路径守卫拒绝，都没执行

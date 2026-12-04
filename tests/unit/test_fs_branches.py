@@ -26,24 +26,30 @@ pytestmark = pytest.mark.regression
 
 
 def _ok(stdout: str = "") -> ExecResult:
+    """构造成功执行结果。"""
     return ExecResult(command="", exit_code=0, stdout=stdout, stderr="", duration_ms=0)
 
 
 def _fail(stderr: str, code: int = 1) -> ExecResult:
+    """构造指定退出码的失败结果。"""
     return ExecResult(command="", exit_code=code, stdout="", stderr=stderr, duration_ms=0)
 
 
 class _FakeSandbox:
+    """假沙箱：把脚本交给 handler 处理并记录调用。"""
     def __init__(self, handler) -> None:
+        """保存处理函数并初始化脚本记录。"""
         self.handler = handler
         self.scripts: list[str] = []
 
     def run(self, script: str, *, cwd: str | None = None, timeout: int | None = None):
+        """记录脚本并交给 handler 返回结果。"""
         self.scripts.append(script)
         return self.handler(script)
 
 
 def _fs(handler, *, cache=None) -> SandboxFs:
+    """构造绕过真实路径解析的 SandboxFs。"""
     fs = SandboxFs(_FakeSandbox(handler), "/ws", cache=cache)  # type: ignore[arg-type]
     fs._real_root = "/ws"
     return fs
@@ -56,6 +62,7 @@ def _stat(
     is_file: bool = True,
     data: str | None = None,
 ) -> str:
+    """生成沙箱 stat 脚本输出，可按需附加内容。"""
     lines = [
         f"EXISTS={'1' if exists else '0'}",
         f"FILE={'1' if is_file else '0'}",
@@ -72,6 +79,7 @@ def _stat(
 
 
 def test_cache_helpers_ignore_outside_paths_and_none_cache() -> None:
+    """无缓存/越界路径的缓存读写安全降级。"""
     fs = SandboxFs(None, "/ws")  # type: ignore[arg-type]
     assert fs.cached_bytes("a") is None
     fs.invalidate("a")
@@ -87,6 +95,7 @@ def test_cache_helpers_ignore_outside_paths_and_none_cache() -> None:
 
 
 def test_read_bytes_returns_cache_and_rejects_oversized_cache() -> None:
+    """命中缓存直接返回；超限抛 TooLarge 且不启动沙箱。"""
     fs = _fs(lambda _s: pytest.fail("不应启动沙箱"), cache={"/ws/a": b"abc"})
     assert fs.read_bytes("/ws/a", max_bytes=10) == b"abc"
     with pytest.raises(SandboxFsTooLarge):
@@ -94,6 +103,7 @@ def test_read_bytes_returns_cache_and_rejects_oversized_cache() -> None:
 
 
 def test_read_bytes_error_branches() -> None:
+    """读取失败/不存在/非普通文件/无内容分别归类。"""
     with pytest.raises(SandboxFsError):
         _fs(lambda _s: _fail("boom")).read_bytes("/ws/x", max_bytes=10)
 
@@ -108,12 +118,14 @@ def test_read_bytes_error_branches() -> None:
 
 
 def test_read_bytes_does_not_cache_a_write_recheck() -> None:
+    """use_cache=False 的复读不写缓存。"""
     fs = _fs(lambda _s: _ok(_stat(data=base64.b64encode(b"abc").decode())), cache={})
     assert fs.read_bytes("/ws/x", max_bytes=10, use_cache=False) == b"abc"
     assert "/ws/x" not in fs._cache
 
 
 def test_read_text_rejects_binary_and_invalid_utf8() -> None:
+    """含 NUL 判二进制，坏字节判非 UTF-8。"""
     nul = base64.b64encode(b"a\x00b").decode()
     with pytest.raises(SandboxFsError, match="二进制"):
         _fs(lambda _s: _ok(_stat(data=nul))).read_text("/ws/x", max_bytes=10)
@@ -124,6 +136,7 @@ def test_read_text_rejects_binary_and_invalid_utf8() -> None:
 
 
 def test_read_for_update_branches() -> None:
+    """read_for_update 覆盖缺失/非文件/超限/二进制/编码分支。"""
     missing = _fs(lambda _s: _ok(_stat(exists=False))).read_for_update("/ws/x", max_bytes=10)
     assert missing[2] is None
 
@@ -155,6 +168,7 @@ def test_read_for_update_branches() -> None:
 
 
 def test_write_bytes_classifies_failures() -> None:
+    """写入失败按越界/占用/权限分类。"""
     with pytest.raises(SandboxPathError):
         _fs(lambda _s: _fail("ESCAPED=/etc", 9)).write_bytes("/ws/x", b"x")
     with pytest.raises(SandboxFsError, match="其他进程占用"):
@@ -167,6 +181,7 @@ def _local_write_many(root: str):
     """把 write_many 的内嵌 Python 脚本放到本机解释器里执行（不依赖 WSL）。"""
 
     def handler(script: str) -> ExecResult:
+        """截取内嵌脚本并用本机解释器执行。"""
         body = script.split("<<'__AGENT_WRITE_MANY__'\n", 1)[1]
         body = body.rsplit("\n__AGENT_WRITE_MANY__", 1)[0]
         proc = subprocess.run(
@@ -216,6 +231,7 @@ def test_write_many_rolls_back_replaced_files_when_later_replace_fails(
 
 
 def test_write_many_short_circuits_and_classifies_failures() -> None:
+    """空批短路；失败按越界/占用/批量失败分类。"""
     fs = _fs(lambda _s: _ok())
     assert fs.write_many({}) == 0
 
@@ -233,6 +249,7 @@ def test_write_many_short_circuits_and_classifies_failures() -> None:
 
 
 def test_remove_branches() -> None:
+    """删除覆盖缺失/非文件/越界/失败/成功分支。"""
     missing = _fs(lambda _s: _ok(_stat(exists=False)))
     assert missing.remove("/ws/x") is False
 
@@ -248,6 +265,7 @@ def test_remove_branches() -> None:
 
 
 def test_mkdir_branches() -> None:
+    """建目录覆盖越界/非目录/失败/无真实路径/成功并清缓存。"""
     with pytest.raises(SandboxPathError):
         _fs(lambda _s: _fail("ESCAPED=/etc", 9)).mkdir("/ws/x")
     with pytest.raises(SandboxFsError, match="不是目录"):
@@ -263,6 +281,7 @@ def test_mkdir_branches() -> None:
 
 
 def test_mkdir_exclusive_failure_branches() -> None:
+    """mkdir_exclusive 的越界与失败分支。"""
     with pytest.raises(SandboxPathError):
         _fs(lambda _s: _fail("ESCAPED=/etc", 9)).mkdir_exclusive("/ws/x")
     with pytest.raises(SandboxFsError, match="创建目录失败"):
@@ -270,6 +289,7 @@ def test_mkdir_exclusive_failure_branches() -> None:
 
 
 def test_rmdir_branches() -> None:
+    """删目录覆盖越界/非目录/非空/成功并清缓存。"""
     with pytest.raises(SandboxPathError):
         _fs(lambda _s: _fail("ESCAPED=/etc", 9)).rmdir("/ws/x")
     with pytest.raises(SandboxFsError, match="不是目录"):
@@ -286,6 +306,7 @@ def test_rmdir_branches() -> None:
 
 
 def test_list_dir_branches() -> None:
+    """列目录覆盖各类错误并跳过坏行。"""
     with pytest.raises(SandboxPathError):
         _fs(lambda _s: _fail("ESCAPED=/etc", 9)).list_dir("/ws")
     with pytest.raises(SandboxFsError, match="目录不存在"):
@@ -300,6 +321,7 @@ def test_list_dir_branches() -> None:
 
 
 def test_find_files_branches() -> None:
+    """查找过滤越界相对路径，失败时报错。"""
     assert _fs(lambda _s: _ok()).find_files(["../x", "a/b"]) == []
     with pytest.raises(SandboxFsError, match="查找文件失败"):
         _fs(lambda _s: _fail("boom")).find_files(["AGENTS.md"])
@@ -307,6 +329,7 @@ def test_find_files_branches() -> None:
 
 
 def test_collect_sources_branches() -> None:
+    """收集源码解析标记/JSON/类型/空结果分支。"""
     assert _fs(lambda _s: _ok()).collect_sources(["txt"]) == {}
 
     with pytest.raises(SandboxFsError, match="收集源码失败"):
@@ -327,6 +350,7 @@ def test_collect_sources_branches() -> None:
 
 
 def test_count_files_branches() -> None:
+    """统计文件数覆盖错误与非数字解析。"""
     assert _fs(lambda _s: _ok()).count_files({"bad-name": ["*.py"]}) == {}
 
     with pytest.raises(SandboxFsError, match="目录不存在"):

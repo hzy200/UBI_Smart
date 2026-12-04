@@ -21,6 +21,7 @@ MASTER = base64.b64encode(b"k" * 32).decode("ascii")
 
 
 def _settings(tmp_path: Path) -> Settings:
+    """构造启用账号、关闭匿名访问的测试配置，控制库落在临时目录。"""
     return Settings(
         _env_file=None,
         deepseek_api_key="sk-env",
@@ -38,6 +39,7 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 def test_accounts_require_mysql_by_default(tmp_path) -> None:
+    """启用账号体系但没配 MySQL 时启动即失败，防止把账号落进 SQLite。"""
     settings = _settings(tmp_path).model_copy(
         update={"web_accounts_require_mysql": True}
     )
@@ -46,6 +48,7 @@ def test_accounts_require_mysql_by_default(tmp_path) -> None:
 
 
 def _seed_admin(settings: Settings) -> None:
+    """在控制面库里预置一个 owner 账号，供登录用例使用。"""
     store = ControlStore(settings.control_db_url)
     try:
         UserStore(store.engine, tenant="default").create(
@@ -56,6 +59,7 @@ def _seed_admin(settings: Settings) -> None:
 
 
 def _login(client: TestClient, username: str, password: str) -> str:
+    """登录取 CSRF token，后续非幂等请求都要把它放进请求头。"""
     response = client.post(
         "/api/auth/login",
         json={"username": username, "password": password},
@@ -65,6 +69,7 @@ def _login(client: TestClient, username: str, password: str) -> str:
 
 
 def test_login_admin_flow_and_csrf(tmp_path) -> None:
+    """完整管理员路径：登录->带 CSRF 建用户/配额/密钥->保护最后 owner->登出。"""
     settings = _settings(tmp_path)
     _seed_admin(settings)
     client = TestClient(web_app.create_app(settings))
@@ -134,6 +139,7 @@ def test_login_admin_flow_and_csrf(tmp_path) -> None:
 
 
 def test_login_is_rate_limited_per_ip(tmp_path) -> None:
+    """连续失败登录超过每分钟配额后返回 429，阻断暴力破解。"""
     settings = _settings(tmp_path).model_copy(
         update={"web_login_rate_limit_per_min": 2}
     )
@@ -153,6 +159,7 @@ def test_login_is_rate_limited_per_ip(tmp_path) -> None:
 
 
 def test_non_admin_is_forbidden_and_disable_revokes(tmp_path) -> None:
+    """普通成员访问管理端为 403；被管理员禁用后现有会话立即失效（401）。"""
     settings = _settings(tmp_path)
     _seed_admin(settings)
     admin = TestClient(web_app.create_app(settings))
@@ -177,6 +184,7 @@ def test_non_admin_is_forbidden_and_disable_revokes(tmp_path) -> None:
 
 
 def test_mfa_login_requires_second_factor(tmp_path) -> None:
+    """开启 MFA 后登录先返回 mfa_required，验证 TOTP 才能建立会话。"""
     settings = _settings(tmp_path).model_copy(
         update={"mfa_enabled": True}
     )
@@ -219,6 +227,7 @@ def test_mfa_login_requires_second_factor(tmp_path) -> None:
 
 
 def test_four_eyes_admin_queue_and_decision(tmp_path) -> None:
+    """四眼模式：待审批请求进入管理员队列，另一管理员可批准。"""
     settings = _settings(tmp_path).model_copy(
         update={"approval_four_eyes": True}
     )
@@ -261,6 +270,7 @@ def test_four_eyes_admin_queue_and_decision(tmp_path) -> None:
 
 
 def test_admin_cannot_approve_own_request(tmp_path) -> None:
+    """四眼核心：申请人不得批准自己的请求，返回 409。"""
     settings = _settings(tmp_path).model_copy(
         update={"approval_four_eyes": True}
     )
@@ -291,6 +301,7 @@ def test_admin_cannot_approve_own_request(tmp_path) -> None:
 
 
 def test_admin_mfa_reset_disables_and_revokes(tmp_path) -> None:
+    """管理员重置 MFA 会关闭该用户的二次验证并吊销其现有会话。"""
     from ubismart.control.mfa import MfaStore
 
     settings = _settings(tmp_path).model_copy(
@@ -329,6 +340,7 @@ def test_admin_mfa_reset_disables_and_revokes(tmp_path) -> None:
 
 
 def _seed_roles(settings: Settings) -> None:
+    """预置 owner / auditor / approver 三种角色账号。"""
     store = ControlStore(settings.control_db_url)
     try:
         users = UserStore(store.engine, tenant="default")
@@ -340,6 +352,7 @@ def _seed_roles(settings: Settings) -> None:
 
 
 def test_auditor_is_read_only_across_admin_api(tmp_path) -> None:
+    """审计员只能读（用户/用量/认证事件），写操作 403 且审批队列也不可见。"""
     settings = _settings(tmp_path)
     _seed_roles(settings)
     client = TestClient(web_app.create_app(settings))
@@ -365,6 +378,7 @@ def test_auditor_is_read_only_across_admin_api(tmp_path) -> None:
 
 
 def test_approver_only_handles_approvals(tmp_path) -> None:
+    """审批员只看得到审批相关接口，管理用户等其他端点 403。"""
     settings = _settings(tmp_path)
     _seed_roles(settings)
     client = TestClient(web_app.create_app(settings))
@@ -383,6 +397,7 @@ def test_approver_only_handles_approvals(tmp_path) -> None:
 
 
 def test_admin_grants_workspace_read_acl(tmp_path) -> None:
+    """管理员授予工作区只读 ACL：被授权者可见但不可删；移除后重归不可见。"""
     settings = _settings(tmp_path).model_copy(
         update={
             "workspace_registry": True,
@@ -467,6 +482,7 @@ def test_admin_grants_workspace_read_acl(tmp_path) -> None:
 
 
 def test_admin_sets_user_access_limit(tmp_path) -> None:
+    """管理员可设置/修改用户的最大访问模式（如 read_only -> write_ask）。"""
     settings = _settings(tmp_path)
     _seed_admin(settings)
     client = TestClient(web_app.create_app(settings))
@@ -494,6 +510,7 @@ def test_admin_sets_user_access_limit(tmp_path) -> None:
 
 
 def test_admin_audit_query_and_health(tmp_path) -> None:
+    """审计查询支持过滤/分页（倒序），健康检查汇总 DB 与版本信息。"""
     settings = _settings(tmp_path)
     _seed_admin(settings)
     store = ControlStore(settings.control_db_url)
@@ -553,6 +570,7 @@ def test_admin_audit_query_and_health(tmp_path) -> None:
 
 
 def test_approval_history_and_batch(tmp_path) -> None:
+    """审批历史支持状态/用户过滤；批量决策跳过自己发起的请求。"""
     settings = _settings(tmp_path).model_copy(
         update={"approval_four_eyes": True}
     )
@@ -632,6 +650,7 @@ def test_approval_history_and_batch(tmp_path) -> None:
 
 
 def test_personal_access_token_scopes(tmp_path) -> None:
+    """PAT 按 scope 授权：read 不能写会话；run/audit 各司其职；撤销后立即失效。"""
     settings = _settings(tmp_path)
     _seed_admin(settings)
     app = web_app.create_app(settings)
@@ -704,6 +723,7 @@ def test_personal_access_token_scopes(tmp_path) -> None:
 
 
 def test_admin_reindex_search(tmp_path) -> None:
+    """管理员重建搜索索引端点返回成功与重建数量。"""
     settings = _settings(tmp_path)
     _seed_admin(settings)
     client = TestClient(web_app.create_app(settings))
@@ -718,6 +738,7 @@ def test_admin_reindex_search(tmp_path) -> None:
 
 
 def test_approval_stream_disabled_sends_one_frame(tmp_path) -> None:
+    """未启用审批流时 SSE 只推一帧 enabled=false 就结束，保持连接语义稳定。"""
     settings = _settings(tmp_path)
     _seed_admin(settings)
     client = TestClient(web_app.create_app(settings))

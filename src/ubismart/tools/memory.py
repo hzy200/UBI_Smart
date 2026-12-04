@@ -39,6 +39,8 @@ DEFAULT_SEARCH_LIMIT = 8
 
 
 class MemorySearchInput(BaseModel):
+    """项目记忆检索参数；query 留空返回最早几条。"""
+
     query: str = Field(
         default="",
         description="检索关键词或一句话描述；留空则返回最早的几条记忆",
@@ -53,6 +55,8 @@ class MemorySearchInput(BaseModel):
 
 
 class MemorySaveInput(BaseModel):
+    """记忆写入参数；只应记录跨会话仍成立的稳定约定。"""
+
     fact: str = Field(
         min_length=1,
         max_length=MAX_FACT_CHARS,
@@ -74,6 +78,11 @@ def build_memory_tools(
     allow_write: bool = False,
     read_cache: MutableMapping[str, bytes] | None = None,
 ) -> list[BaseTool]:
+    """构造记忆工具：`memory_search` 恒有；`memory_save` 仅在可写时暴露。
+
+    项目记忆与全局记忆经 `LayeredMemory` 合并；文件位置与 CLI `/remember`
+    一致。疑似密钥的记忆在检索时跳过，写入仍受 `MAX_FACTS` 与单条长度约束。
+    """
     workspace = resolve_workspace(settings, sandbox)
     memory_root = resolve_memory_root(settings, sandbox, workspace)
     fs = SandboxFs(sandbox, memory_root, cache=read_cache)
@@ -91,26 +100,32 @@ def build_memory_tools(
     memory = wrap_memory(LayeredMemory(project, global_memory), settings)
 
     def _search(query: str, limit: int, reason: str) -> str:
+        """按关键词检索记忆；返回命中条数，并提示跳过的不安全条目。"""
         del reason
         facts = memory.search(query, limit)
         skipped = len(memory.last_unsafe)
+        blocked = len(memory.last_injection)
+        notes: list[str] = []
+        if skipped:
+            notes.append(f"{skipped} 条疑似密钥")
+        if blocked:
+            notes.append(f"{blocked} 条疑似提示注入")
+        skip_note = f"（另有 {'、'.join(notes)}已跳过）" if notes else ""
         if not facts:
-            note = (
-                f"（另有 {skipped} 条疑似密钥已跳过）" if skipped else ""
-            )
             return pack(
-                f"当前没有项目记忆。{note}",
+                f"当前没有项目记忆。{skip_note}",
                 CallArtifact(tool=MEMORY_SEARCH, ok=True),
             )
         total = len(memory.load())
         lines = "\n".join(f"- {fact}" for fact in facts)
-        note = f"\n（另有 {skipped} 条疑似密钥已跳过）" if skipped else ""
+        note = f"\n{skip_note}" if skip_note else ""
         return pack(
             f"项目记忆（显示 {len(facts)} / {total} 条）：\n{lines}{note}",
             CallArtifact(tool=MEMORY_SEARCH, ok=True),
         )
 
     def _save(fact: str, reason: str, ttl_days: int | None = None) -> str:
+        """写入一条记忆；失败（如超限）返回可读错误，不抛出。"""
         try:
             facts = memory.add(
                 fact, source="model", ttl_days=ttl_days, reason=reason

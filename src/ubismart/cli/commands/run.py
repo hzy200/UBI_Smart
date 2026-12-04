@@ -26,10 +26,12 @@ from ubismart.llm.prompts import PLAIN_TEXT_FORMAT_NOTE, SYSTEM_PROMPT
 from ubismart.protocol.messages import text_of
 from ubismart.protocol.terminal_text import sanitize_terminal_text
 from ubismart.runtime import submit_steering_command
+from ubismart.scenarios import profile_ids
 from ubismart.session.steering import SteeringCommand
 
 
 def _emit(text: str) -> None:
+    """输出一段模型文本；关闭 rich markup/高亮，避免方括号等被当成样式吞掉。"""
     # markup=False 很关键：模型输出里的 [..] 会被 rich 当成标记吞掉
     console.print(
         sanitize_terminal_text(text),
@@ -40,6 +42,7 @@ def _emit(text: str) -> None:
     )
 
 def _render_plan(steps: list[str], step_idx: int) -> None:
+    """渲染计划列表，用 ✓/▶/· 标出已完成、当前与未开始步骤。"""
     console.print("[dim]计划：[/]")
     for i, step in enumerate(steps):
         if i < step_idx:
@@ -51,6 +54,7 @@ def _render_plan(steps: list[str], step_idx: int) -> None:
         console.print(f"[{style}]  {box} {i + 1}. {escape(step)}[/]")
 
 async def _chat_loop(settings: Settings) -> None:
+    """纯对话循环：只流式调用 LLM，不经过图与工具。"""
     llm = build_llm(settings, streaming=True, task_type="chat")
     history: list[Any] = [
         SystemMessage(content=SYSTEM_PROMPT + "\n\n" + PLAIN_TEXT_FORMAT_NOTE)
@@ -101,6 +105,7 @@ def _make_renderer() -> Callable[[Event], None]:
     ).render
 
 def _is_danger_level(level: str) -> bool:
+    """判断命令等级是否 L3（危险，--yes 也不能自动放行）。"""
     return str(level).strip().startswith("L3")
 
 def _ask_approval(requests: list[ApprovalRequested], *, assume_yes: bool) -> dict[str, bool]:
@@ -167,6 +172,7 @@ async def _run_events(
     assume_yes: bool = False,
     plan_only: bool = False,
 ) -> None:
+    """组装 runtime 并消费一轮运行事件，结束后释放 runtime 资源。"""
     runtime = AgentRuntime(settings, workspace=workspace or None, allow_write=allow_write)
     kind = "SQLite 持久化" if runtime.persistent else "进程内"
     console.print(f"[dim]会话 {thread_id} · 工作区 {runtime.workspace} · checkpoint {kind}[/]\n")
@@ -322,6 +328,31 @@ async def _resume_events(
     finally:
         await runtime.aclose()
 
+def _apply_scenario_overrides(
+    settings: Settings, scenario: str, workflow: str
+) -> Settings:
+    """把 CLI 显式覆盖写进 settings；空串表示沿用配置。"""
+    scenario = str(scenario or "").strip().lower()
+    workflow = str(workflow or "").strip().lower()
+    updates: dict[str, str] = {}
+    if scenario and scenario != "auto":
+        if scenario not in profile_ids():
+            raise ValueError(
+                f"未知场景：{scenario}；可选：{', '.join(profile_ids())}"
+            )
+        updates["scenario_profile"] = scenario
+    elif scenario == "auto":
+        updates["scenario_profile"] = "auto"
+    if workflow:
+        if workflow not in {"auto", "direct", "orchestrated"}:
+            raise ValueError(
+                "未知工作流覆盖："
+                f"{workflow}；可选：auto, direct, orchestrated"
+            )
+        updates["workflow_override"] = workflow
+    return settings.model_copy(update=updates) if updates else settings
+
+
 def run(
     prompt: str = typer.Argument(..., help="交给智能体的自然语言指令"),
     workspace: str = typer.Option(
@@ -343,14 +374,32 @@ def run(
         "--plan-only",
         help="只生成并展示计划，不执行任何工具或写操作",
     ),
+    scenario: str = typer.Option(
+        "",
+        "--scenario",
+        help=(
+            "场景画像：auto 或 general/research/enterprise/legacy/"
+            "industrial/script/testing/network_lab"
+        ),
+    ),
+    workflow: str = typer.Option(
+        "",
+        "--workflow",
+        help="路径覆盖：auto（默认）/ direct / orchestrated",
+    ),
 ) -> None:
     """走 LangGraph 图执行一轮任务。
 
     默认只读；变更类命令（L2/L3）会先停下来请求你确认。
     `--yes` 只跳过 L2，L3 危险命令始终逐条确认。
     `--plan-only` 只预览计划，适合在执行前审查范围与成本。
+    `--scenario` / `--workflow` 只影响路径与提示，不扩大工具权限。
     """
     settings = apply_security_profile(get_settings())
+    try:
+        settings = _apply_scenario_overrides(settings, scenario, workflow)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     if (
         str(settings.security_profile or "").strip().lower()
         in PRODUCTION_PROFILES

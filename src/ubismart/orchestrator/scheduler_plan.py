@@ -20,6 +20,12 @@ from ubismart.orchestrator.contracts import WorkerResult
 
 
 def deps_met(task: dict[str, Any], status: dict[str, str]) -> bool:
+    """依赖是否全部满足。
+
+    依赖为 `success` 即满足；`depends_mode="any"` 时 `partial` 也算满足（合并
+    层语义：补丁已合并、worker 内部验证未过）。其余状态（failed/blocked/
+    cancelled/pending）一律阻塞。
+    """
     for dep in task.get("depends_on") or []:
         value = status.get(str(dep))
         if value == "success":
@@ -55,10 +61,12 @@ def wire_implement_dependents(tasks: list[dict[str, Any]]) -> None:
 
 
 def task_depth(tasks: list[dict[str, Any]], task_id: str) -> int:
+    """任务在依赖图里的深度（无依赖为 1）；带环保护，遇到重复节点返回 0。"""
     by_id = {str(task["id"]): task for task in tasks}
     seen: set[str] = set()
 
     def walk(node: str) -> int:
+        """递归计算节点深度，重复访问视为 0 以保护环。"""
         if node in seen:
             return 0
         seen.add(node)
@@ -99,6 +107,11 @@ def _retry_read_paths(result: dict[str, Any]) -> list[str]:
 
 
 def retry_context(result: dict[str, Any]) -> dict[str, Any]:
+    """把一次失败结果裁成下一次尝试的重试上下文（断点续跑用）。
+
+    保留摘要/错误/发现/验证结论，以及已读路径、已改文件与上次补丁，避免
+    重试时从零探索；大字段截断到有界长度。
+    """
     return {
         "attempt": int(result.get("attempt", 1)),
         "status": str(result.get("status", "")),

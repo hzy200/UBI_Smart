@@ -8,10 +8,12 @@ from ubismart.session.run_compare import build_runs, compare_runs
 
 
 def _record(kind: str, ts: str, **fields) -> dict:
+    """构造一条带 kind 与时间戳的审计记录。"""
     return {"kind": kind, "ts": ts, **fields}
 
 
 def _records() -> list[dict]:
+    """构造两轮运行（含工具、文件变更与用量）的审计样本。"""
     return [
         _record("run_start", "2026-10-29T10:00:00+00:00", detail="第一问"),
         _record("tool_call", "2026-10-29T10:00:01+00:00", tool="ls", ok=True),
@@ -63,6 +65,7 @@ def _records() -> list[dict]:
 
 
 def test_build_runs_splits_on_run_start_and_end() -> None:
+    """按 run_start/run_end 切分运行，并汇总工具、token 与文件。"""
     runs = build_runs(_records())
     assert [run["index"] for run in runs] == [1, 2]
     first, second = runs
@@ -78,6 +81,7 @@ def test_build_runs_splits_on_run_start_and_end() -> None:
 
 
 def test_build_runs_marks_unfinished_as_interrupted() -> None:
+    """只有开始没有结束的运行标记 interrupted。"""
     runs = build_runs(
         [_record("run_start", "2026-10-29T10:00:00+00:00", detail="x")]
     )
@@ -86,6 +90,7 @@ def test_build_runs_marks_unfinished_as_interrupted() -> None:
 
 
 def test_compare_runs_returns_union_of_files_and_usage() -> None:
+    """对比取两轮文件的并集与各自用量，缺失侧为 None。"""
     data = compare_runs(build_runs(_records()), 1, 2)
     assert data["left"]["index"] == 1
     assert data["right"]["index"] == 2
@@ -98,5 +103,6 @@ def test_compare_runs_returns_union_of_files_and_usage() -> None:
 
 
 def test_compare_runs_rejects_unknown_index() -> None:
+    """对比未知运行序号时抛 KeyError。"""
     with pytest.raises(KeyError):
         compare_runs(build_runs(_records()), 1, 9)

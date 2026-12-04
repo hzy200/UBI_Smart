@@ -23,6 +23,7 @@ from ubismart.host_broker.toolchain import ToolchainRegistry
 
 
 def _ops(tmp_path, *, deny=(), write=True):
+    """构造只读/写 host broker ops，绑定临时工作区根与快照库。"""
     root = tmp_path / "project"
     root.mkdir()
     policy = HostPolicy(
@@ -45,6 +46,7 @@ def _ops(tmp_path, *, deny=(), write=True):
 
 
 def _frame(kind, grant_id="", payload=None, op_id="op-1"):
+    """构造指向测试工作区的 broker 请求帧。"""
     return make_request(
         kind,
         op_id=op_id,
@@ -55,10 +57,12 @@ def _frame(kind, grant_id="", payload=None, op_id="op-1"):
 
 
 def _write_frame(kind, grant_id, payload, op_id="op-1"):
+    """构造写操作请求帧。"""
     return _frame(kind, grant_id, payload, op_id)
 
 
 def test_write_requires_grant_then_creates_snapshot(tmp_path) -> None:
+    """无 grant 写被拒；签发 grant 后写入成功并生成快照，restore 可撤销回原状。"""
     ops, grants, root, snaps = _ops(tmp_path)
 
     with pytest.raises(BrokerOpError) as exc:
@@ -103,6 +107,7 @@ def test_write_requires_grant_then_creates_snapshot(tmp_path) -> None:
 
 
 def test_expected_sha_conflict_is_rejected(tmp_path) -> None:
+    """带 expected_sha256 的写：磁盘内容不一致返回 CONFLICT，且不落盘。"""
     ops, grants, root, _ = _ops(tmp_path)
     (root / "a.txt").write_text("old", encoding="utf-8")
     grant = grants.issue(scope=[str(root)], verbs=["write"])
@@ -128,6 +133,7 @@ def test_expected_sha_conflict_is_rejected(tmp_path) -> None:
 
 
 def test_chunked_upload_commit_and_read_chunk(tmp_path) -> None:
+    """分块上传按 offset 拼接后提交即完整落盘；按区间读回字节与 eof 标记正确。"""
     ops, grants, root, _ = _ops(tmp_path)
     grant = grants.issue(scope=[str(root)], verbs=["write", "read"])
     payload = (b"0123456789" * 1000) + b"tail"
@@ -147,6 +153,7 @@ def test_chunked_upload_commit_and_read_chunk(tmp_path) -> None:
     for index in range(0, len(payload), 256 * 1024):
         chunk = payload[index : index + 256 * 1024]
         async def _chunk(chunk=chunk, offset=offset):
+            """用指定块与偏移发送一次分块写入。"""
             return await ops.handle(
                 _write_frame(
                     "host.write_chunk",
@@ -209,6 +216,7 @@ def test_chunked_upload_commit_and_read_chunk(tmp_path) -> None:
 
 
 def test_write_many_is_atomic_for_snapshots(tmp_path) -> None:
+    """批量提交多个上传时，逐文件落盘且各自带快照 id（整体视为一次原子写）。"""
     ops, grants, root, _ = _ops(tmp_path)
     grant = grants.issue(scope=[str(root)], verbs=["write"])
     uploads = []
@@ -257,6 +265,7 @@ def test_write_many_is_atomic_for_snapshots(tmp_path) -> None:
 
 
 def test_delete_and_mkdir(tmp_path) -> None:
+    """删除返回 deleted 与快照 id；mkdir 能创建多级目录并回显路径。"""
     ops, grants, root, _ = _ops(tmp_path)
     (root / "a.txt").write_text("old", encoding="utf-8")
     grant = grants.issue(scope=[str(root)], verbs=["write"])
@@ -289,6 +298,7 @@ def test_delete_and_mkdir(tmp_path) -> None:
 
 
 def test_zx_and_escape_rejected_for_write(tmp_path) -> None:
+    """绝对禁止根（ZX）内的写返回 DENIED_ZX；`..` 越界写也必须被拒。"""
     ops, grants, root, _ = _ops(tmp_path, deny=[tmp_path / "project"])
     grant = grants.issue(scope=[str(root)], verbs=["write"])
     with pytest.raises(BrokerOpError) as exc:

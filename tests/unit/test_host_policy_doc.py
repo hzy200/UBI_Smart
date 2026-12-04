@@ -23,6 +23,7 @@ from ubismart.host_broker.policy_doc import (
 
 
 def _keypair():
+    """生成 Ed25519 密钥对，返回私钥与 base64 公钥。"""
     private = Ed25519PrivateKey.generate()
     raw = private.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
@@ -32,6 +33,7 @@ def _keypair():
 
 
 def _write_policy(tmp_path, payload, private):
+    """签名 payload 并写入临时策略文件，返回其路径。"""
     envelope = sign_payload(payload, private)
     path = tmp_path / "policy.signed.json"
     path.write_text(
@@ -41,6 +43,7 @@ def _write_policy(tmp_path, payload, private):
 
 
 def test_sign_and_verify_policy(tmp_path) -> None:
+    """合法签名策略可加载并校验字段与 a2l_id。"""
     private, public = _keypair()
     payload = {
         "version": 1,
@@ -67,6 +70,7 @@ def test_sign_and_verify_policy(tmp_path) -> None:
 
 
 def test_tampered_policy_is_rejected(tmp_path) -> None:
+    """篡改 payload 后验签必须失败。"""
     private, public = _keypair()
     path = _write_policy(
         tmp_path, {"version": 1, "allow_write": False}, private
@@ -79,6 +83,7 @@ def test_tampered_policy_is_rejected(tmp_path) -> None:
 
 
 def test_expired_and_wrong_a2l_are_rejected(tmp_path) -> None:
+    """过期策略与 a2l_id 不匹配都被拒绝。"""
     private, public = _keypair()
     expired = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     path = _write_policy(
@@ -98,6 +103,7 @@ def test_expired_and_wrong_a2l_are_rejected(tmp_path) -> None:
 
 
 def test_policy_overrides_cli_flags(tmp_path) -> None:
+    """签名策略中的权限覆盖命令行开关。"""
     private, public = _keypair()
     path = _write_policy(
         tmp_path,
@@ -130,6 +136,7 @@ def test_policy_overrides_cli_flags(tmp_path) -> None:
 
 
 def test_policy_cli_keygen_sign_verify(tmp_path, capsys) -> None:
+    """CLI 完成 keygen、sign、verify 的完整流程。"""
     private_path = tmp_path / "private.pem"
     public_path = tmp_path / "public.pem"
     assert (

@@ -23,10 +23,20 @@ _LOG = logging.getLogger(__name__)
 
 
 class WorkspaceRegistrar(Protocol):
-    async def register(self) -> dict[str, str]: ...
+    """工作区注册接口：返回 workspace_id/handle 等，不包含绝对路径。"""
+
+    async def register(self) -> dict[str, str]:
+        """注册工作区并返回 workspace_id 与 handle 映射。"""
+        ...
 
 
 class TkWorkspaceRegistrar:
+    """本机注册流程：选目录→校验→生成 handle→写入本地映射。
+
+    目录选择在用户侧完成；服务端永远拿不到绝对路径。同一目录重复注册
+    时复用已有 `workspace_id`，保持跨重启稳定。
+    """
+
     def __init__(
         self,
         roots: MutableMapping[str, str],
@@ -36,6 +46,7 @@ class TkWorkspaceRegistrar:
         path_policy: HostPathPolicy | None = None,
         store: WorkspaceRootStore | None = None,
     ) -> None:
+        """保存工作区根目录映射、选择器与路径策略。"""
         self.roots = roots
         self.a2l_id = str(a2l_id)
         self.picker = picker
@@ -43,9 +54,13 @@ class TkWorkspaceRegistrar:
         self.store = store
 
     async def register(self) -> dict[str, str]:
+        """异步入口；目录对话框是阻塞调用，放到线程执行避免卡住事件循环。"""
+
         return await asyncio.to_thread(self._register_sync)
 
     def _register_sync(self) -> dict[str, str]:
+        """同步注册：校验用户所选根，生成/复用 workspace_id 与 root_handle。"""
+
         path = self.picker() if self.picker else self._pick()
         if not path:
             raise BrokerOpError(CANCELLED, "用户取消选择目录")
@@ -81,6 +96,8 @@ class TkWorkspaceRegistrar:
     def _remember(
         self, workspace_id: str, root: str, root_handle: str
     ) -> None:
+        """持久化映射；失败只告警不阻断，本次会话仍可用内存映射。"""
+
         if self.store is None:
             return
         try:
@@ -95,6 +112,8 @@ class TkWorkspaceRegistrar:
             _LOG.warning("A2L 工作区映射保存失败：%s", exc)
 
     def _pick(self) -> str:
+        """优先原生文件夹选择器，不可用时退回 Tk；用户取消返回空串。"""
+
         if os.name == "nt":
             native = _pick_windows_folder()
             if native is not None:
@@ -116,6 +135,7 @@ def _pick_windows_folder() -> str | None:
         return None
 
     class _BrowseInfo(ctypes.Structure):
+        """Win32 BROWSEINFO 结构体。"""
         _fields_ = [
             ("hwndOwner", wintypes.HWND),
             ("pidlRoot", ctypes.c_void_p),
@@ -167,6 +187,7 @@ def _pick_windows_folder() -> str | None:
             )
 
             def _on_event(hwnd, message, _lparam, _data):
+                """目录对话框初始化回调：将其置前并保持置顶。"""
                 if message == 1:  # BFFM_INITIALIZED
                     # 后台进程的 SetForegroundWindow 常被系统拒绝；保持
                     # TOPMOST 直到对话框关闭，确保不会被主窗口挡住。
@@ -207,6 +228,8 @@ def _pick_windows_folder() -> str | None:
 
 
 def _pick_tk_folder() -> str:
+    """Tk 文件夹对话框兜底；headless/失败时返回空串，由调用方按取消处理。"""
+
     try:
         import tkinter as tk
         from tkinter import filedialog

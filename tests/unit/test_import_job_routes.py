@@ -18,10 +18,12 @@ from ubismart.servers.agent_server_routes.workspace_import import (
 
 
 async def _close(_runtime) -> None:
+    """空的运行时关闭回调，供构造 ImportDeps。"""
     return None
 
 
 def _settings(tmp_path, **kwargs) -> Settings:
+    """构造开启工作区注册的 Settings，可附加额外字段。"""
     return Settings(
         _env_file=None,
         workspace_registry=True,
@@ -35,6 +37,7 @@ def _settings(tmp_path, **kwargs) -> Settings:
 def _client(
     settings: Settings, *, workspace: str
 ) -> tuple[TestClient, ImportDeps]:
+    """用给定工作区搭建导入路由应用，返回测试客户端与依赖。"""
     context = AgentContext(
         workspace=workspace, workspace_id="w1", user="alice"
     )
@@ -50,10 +53,12 @@ def _client(
 
 
 def _drop(_deps, _job, coro, **_kwargs) -> None:
+    """替换任务启动：关闭协程而不真正执行，避免后台跑起来。"""
     coro.close()
 
 
 def _job(status: str = "queued") -> dict:
+    """生成带默认字段的导入任务字典。"""
     return {
         "job_id": "j1",
         "status": status,
@@ -66,6 +71,7 @@ def _job(status: str = "queued") -> dict:
 
 
 def test_import_start_status_cancel(tmp_path, monkeypatch) -> None:
+    """导入任务：启动返回 200，重复启动 409，可查状态、可取消且幂等。"""
     monkeypatch.setattr(imports, "validate_source", lambda *a, **k: "/mnt/d/src")
     monkeypatch.setattr(imports, "_spawn_job", _drop)
     client, deps = _client(_settings(tmp_path), workspace="/mnt/d/ws")
@@ -99,6 +105,7 @@ def test_import_start_status_cancel(tmp_path, monkeypatch) -> None:
 
 
 def test_import_routes_registry_off(tmp_path) -> None:
+    """关闭 workspace registry 时，导入/上传相关路由全部不可用（404）。"""
     client, _ = _client(
         Settings(_env_file=None, workspace_registry=False),
         workspace="/mnt/d/ws",
@@ -113,6 +120,7 @@ def test_import_routes_registry_off(tmp_path) -> None:
 
 
 def test_upload_start_status_cancel_and_limits(tmp_path, monkeypatch) -> None:
+    """上传任务：启停查可用，超限返回 413 且不留任务，进行中再传返回 409。"""
     monkeypatch.setattr(imports, "_spawn_job", _drop)
     client, deps = _client(_settings(tmp_path), workspace=str(tmp_path / "ws"))
 

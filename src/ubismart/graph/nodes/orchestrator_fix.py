@@ -17,6 +17,14 @@ from ubismart.protocol.messages import last_human_text
 
 
 def prepare_orchestrator_fix(state: AgentState) -> dict[str, Any]:
+    """为一次有界编排修复轮准备状态。
+
+    读 `verification`（失败摘要/失败测试/问题）、原始用户请求与已用修复轮数；
+    写一个新的 `request`（只修失败项）与 `force_workflow=orchestrated_implement`，
+    同时清空上一轮任务图/调度状态。`worker_results` 被保留供预算与审计使用，
+    并通过 `task_extensions_seen` 阻止旧结果被当作新提议重复消费。
+    本节点不执行工具，真正的 implement 仍由 orchestrator 子图调度。
+    """
     verification = state.get("verification") or {}
     summary = str(verification.get("summary") or "").strip()
     failed_tests = [

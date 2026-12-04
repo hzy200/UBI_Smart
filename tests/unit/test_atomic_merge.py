@@ -15,12 +15,16 @@ pytestmark = pytest.mark.regression
 
 
 class _FakeSandbox:
+    """记录执行过的 git 命令；默认放行，仅让 t2 的补丁应用失败。"""
+
     def __init__(self) -> None:
+        """初始化已执行命令记录。"""
         self.commands: list[str] = []
 
     def run(
         self, command: str, *, cwd: str | None = None, timeout: int | None = None
     ) -> ExecResult:
+        """记录命令；默认放行，仅让 t2 的补丁应用失败。"""
         self.commands.append(command)
         ok = True
         if command.startswith("git apply /") and "patches/t2" in command:
@@ -35,6 +39,7 @@ class _FakeSandbox:
 
 
 def _record(task_id: str, patch: str) -> dict[str, Any]:
+    """构造一条 implement 成功记录，指向工作区内的补丁路径。"""
     return {
         "task_id": task_id,
         "role": "implement",
@@ -86,9 +91,12 @@ def test_failure_only_rolls_back_its_component(monkeypatch) -> None:
 
 
 class _FailSecondThreeWay(_FakeSandbox):
+    """让 t2 的三方校验（非 cached 阶段）失败，用来触发分量回滚。"""
+
     def run(
         self, command: str, *, cwd: str | None = None, timeout: int | None = None
     ) -> ExecResult:
+        """在基类基础上让 t2 的非 cached 三方校验失败，触发分量回滚。"""
         if (
             command.startswith("git apply --3way ")
             and "--cached" not in command
@@ -144,6 +152,7 @@ def test_failure_rolls_back_the_whole_shared_component(monkeypatch) -> None:
 
 
 def test_overlapping_patches_use_three_way_validation(monkeypatch) -> None:
+    """允许重叠时依次跑 `--3way --cached`（校验）与 `--3way`（落地），再 reset 索引。"""
     sandbox = _FakeSandbox()
     monkeypatch.setattr(
         merge_module,
@@ -176,6 +185,7 @@ def test_overlapping_patches_use_three_way_validation(monkeypatch) -> None:
 
 
 def test_overlapping_patches_are_rejected_without_the_flag(monkeypatch) -> None:
+    """未开启 allow_overlap 时检测到文件重叠即拒绝整批，且不执行任何 git apply。"""
     sandbox = _FakeSandbox()
     monkeypatch.setattr(
         merge_module,
@@ -200,6 +210,7 @@ def test_overlapping_patches_are_rejected_without_the_flag(monkeypatch) -> None:
 
 
 def test_all_patches_merge_when_checks_pass(monkeypatch) -> None:
+    """全部校验通过时补丁正常应用到工作区，结果为成功。"""
     sandbox = _FakeSandbox()
     monkeypatch.setattr(
         merge_module,

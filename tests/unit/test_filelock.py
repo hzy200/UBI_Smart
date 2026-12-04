@@ -9,12 +9,14 @@ from ubismart.platform.filelock import FileLock, NullLock, file_lock, lock_path_
 
 
 def test_filelock_serializes_threads(tmp_path) -> None:
+    """持锁线程未释放时，另一线程必须被挡在外面。"""
     lock = FileLock(tmp_path / "state.lock")
     inside = threading.Event()
     release = threading.Event()
     events: list[str] = []
 
     def holder() -> None:
+        """持锁并等待释放信号，记录进出事件。"""
         with lock:
             events.append("holder-in")
             inside.set()
@@ -22,6 +24,7 @@ def test_filelock_serializes_threads(tmp_path) -> None:
             events.append("holder-out")
 
     def waiter() -> None:
+        """等待持锁线程进入后再尝试获取锁。"""
         assert inside.wait(2)
         with lock:
             events.append("waiter-in")
@@ -43,6 +46,7 @@ def test_filelock_serializes_threads(tmp_path) -> None:
 
 
 def test_null_lock_and_path_helpers(tmp_path) -> None:
+    """空锁与 lock_path_for 的路径派生行为（追加 `.lock` 后缀）。"""
     with NullLock():
         pass
     with file_lock(None):
@@ -52,6 +56,7 @@ def test_null_lock_and_path_helpers(tmp_path) -> None:
 
 
 def test_filelock_reports_whether_os_locking_is_available(tmp_path) -> None:
+    """锁文件能正常打开时，不算降级（degraded 为 False）。"""
     lock = FileLock(tmp_path / "state.lock")
     with lock:
         assert lock.degraded is False
@@ -60,7 +65,7 @@ def test_filelock_reports_whether_os_locking_is_available(tmp_path) -> None:
 def test_filelock_marks_degraded_when_the_lock_file_cannot_be_opened(
     tmp_path,
 ) -> None:
-    # 直接拿目录当锁文件：open 会失败，锁退化为线程互斥并标记 degraded。
+    """拿目录当锁文件时 open 失败，锁退化为线程互斥并标记 degraded。"""
     lock = FileLock(tmp_path)
     with lock:
         assert lock.degraded is True

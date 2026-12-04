@@ -8,6 +8,14 @@ from ubismart.execution import ExecutionRequest, ExecutionService
 def assert_execution_contract(
     service: ExecutionService, workspace: str
 ) -> None:
+    """断言任一执行后端都满足同一组契约。
+
+    前置条件：`service` 已绑定到可写的空 `workspace`。依次验证能力声明、
+    写入/读取/列目录/stat/执行的成功路径、失败退出码透传、同一 `op_id`
+    重放返回原 `seq`、路径越界被拒、快照与还原，以及所有操作的执行序号
+    单调且唯一。调用方（WSL / Linux 测试）只需要提供后端实例，后端差异
+    不应体现在这些断言里。
+    """
     caps = service.capabilities()
     assert caps["service"] == "execution"
     assert caps["workspace"] == workspace

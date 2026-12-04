@@ -27,6 +27,8 @@ class VisionError(RuntimeError):
 
 @dataclass(frozen=True)
 class PreparedImage:
+    """预处理后的图片：已纠向、缩放并统一编码，可直接转 content block。"""
+
     data: bytes
     mime: str
     width: int
@@ -40,7 +42,14 @@ def prepare_image(
     max_dimension: int = 2048,
     max_pixels: int = 40_000_000,
 ) -> PreparedImage:
-    """校验、纠正方向、缩放并按需转码；不保留原始字节。"""
+    """校验、纠正方向、缩放并按需转码；不保留原始字节。
+
+    参数：`data` 原始字节；`max_bytes`/`max_pixels` 是硬上限，超限直接抛
+    `VisionError`（防解压炸弹与超大上传）；`max_dimension` 限制最长边。
+
+    返回：统一转码后的 `PreparedImage`（体积可控、方向已纠正）。
+    异常：过大、缺 Pillow、文件损坏/无法解码时抛 `VisionError`。
+    """
     if len(data) > max_bytes:
         raise VisionError(f"图片过大：{len(data)} 字节 > {max_bytes} 字节")
     try:
@@ -88,6 +97,7 @@ def prepare_image(
 
 
 def image_block(mime: str, data: bytes) -> dict[str, Any]:
+    """把图片字节编码成 OpenAI 兼容的 `image_url` content block（data URL）。"""
     encoded = base64.b64encode(data).decode("ascii")
     return {
         "type": "image_url",
@@ -98,6 +108,10 @@ def image_block(mime: str, data: bytes) -> dict[str, Any]:
 def vision_messages(
     question: str, prepared: PreparedImage
 ) -> list[Any]:
+    """组装多模态对话：固定系统提示 + 文本问题 + 图片块。
+
+    问题为空时用通用描述提示，保证始终能产出可用的请求。
+    """
     prompt = (
         question.strip()
         or "请描述这张图片的内容；若有文字、表格或图表，请提取关键信息。"
@@ -118,7 +132,12 @@ def invoke_vision(
     question: str,
     prepared: PreparedImage,
 ) -> str:
-    """同步调用多模态模型；错误统一转成可操作的 `VisionError`。"""
+    """同步调用多模态模型；错误统一转成可操作的 `VisionError`。
+
+    返回：模型回答的纯文本（多块 content 只取文本块拼接）。
+    异常：provider 异常统一包装为 `VisionError`，并把“不支持图片”与其它
+    失败区分开，便于调用方给出针对性提示。
+    """
     try:
         response = llm.invoke(vision_messages(question, prepared))
     except Exception as exc:  # noqa: BLE001 - provider 异常类型不稳定

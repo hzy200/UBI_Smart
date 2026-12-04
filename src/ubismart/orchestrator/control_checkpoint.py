@@ -24,16 +24,29 @@ _SAFE_ID = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 class ControlCheckpointStore:
+    """按 thread 分目录保存轻量控制检查点的 JSON 文件存储。
+
+    `root`/`enabled` 任一缺失都退化为 no-op：调用方无需判空即可安全调用
+    `save`/`load`/`list`，关闭开关时行为与未配置一致。
+    """
+
     def __init__(self, root: str | Path | None, *, enabled: bool = True) -> None:
+        """`enabled` 与 `root` 同时为真才真正落盘，否则全部操作短路。"""
         self.root = Path(root) if root else None
         self.enabled = bool(enabled and self.root)
 
     def _thread_dir(self, thread_id: str) -> Path:
+        """thread 的检查点目录；thread_id 过滤为安全文件名片段。"""
         assert self.root is not None
         safe = _SAFE_ID.sub("_", thread_id or "unknown")[:80]
         return self.root / safe
 
     def save(self, payload: Mapping[str, Any]) -> str:
+        """写入一个检查点，返回其 `checkpoint_id`；禁用或失败时返回空串。
+
+        未提供 `checkpoint_id` 时按 `stage/plan_version/时间戳` 生成；采用
+        临时文件 + `replace` 的原子写，配合文件锁避免并发写撕裂。
+        """
         if not self.enabled or self.root is None:
             return ""
         data = dict(payload)
@@ -64,6 +77,7 @@ class ControlCheckpointStore:
         return checkpoint_id
 
     def load(self, thread_id: str, checkpoint_id: str) -> dict[str, Any] | None:
+        """读取单个检查点；不存在、损坏或禁用时返回 None。"""
         if not self.enabled or self.root is None:
             return None
         target = (
@@ -77,6 +91,7 @@ class ControlCheckpointStore:
         return payload if isinstance(payload, dict) else None
 
     def list(self, thread_id: str) -> list[dict[str, Any]]:
+        """列出该 thread 的全部检查点，按 `created_at` 升序；损坏文件跳过。"""
         if not self.enabled or self.root is None:
             return []
         directory = self._thread_dir(thread_id)

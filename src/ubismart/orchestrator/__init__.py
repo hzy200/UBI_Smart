@@ -1,4 +1,10 @@
-"""Orchestrator：独立子图 + 事件驱动任务图 + 并发 worker + fan-in。"""
+"""Orchestrator：独立子图 + 事件驱动任务图 + 并发 worker + fan-in。
+
+对外只暴露稳定导入路径：任务数据契约、子图节点工厂、worker runner 与
+入口条件边。真正的实现按职责拆分在 `survey/plan/scheduler/fanin/merge/
+routing` 等模块，这里不做二次逻辑，只做再导出，确保 runtime 与旧调用方
+不必跟随内部拆分调整 import。
+"""
 
 from ubismart.orchestrator.contracts import (
     TaskGraph,

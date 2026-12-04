@@ -20,11 +20,13 @@ _MAX_CACHE = 4_096
 
 
 def _key(provider: Any, text: str) -> tuple[str, str]:
+    """进程内缓存的键：provider 模型名 + 文本哈希，避免跨模型误命中。"""
     name = str(getattr(provider, "model", type(provider).__name__))
     return name, hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
 def cosine(left: list[float], right: list[float]) -> float:
+    """余弦相似度；空/长度不等/零向量返回 0，避免除零。"""
     if not left or not right or len(left) != len(right):
         return 0.0
     dot = sum(a * b for a, b in zip(left, right, strict=True))
@@ -88,6 +90,7 @@ def embed_texts(
             return None
         for text, vector in zip(missing, vectors, strict=True):
             if len(_CACHE) >= _MAX_CACHE:
+                # 简单整体清空而非 LRU：知识检索是批次访问，成本可接受。
                 _CACHE.clear()
             _CACHE[_key(provider, text)] = list(vector)
     return [_CACHE[_key(provider, text)] for text in texts]

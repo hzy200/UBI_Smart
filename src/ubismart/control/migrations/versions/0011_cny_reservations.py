@@ -8,6 +8,12 @@ This migration is intentionally idempotent for online databases: 0010 in this
 repository already contains the final schema, while databases created from an
 older 0010 need the incremental changes. Offline (`--sql`) mode only updates
 the schema version because inspection is unavailable.
+
+本迁移把额度货币口径切到人民币，并补齐多实例所需对象：
+- 新增 `control_auth_events` 与 `control_quota_reservations`；
+- `control_usage_events` 补 `user` 列；
+- `control_usage_cursor` 主键补 `user`（旧表重建并保留累计值）；
+- `control_user_quotas` 补 `daily_cost_cny`，旧库按固定汇率 7.2 回填。
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ depends_on = None
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -36,6 +43,7 @@ def _set_version(value: str) -> None:
 
 
 def _create_auth_events() -> None:
+    """为旧库补建 control_auth_events 及其按租户/用户时间索引。"""
     op.create_table(
         "control_auth_events",
         sa.Column("id", sa.String(36), primary_key=True),
@@ -57,6 +65,7 @@ def _create_auth_events() -> None:
 
 
 def _create_reservations() -> None:
+    """为旧库补建 control_quota_reservations 及按用户/天、过期时间索引。"""
     op.create_table(
         "control_quota_reservations",
         sa.Column("id", sa.String(36), primary_key=True),
@@ -115,6 +124,7 @@ def _rebuild_cursor() -> None:
 
 
 def upgrade() -> None:
+    """按现状做增量对齐（在线）或只回写版本号（离线），保证幂等。"""
     if op.get_context().as_sql:
         _set_version("11")
         return
@@ -175,5 +185,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """只回写版本号到 10；不删对象，避免误删配额/认证事实数据。"""
     # 对象是 0010 最终 schema 的一部分；回退只标记版本，避免误删数据。
     _set_version("10")

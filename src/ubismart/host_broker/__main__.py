@@ -2,6 +2,10 @@
 
 随客户端启动，主动外连 A3；不监听端口、不注册系统服务。
 Phase 1 只暴露只读能力；授权通过本地 stdin 确认（生产替换为托盘/面板）。
+
+启动顺序：加载/验签策略 → 初始化设备证明 → 校验工作区根 → 建隔离 →
+抢单实例锁 → 外连 A3 → 运行 server。任一安全相关步骤失败都打印原因并
+以非零退出码结束（fail closed），不会“带病启动”。
 """
 
 from __future__ import annotations
@@ -67,6 +71,11 @@ from ubismart.host_broker.workspace_registry import TkWorkspaceRegistrar
 
 
 def _load_toolchains(items: list[str]) -> ToolchainRegistry:
+    """把多个 `--toolchain-json` 字符串解析成注册表；格式错误直接退出。
+
+    工具链定义决定哪些可执行命令可被 `host.exec` 调用，因此这里对每条都做
+    严格构造，任何非法字段都终止启动而不是跳过。
+    """
     refs: list[ToolchainRef] = []
     for raw in items:
         try:
@@ -101,6 +110,11 @@ def _load_toolchains(items: list[str]) -> ToolchainRegistry:
 def _apply_policy(
     args: argparse.Namespace,
 ) -> PolicyDocument | None:
+    """加载并验签运行策略，把其授权的字段覆盖到命令行参数上。
+
+    策略必须用固定公钥验签并通过 `a2l_id` 绑定与过期检查；验签失败抛
+    `PolicyError`，由调用方拒绝启动——防止服务端静态改策略就生效。
+    """
     if not args.policy_file:
         return None
     source = args.policy_pubkey_file or args.policy_pubkey
@@ -129,6 +143,7 @@ def _apply_policy(
 
 
 def _args(argv: list[str] | None = None) -> argparse.Namespace:
+    """定义并解析 A2L 命令行参数（可就地由签名策略覆盖部分安全项）。"""
     parser = argparse.ArgumentParser(description="UBISmart A2L host broker")
     parser.add_argument("--url", required=True, help="tcp://127.0.0.1:8791")
     parser.add_argument("--workspace-root", required=True)
@@ -236,7 +251,10 @@ def _args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 class _SetupError(RuntimeError):
+    """启动配置/隔离初始化失败：携带进程退出码，便于 `_run` 直接返回。"""
+
     def __init__(self, code: int, message: str = "") -> None:
+        """保存退出码与可选消息。"""
         super().__init__(message)
         self.code = code
 
@@ -286,6 +304,12 @@ def _prepare_identity(
 def _build_workspaces(
     args: argparse.Namespace, path_policy: HostPathPolicy
 ) -> tuple[str, dict[str, str], TkWorkspaceRegistrar]:
+    """校验主工作区根、加载本地映射并构造工作区注册器。
+
+    根路径必须通过 `validate_root`（只接受本地固定 NTFS 等）；本地映射库
+    不可用时降级为内存注册并告警；已失效的映射会被忽略，避免把执行引到
+    不合法/不存在的目录。
+    """
     try:
         root_info = path_policy.validate_root(args.workspace_root)
     except HostPathError as exc:
@@ -336,6 +360,12 @@ def _build_isolation(
     toolchains: Any,
     path_policy: HostPathPolicy,
 ) -> tuple[Any | None, Any | None, IsolationReport]:
+    """按安全档构造 Job Object 与可选 AppContainer，返回 (job, reader, 报告)。
+
+    `user-t1` 只打印“非 T2”警告并返回空隔离（仅 T1）；`lowpriv` 建 Job 并
+    可选降完整性；`appcontainer` 额外为工具链 output_roots 建可写根。隔离
+    初始化失败抛 `_SetupError`，拒绝以降级方式启动。
+    """
     job: JobObject | None = None
     reader: AppContainerRunner | None = None
     report = IsolationReport(security_tier=args.security_tier)
@@ -396,6 +426,12 @@ def _build_isolation(
 
 
 async def _run(args: argparse.Namespace) -> int:
+    """A2L 主流程：准备→抢锁→外连→起 server；返回进程退出码。
+
+    各准备步骤（策略/证明/工作区/隔离/单实例锁/TLS）失败都以非零退出码
+    结束；`finally` 按“journal→reader→生命周期→job”的顺序清理，job 最后
+    关，避免提前杀掉本进程。
+    """
     device_identity, exit_code = _prepare_identity(args)
     if exit_code is not None:
         return exit_code
@@ -585,6 +621,7 @@ async def _run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """进程入口：解析参数后在独立事件循环中跑 A2L，返回退出码。"""
     args = _args(argv)
     return asyncio.run(_run(args))
 

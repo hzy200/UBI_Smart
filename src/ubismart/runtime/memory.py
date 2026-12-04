@@ -22,11 +22,13 @@ class MemoryMixin:
     """`AgentRuntime` 的长期记忆。"""
 
     def _memory_root(self) -> str:
+        """解析项目记忆根目录（可能在仓库外）。"""
         return resolve_memory_root(
             self.settings, self._sandbox, self.workspace
         )
 
     def _global_memory_root(self) -> str:
+        """解析全局记忆根目录；未配置时返回空串。"""
         return resolve_global_memory_root(self.settings, self._sandbox)
 
     def _ensure_memory_bind(self) -> None:
@@ -68,6 +70,7 @@ class MemoryMixin:
     def _audit_memory(
         self, thread_id: str, detail: str, *, source: str = "user"
     ) -> None:
+        """写一条记忆变更审计（来源默认 user）。"""
         self._audit(
             AuditRecord(
                 ts=now_iso(),
@@ -87,6 +90,11 @@ class MemoryMixin:
         ttl_days: int | None = None,
         scope: str = "project",
     ) -> list[str]:
+        """新增事实并写审计，返回更新后的记忆列表。
+
+        参数：`text` 待记内容，`scope` 为 project/global，`reason` 记入审计，
+        `ttl_days` 控制过期。若底层发生了替换，替换项也一并写入审计详情。
+        """
         facts = self.memory.add(
             text,
             source="user",
@@ -106,6 +114,7 @@ class MemoryMixin:
     def forget(
         self, index: int, *, thread_id: str = "", scope: str = "project"
     ) -> list[str]:
+        """删除指定序号的事实并写审计，返回剩余记忆列表。"""
         facts = self.memory.remove(index, scope=scope)
         removed = self.memory.last_removed
         self._audit_memory(
@@ -123,6 +132,7 @@ class MemoryMixin:
         thread_id: str = "",
         scope: str = "project",
     ) -> list[str]:
+        """从备份 id 恢复事实并写审计，返回恢复后的记忆列表。"""
         facts = self.memory.restore(backup_id, scope=scope)
         self._audit_memory(thread_id, f"restore[{scope}]: {backup_id}")
         return facts
@@ -135,6 +145,7 @@ class MemoryMixin:
         thread_id: str = "",
         scope: str = "project",
     ) -> list[str]:
+        """置顶/取消置顶指定事实并写审计，返回更新后的记忆列表。"""
         facts = self.memory.set_pinned(index, pinned, scope=scope)
         self._audit_memory(
             thread_id,
@@ -150,6 +161,7 @@ class MemoryMixin:
         thread_id: str = "",
         scope: str = "project",
     ) -> list[str]:
+        """设置事实优先级（数值越大越靠前）并写审计。"""
         facts = self.memory.set_priority(index, priority, scope=scope)
         self._audit_memory(
             thread_id, f"priority[{scope}] #{index}={priority}"
@@ -159,9 +171,11 @@ class MemoryMixin:
     def clear_memory(
         self, *, thread_id: str = "", scope: str = "project"
     ) -> list[str]:
+        """清空指定作用域的事实并写审计。"""
         facts = self.memory.clear(scope=scope)
         self._audit_memory(thread_id, f"clear[{scope}]")
         return facts
 
     def memories(self, *, scope: str | None = None) -> list[str]:
+        """读取事实列表；`scope` 为 None 时读取全部作用域。"""
         return self.memory.load(scope=scope)

@@ -18,6 +18,16 @@ from ubismart.desktop.wsl import run
 
 @dataclass(frozen=True, slots=True)
 class HardeningReport:
+    """一次 WSL 加固检查的结果。
+
+    Attributes:
+        ok: 是否满足所有硬性要求（`problems` 为空）。
+        problems: 阻断性问题（会阻止启用加固的工作区注册）。
+        warnings: 不阻断、但值得提示的问题。
+        uid: 探测到的用户 uid 字符串。
+        conf: 解析后的 `/etc/wsl.conf`（section → key → value）。
+    """
+
     ok: bool
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -26,6 +36,11 @@ class HardeningReport:
 
 
 def parse_wsl_conf(text: str) -> dict[str, dict[str, str]]:
+    """把 wsl.conf 文本解析成 `{section: {key: value}}`。
+
+    忽略空行与 `#`/`;` 注释；section 名与键统一小写；成对引号会被剥离。
+    无法识别的行直接跳过、不抛异常，好让加固检查尽量容错。
+    """
     data: dict[str, dict[str, str]] = {}
     section = ""
     for raw in str(text or "").splitlines():
@@ -56,6 +71,16 @@ def evaluate(
     *,
     require_no_interop: bool = False,
 ) -> HardeningReport:
+    """根据 uid 与解析后的配置给出加固结论。
+
+    Args:
+        uid: `id -u` 的结果；`"0"` 视为 root 问题。
+        conf: `parse_wsl_conf` 的产物。
+        require_no_interop: 高风险档下，`[interop] enabled=true` 也算问题。
+
+    Returns:
+        `HardeningReport`；是否通过只看 `problems` 是否为空。
+    """
     problems: list[str] = []
     warnings: list[str] = []
     if str(uid).strip() == "0":
@@ -87,6 +112,7 @@ def evaluate(
 
 
 def probe_script() -> str:
+    """返回用标记包裹 uid 与 wsl.conf 的探测脚本，供 `check` 解析。"""
     return (
         'printf "__UID__%s\\n" "$(id -u)"; '
         'printf "__CONF_START__\\n"; '
@@ -97,6 +123,16 @@ def probe_script() -> str:
 def check(
     distro: str, *, require_no_interop: bool = False
 ) -> HardeningReport:
+    """在发行版内执行探测脚本并评估加固。
+
+    Args:
+        distro: 目标发行版名。
+        require_no_interop: 是否要求关闭 interop。
+
+    Returns:
+        `HardeningReport`。命令失败且无输出时返回 `ok=False` 并附错误信息；
+        其余情况都交给 `evaluate` 根据配置内容判定。
+    """
     proc = run(distro, probe_script(), timeout=20)
     text = (proc.stdout or b"").decode("utf-8", errors="replace")
     if proc.returncode != 0 and not text:

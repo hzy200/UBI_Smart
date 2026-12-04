@@ -20,11 +20,15 @@ from ubismart.servers.agent_server_routes.workspace_import import (
 
 
 class _Exec:
+    """执行后端桩：返回预设成败，并记录被调用的 kind（git 等）。"""
+
     def __init__(self, *, ok: bool = True) -> None:
+        """保存预设成败与调用记录。"""
         self.ok = ok
         self.calls: list[str] = []
 
     def host_run(self, command: str, *, kind: str, cwd: str):
+        """记录 kind 并返回预设结果。"""
         self.calls.append(kind)
         return SimpleNamespace(
             ok=self.ok, stdout="ok", stderr="" if self.ok else "failed"
@@ -32,10 +36,12 @@ class _Exec:
 
 
 async def _close(_runtime) -> None:
+    """异步关闭桩，不做任何事。"""
     return None
 
 
 def _settings(tmp_path, **kwargs) -> Settings:
+    """构造启用注册表并指向临时归档目录的配置。"""
     return Settings(
         _env_file=None,
         workspace_registry=True,
@@ -51,6 +57,7 @@ def _client(
     execution=None,
     workspace: str = "/tmp/ws",
 ) -> TestClient:
+    """注册导入路由并返回带固定上下文的测试客户端。"""
     if execution is None:
         execution = _Exec()
     elif execution == "none":
@@ -74,6 +81,7 @@ def _client(
 
 
 def _tarball(path: Path, files: dict[str, bytes]) -> None:
+    """把给定文件写成 tar.gz 归档。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(path, "w:gz") as archive:
         for name, content in files.items():
@@ -83,6 +91,7 @@ def _tarball(path: Path, files: dict[str, bytes]) -> None:
 
 
 def test_registry_off_and_invalid_commit(tmp_path) -> None:
+    """工作区注册表关闭时三个路由都 404；非法 commit 400；无执行后端 503。"""
     off = Settings(_env_file=None, workspace_registry=False)
     client = _client(off)
     assert client.post(
@@ -112,6 +121,7 @@ def test_registry_off_and_invalid_commit(tmp_path) -> None:
 
 
 def test_rollback_success_and_git_failure(tmp_path, monkeypatch) -> None:
+    """回滚成功时统计文件数/字节并附回滚前快照；git 操作失败返回 409。"""
     target = tmp_path / "ws"
     target.mkdir()
     (target / "a.txt").write_text("hi", encoding="utf-8")
@@ -139,6 +149,10 @@ def test_rollback_success_and_git_failure(tmp_path, monkeypatch) -> None:
 
 
 def test_restore_validation_and_success(tmp_path, monkeypatch) -> None:
+    """恢复前做多重校验（越界路径/缺失文件/摘要不符/非法 commit 均 400）。
+
+    合法请求会激活归档并留下恢复前快照；若归档里找不到指定 commit 则 409。
+    """
     settings = _settings(tmp_path)
     archive_root = Path(settings.workspace_archive_root)
     archive = archive_root / "rev.tar.gz"
@@ -163,6 +177,7 @@ def test_restore_validation_and_success(tmp_path, monkeypatch) -> None:
     )
 
     def _activate(staging: str, workspace: str) -> None:
+        """模拟激活：在目标目录写入归档内容。"""
         Path(workspace).mkdir(parents=True, exist_ok=True)
         (Path(workspace) / "new.txt").write_text("new", encoding="utf-8")
 
@@ -206,6 +221,7 @@ def test_restore_validation_and_success(tmp_path, monkeypatch) -> None:
 def test_restore_without_archive_root_and_delete(
     tmp_path, monkeypatch
 ) -> None:
+    """未配置归档根时恢复/删除均 400；配置后删除路由会真正删掉归档文件。"""
     settings = Settings(
         _env_file=None,
         workspace_registry=True,

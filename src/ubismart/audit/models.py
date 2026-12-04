@@ -43,6 +43,13 @@ DECISION_DENIED = "denied"      # W5：人工拒绝
 
 
 class AuditRecord(BaseModel):
+    """一次可追责动作的单条记录。
+
+    字段是各 `kind` 的超集：只填与当前 `kind` 相关的分组，其余保持默认值，
+    落盘时 `exclude_none=True` 会省略空字段。`prev_hash`/`hash` 构成哈希链，
+    改动字段顺序或 `kind` 常量的含义会破坏历史链的可验证性。
+    """
+
     ts: str
     kind: str
     # 哈希链：prev_hash 是上一条记录的 hash；hash 是本条 canonical JSON 的摘要。
@@ -106,6 +113,9 @@ class AuditRecord(BaseModel):
 
     # ---- orchestrator / worker ----
     workflow: str | None = None
+    # run_start 的场景画像（RFC-0013）：id 与来源 user|rule|fallback|invalid。
+    scenario: str | None = None
+    scenario_source: str | None = None
     task_id: str | None = None
     role: str | None = None
     worker_id: str | None = None

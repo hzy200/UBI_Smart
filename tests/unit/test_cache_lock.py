@@ -13,6 +13,7 @@ from ubismart.knowledge.index_cache import IndexCache
 
 
 def test_lock_is_exclusive(tmp_path: Path) -> None:
+    """锁互斥，持锁期间二次获取超时，释放后删除锁文件。"""
     path = tmp_path / "a.lock"
     with CacheLock(path, timeout=0.1):
         with pytest.raises(CacheLockTimeout):
@@ -22,6 +23,7 @@ def test_lock_is_exclusive(tmp_path: Path) -> None:
 
 
 def test_stale_lock_is_reclaimed(tmp_path: Path) -> None:
+    """过期锁被可接管并在退出后清理。"""
     path = tmp_path / "a.lock"
     path.write_text('{"token":"old"}', encoding="utf-8")
     old = time.time() - 120
@@ -36,6 +38,7 @@ def test_stale_lock_is_reclaimed(tmp_path: Path) -> None:
 def test_put_file_returns_false_when_lock_unavailable(
     tmp_path: Path,
 ) -> None:
+    """拿不到锁时 put_file 返回 False 且不写入。"""
     cache = IndexCache(tmp_path / "cache", lock_timeout=0.05)
     cache.files_dir.mkdir(parents=True, exist_ok=True)
 
@@ -50,6 +53,7 @@ def test_put_file_returns_false_when_lock_unavailable(
 
 
 def test_put_file_rechecks_after_acquiring_lock(tmp_path: Path) -> None:
+    """获取锁后重查，已存在条目不覆盖。"""
     cache = IndexCache(tmp_path / "cache")
     assert cache.put_file("digest", {"symbols": ["def a"]})
     # 同一内容重复写：拿到锁后重查，不会覆盖已有条目。

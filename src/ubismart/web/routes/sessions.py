@@ -1,4 +1,10 @@
-"""会话目录路由：列表、创建、模型切换、改名、删除、导出。"""
+"""会话目录路由：列表、创建、导入、模型切换、改名、元数据、删除、导出。
+
+**一个会话永久绑定一个工作区**，这是产品级不变量：创建时写入 workspace_id/
+kind/a2l/root_handle，之后不允许改绑（返回 409）。删除是 tombstone：列表隐藏
+并清掉会话配置，审计与 checkpoint 保留。访问模式受服务端 `allow_write` 与
+管理员上限双重裁剪，请求体不能自行提权。
+"""
 
 from __future__ import annotations
 
@@ -42,6 +48,14 @@ _LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class SessionDeps:
+    """会话路由依赖。
+
+    `agent_client` 非空时列表/导出经 A3；`registry_enabled` 决定按
+    `workspace_id` 绑定工作区还是沿用裸路径；`control_store` 提供跨会话搜索
+    索引，None 表示未启用控制面数据库。`access_limit` 是管理员给账号设置的
+    访问上限。
+    """
+
     tenant: Callable[[AuthUser], WebTenant]
     sweep_expired: Callable[[], Awaitable[None]]
     load_configs: Callable[[AuthUser, WebTenant], None]
@@ -74,6 +88,7 @@ class SessionDeps:
 
 
 def _row(config: Any, tenant: WebTenant, deps: SessionDeps, **extra: Any) -> dict:
+    """把 SessionConfig 整理成前端列表行；`extra` 提供索引侧统计字段。"""
     return {
         "thread_id": config.thread_id,
         "title": config.title or "（未运行）",
@@ -98,6 +113,7 @@ async def _session_rows_via_agent(
     q: str,
     seen: set[str],
 ) -> list[dict[str, Any]]:
+    """经 A3 拉会话列表；本地配置优先覆盖标题/工作区等展示字段。"""
     await asyncio.to_thread(deps.load_configs, user, tenant)
     data = await deps.agent_json(
         user, tenant, None, "GET", "/v1/sessions",
@@ -155,6 +171,7 @@ async def _session_rows_local(
     tenant: WebTenant,
     seen: set[str],
 ) -> list[dict[str, Any]]:
+    """本地模式：从审计目录的 SessionIndex 枚举会话并合并配置。"""
     index = SessionIndex(tenant.settings.resolved_audit_dir)
     rows: list[dict[str, Any]] = []
     for info in index.list(limit=0):
@@ -200,6 +217,7 @@ def _pending_session_rows(
     tenant: WebTenant,
     seen: set[str],
 ) -> list[dict[str, Any]]:
+    """补上“刚创建但索引未收录”的会话，避免被 limit 截掉。"""
     with deps.registry_lock:
         pending = [
             config
@@ -231,6 +249,7 @@ def _filter_session_rows(
     include_archived: bool,
     q: str,
 ) -> list[dict[str, Any]]:
+    """按归档状态与查询词过滤列表行；查询匹配标题/thread/工作区/摘要/标签。"""
     if archived is not None:
         rows = [
             row for row in rows if bool(row.get("archived")) == archived
@@ -252,6 +271,8 @@ def _filter_session_rows(
 
 
 def _register_sessions(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions` 列表端点。"""
+
     @app.get("/api/sessions")
     async def sessions(
         user: UserDep,
@@ -292,6 +313,8 @@ def _register_sessions(app: FastAPI, deps: SessionDeps) -> None:
 
 
 def _register_search_sessions(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions/search` 跨会话搜索端点。"""
+
     @app.get("/api/sessions/search")
     async def search_sessions(
         user: UserDep,
@@ -314,7 +337,12 @@ async def _create_session(
     request: SessionRequest,
     user: AuthUser,
 ) -> dict:
-    """绑定会话的 workspace / 权限 / 模型；这些字段不能由单次 run 改写。"""
+    """绑定会话的 workspace / 权限 / 模型；这些字段不能由单次 run 改写。
+
+    幂等：已存在且 workspace_id 一致时直接返回原配置；已绑定其他工作区则
+    409。访问模式经 `clamp_access_mode` 裁剪到管理员上限，且服务端未开写时
+    拒绝非只读。注册表启用时必须用 `workspace_id`，不接受裸路径。
+    """
     deps.rate_limit(user)
     deps.reject_db_degraded()
     public_thread = check_thread_id(request.thread_id)
@@ -415,14 +443,19 @@ async def _create_session(
 
 
 def _register_create_session(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions` 创建端点。"""
+
     @app.post("/api/sessions")
     async def create_session(
         request: SessionRequest,
         user: UserDep,
     ) -> dict:
+        """创建并永久绑定工作区；重复创建同一 thread 幂等返回。"""
         return await _create_session(deps, request, user)
 
 def _register_import_session(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions/import` 导入端点。"""
+
     @app.post("/api/sessions/import")
     async def import_session(
         request: SessionImportRequest,
@@ -458,6 +491,7 @@ def _register_import_session(app: FastAPI, deps: SessionDeps) -> None:
                 owner=user.name,
             )
         except OSError as exc:
+            # 轨迹没保存成功就撤掉刚建的会话配置，避免留下空壳会话。
             with deps.registry_lock:
                 deps.session_configs.pop((user.name, public_thread), None)
             await asyncio.to_thread(deps.persist_configs, user, tenant)
@@ -502,6 +536,8 @@ def _register_import_session(app: FastAPI, deps: SessionDeps) -> None:
         }
 
 def _register_switch_model(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions/{thread_id}/model` 模型切换端点。"""
+
     @app.post("/api/sessions/{thread_id}/model")
     async def switch_model(
         thread_id: str,
@@ -530,12 +566,15 @@ def _register_switch_model(app: FastAPI, deps: SessionDeps) -> None:
         }
 
 def _register_rename_session(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions/{thread_id}/rename` 改名端点。"""
+
     @app.post("/api/sessions/{thread_id}/rename")
     async def rename_session(
         thread_id: str,
         request: RenameRequest,
         user: UserDep,
     ) -> dict:
+        """改名并同步搜索索引；索引失败不影响改名结果。"""
         deps.reject_db_degraded()
         public_thread = check_thread_id(thread_id)
         await asyncio.to_thread(deps.reject_deleted, user, public_thread)
@@ -567,6 +606,8 @@ def _register_rename_session(app: FastAPI, deps: SessionDeps) -> None:
 def _register_update_session_meta(
     app: FastAPI, deps: SessionDeps
 ) -> None:
+    """注册 `/api/sessions/{thread_id}/meta` 元数据更新端点。"""
+
     @app.post("/api/sessions/{thread_id}/meta")
     async def update_session_meta(
         thread_id: str,
@@ -608,14 +649,21 @@ def _register_update_session_meta(
         }
 
 def _register_delete_session(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions/{thread_id}` 删除端点。"""
+
     @app.delete("/api/sessions/{thread_id}")
     async def delete_session(thread_id: str, user: UserDep) -> dict:
-        """Tombstone 删除：列表隐藏并删除会话配置，审计/checkpoint 保留。"""
+        """Tombstone 删除：列表隐藏并删除会话配置，审计/checkpoint 保留。
+
+        运行中的会话必须先结束；删除只记入 `deleted_sessions` 并持久化，
+        不触碰审计与 checkpoint，之后仍可通过重新创建（幂等）恢复绑定。
+        """
         deps.reject_db_degraded()
         public_thread = check_thread_id(thread_id)
         deps.reject_active(user, public_thread)
         tenant = deps.tenant(user)
         await asyncio.to_thread(deps.load_configs, user, tenant)
+        # tombstone 只是“从列表隐藏”，不动审计/checkpoint，便于审计追溯。
         with deps.registry_lock:
             deps.deleted_sessions.add((user.name, public_thread))
             deps.session_configs.pop((user.name, public_thread), None)
@@ -623,12 +671,16 @@ def _register_delete_session(app: FastAPI, deps: SessionDeps) -> None:
         return {"ok": True, "thread_id": public_thread}
 
 def _register_export_session(app: FastAPI, deps: SessionDeps) -> None:
+    """注册 `/api/sessions/{thread_id}/export` 导出端点。"""
+
     @app.get("/api/sessions/{thread_id}/export")
     async def export_session(
         thread_id: str,
         user: UserDep,
-        format: Literal["markdown", "json"] = "markdown",
+        # 对外查询参数名 format，改名会破坏 /api 契约。
+        format: Literal["markdown", "json"] = "markdown",  # noqa: A002
     ) -> dict:
+        """导出会话为 Markdown 或 JSON；JSON 附带完整 UI 轨迹。"""
         public_thread = check_thread_id(thread_id)
         await asyncio.to_thread(deps.reject_deleted, user, public_thread)
         tenant = deps.tenant(user)
@@ -711,6 +763,7 @@ def _register_export_session(app: FastAPI, deps: SessionDeps) -> None:
 
 
 def register_session_routes(app: FastAPI, deps: SessionDeps) -> None:
+    """注册全部会话目录路由。"""
     _register_sessions(app, deps)
     _register_search_sessions(app, deps)
     _register_create_session(app, deps)

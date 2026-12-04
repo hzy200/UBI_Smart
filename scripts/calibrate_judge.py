@@ -29,6 +29,7 @@ from ubismart.knowledge.judge_calibration import (  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
+    """构造 CLI 参数解析器（输入源、导出模板、``--llm`` 等）。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", default="", help="标注 JSONL")
     parser.add_argument(
@@ -52,6 +53,11 @@ def _parser() -> argparse.ArgumentParser:
 async def _score_rows(
     rows: list[dict], *, use_llm: bool
 ) -> list[dict]:
+    """给每行标注打分，返回 ``[{score, label}]``。
+
+    ``use_llm`` 为假时只跑确定性 judge（无网络）；为真时并发调用模型
+    judge（需 API Key）。返回顺序与输入行一一对应，供阈值校准配对。
+    """
     settings = get_settings()
     pass_score = int(settings.document_judge_pass_score)
     if not use_llm:
@@ -88,6 +94,7 @@ async def _score_rows(
 
 
 def _load_dataset(dataset: str) -> list[dict]:
+    """加载内置数据集；未知名称返回空列表（由调用方决定是否报错）。"""
     if dataset == "seed":
         from judge_dataset import JUDGE_CASES
 
@@ -96,6 +103,10 @@ def _load_dataset(dataset: str) -> list[dict]:
 
 
 def main() -> int:
+    """CLI 入口：导出模板、或加载标注并校准阈值后打印/落盘。
+
+    缺少输入源时返回 2；成功返回 0。
+    """
     args = _parser().parse_args()
     if args.write_template:
         from judge_dataset import write_jsonl

@@ -20,14 +20,17 @@ from ubismart.tools.documents.tool import cleanup_document_cache
 
 
 def _settings() -> Settings:
+    """构造忽略 .env 的默认 Settings。"""
     return Settings(_env_file=None)
 
 
 def _tool(root: Path):
+    """构造 document_read 工具（build_document_tools 的第一个）。"""
     return build_document_tools(_settings(), root=str(root))[0]
 
 
 def _invoke(tool, **kwargs) -> tuple[str, dict]:
+    """调用工具并拆包，返回 (文本, artifact) 且断言 artifact 存在。"""
     raw = tool.invoke(kwargs)
     text, artifact = unpack(raw)
     assert artifact is not None
@@ -35,6 +38,7 @@ def _invoke(tool, **kwargs) -> tuple[str, dict]:
 
 
 def test_markdown_returns_heading_anchors(tmp_path: Path) -> None:
+    """Markdown 按标题层级输出 heading 锚点，供下游引用与切片定位。"""
     (tmp_path / "a.md").write_text("# 标题\n\n正文\n\n## 小节\n\n内容", encoding="utf-8")
     text, artifact = _invoke(
         _tool(tmp_path), path="a.md", reason="test", mode="auto"
@@ -46,6 +50,7 @@ def test_markdown_returns_heading_anchors(tmp_path: Path) -> None:
 
 
 def test_docx_paragraphs_and_tables(tmp_path: Path) -> None:
+    """docx 段落与表格分别带 paragraph/table 锚点，表格渲染成「A | B」文本。"""
     from docx import Document
 
     document = Document()
@@ -69,6 +74,7 @@ def test_docx_paragraphs_and_tables(tmp_path: Path) -> None:
 
 
 def test_docx_headers_footers_and_notes(tmp_path: Path) -> None:
+    """页眉/页脚/批注/脚注都被解析为对应 kind，文本一并进入输出。"""
     import io
     import zipfile
 
@@ -113,6 +119,7 @@ def test_docx_headers_footers_and_notes(tmp_path: Path) -> None:
 
 
 def test_xlsx_sheet_anchor(tmp_path: Path) -> None:
+    """xlsx 的表格模式带 sheet=<名>! 锚点，并正确渲染单元格。"""
     from openpyxl import Workbook
 
     workbook = Workbook()
@@ -134,6 +141,7 @@ def test_xlsx_sheet_anchor(tmp_path: Path) -> None:
 
 
 def test_pptx_slide_and_notes(tmp_path: Path) -> None:
+    """outline 模式按页输出 slide 锚点，标题文本出现在结果中。"""
     from pptx import Presentation
 
     presentation = Presentation()
@@ -152,6 +160,7 @@ def test_pptx_slide_and_notes(tmp_path: Path) -> None:
 
 
 def test_pdf_page_anchor(tmp_path: Path) -> None:
+    """PDF 文本层按页输出 page 锚点，提取到的文字可检索。"""
     from reportlab.pdfgen import canvas
 
     path = tmp_path / "a.pdf"
@@ -169,6 +178,7 @@ def test_pdf_page_anchor(tmp_path: Path) -> None:
 
 
 def test_docx_and_pptx_embedded_images(tmp_path: Path) -> None:
+    """include_images 时把内嵌图片导出为文件，并在文本里给出 image_inspect 提示。"""
     from docx import Document
     from docx.shared import Inches
     from PIL import Image
@@ -210,6 +220,7 @@ def test_docx_and_pptx_embedded_images(tmp_path: Path) -> None:
 
 
 def test_pdf_metadata_and_text_layer_quality(tmp_path: Path) -> None:
+    """PDF 元数据（标题/作者）被读出，且逐页字符数反映文本层质量、无需 OCR。"""
     from reportlab.pdfgen import canvas
 
     path = tmp_path / "meta.pdf"
@@ -231,6 +242,7 @@ def test_pdf_metadata_and_text_layer_quality(tmp_path: Path) -> None:
 
 
 def test_scanned_pdf_is_skipped_by_default_text_only_mode(tmp_path: Path) -> None:
+    """无文本层的页面被识别为扫描页并提示 needs_ocr，默认只处理文本型。"""
     from reportlab.pdfgen import canvas
 
     path = tmp_path / "scan.pdf"
@@ -244,6 +256,7 @@ def test_scanned_pdf_is_skipped_by_default_text_only_mode(tmp_path: Path) -> Non
 
 
 def test_pdf_tables_are_extracted_from_text_layer(tmp_path: Path) -> None:
+    """带表线的 PDF 表格被识别为 table block，锚点为 page=1/table=1，单元格内容保留。"""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
@@ -268,30 +281,38 @@ def test_pdf_tables_are_extracted_from_text_layer(tmp_path: Path) -> None:
 
 
 class _FakeCacheFs:
+    """记录删除路径的假缓存文件系统。"""
     def __init__(self) -> None:
+        """初始化删除记录。"""
         self.removed: list[str] = []
 
     def lexical(self, path: str) -> str:
+        """返回原样路径。"""
         return path
 
     def list_dir(self, path: str, *, max_depth: int = 1, limit: int = 200):
+        """按目录返回预置条目列表。"""
         if path.endswith(".agent/documents"):
             return [("d", "old"), ("d", "new")]
         return [("f", "extract.json")]
 
     def stat(self, path: str):
+        """返回带大小的 stat，新路径 mtime 更大。"""
         class _Info:
+            """带 size/mtime 的最小 stat 结构。"""
             size = 10
             mtime = 1.0 if "old" in path else 9_999_999_999.0
 
         return _Info()
 
     def remove(self, path: str) -> bool:
+        """记录删除路径并返回成功。"""
         self.removed.append(path)
         return True
 
 
 def test_document_cache_capacity_cleanup_removes_oldest() -> None:
+    """缓存超容量时按最旧优先清理（max_bytes 触发），返回删除数量。"""
     fs = _FakeCacheFs()
     removed = cleanup_document_cache(fs, max_bytes=10, ttl_days=0)
     assert removed == 1
@@ -299,6 +320,7 @@ def test_document_cache_capacity_cleanup_removes_oldest() -> None:
 
 
 def test_document_cache_ttl_cleanup() -> None:
+    """过期缓存（ttl_days 内未访问）会被清理。"""
     fs = _FakeCacheFs()
     removed = cleanup_document_cache(fs, max_bytes=0, ttl_days=1)
     assert removed >= 1
@@ -306,6 +328,7 @@ def test_document_cache_ttl_cleanup() -> None:
 
 
 def test_pdf_attachments_are_extracted_and_parsed(tmp_path: Path) -> None:
+    """PDF 附件被解包并逐级解析：纯文本与嵌套 docx 的正文都进入结果。"""
     import io
 
     from docx import Document
@@ -353,6 +376,7 @@ def test_pdf_attachments_are_extracted_and_parsed(tmp_path: Path) -> None:
 
 
 def test_pptx_layout_svg_contains_text_and_image(tmp_path: Path) -> None:
+    """开启版式渲染时生成 SVG，既含标题文字也含图片引用节点。"""
     from PIL import Image
     from pptx import Presentation
     from pptx.util import Inches
@@ -378,6 +402,7 @@ def test_pptx_layout_svg_contains_text_and_image(tmp_path: Path) -> None:
 
 
 def test_pdf_page_image_renders_png(tmp_path: Path) -> None:
+    """pdf_page_image 把指定页渲染成 PNG，落盘在 .agent/documents 下且带 PNG 头。"""
     from reportlab.pdfgen import canvas
 
     path = tmp_path / "a.pdf"
@@ -402,6 +427,7 @@ def test_pdf_page_image_renders_png(tmp_path: Path) -> None:
 
 
 def test_legacy_formats_are_rejected_with_actionable_hint(tmp_path: Path) -> None:
+    """旧版 .doc 等格式被拒，异常与工具结果都给出「改用 docx/pptx」的可操作提示。"""
     path = tmp_path / "a.doc"
     path.write_bytes(b"\xd0\xcf\x11\xe0legacy")
     with pytest.raises(UnsupportedFormat) as exc:
@@ -415,6 +441,7 @@ def test_legacy_formats_are_rejected_with_actionable_hint(tmp_path: Path) -> Non
 
 
 def test_disk_cache_is_written_and_reused(tmp_path: Path) -> None:
+    """解析结果落到 .agent/documents/<sha>/extract.json，二次读取命中缓存。"""
     content = "# 缓存测试\n\n唯一内容 cache-42\n"
     (tmp_path / "cache.md").write_text(content, encoding="utf-8")
     tool = _tool(tmp_path)
@@ -435,6 +462,7 @@ def test_disk_cache_is_written_and_reused(tmp_path: Path) -> None:
 
 
 def test_zip_bomb_is_rejected(tmp_path: Path) -> None:
+    """高压缩比的 zip 炸弹在解压前被拒（压缩比/体积超限）。"""
     import zipfile
 
     path = tmp_path / "bomb.docx"
@@ -447,6 +475,7 @@ def test_zip_bomb_is_rejected(tmp_path: Path) -> None:
 
 
 def test_macro_and_ole_files_are_rejected(tmp_path: Path) -> None:
+    """启用宏的 docm 与旧版 OLE(xls) 都被拒绝，避免触发宏或解析器漏洞。"""
     macro = tmp_path / "macro.docm"
     macro.write_bytes(b"PK\x03\x04macro")
     with pytest.raises(UnsupportedFormat):
@@ -458,6 +487,7 @@ def test_macro_and_ole_files_are_rejected(tmp_path: Path) -> None:
 
 
 def test_pdf_javascript_is_not_executed(tmp_path: Path) -> None:
+    """PDF 内嵌 JS 不会被解析器执行；空白页仍按扫描页处理。"""
     from pypdf import PdfWriter
 
     path = tmp_path / "js.pdf"
@@ -472,6 +502,7 @@ def test_pdf_javascript_is_not_executed(tmp_path: Path) -> None:
 
 
 def test_nested_zip_entry_is_not_extracted(tmp_path: Path) -> None:
+    """包内的嵌套 zip 不会被递归解压，防止绕过体积/压缩比限制。"""
     import io
     import zipfile
 
@@ -497,6 +528,7 @@ def test_nested_zip_entry_is_not_extracted(tmp_path: Path) -> None:
 
 
 def test_oversized_xml_part_is_rejected(tmp_path: Path) -> None:
+    """单个 XML 部件超过上限时报「XML 部分过大」，不进入解析。"""
     import zipfile
 
     path = tmp_path / "big-xml.docx"
@@ -510,6 +542,7 @@ def test_oversized_xml_part_is_rejected(tmp_path: Path) -> None:
 
 
 def test_xxe_document_is_rejected(tmp_path: Path) -> None:
+    """带外部实体（XXE）的文档被拒绝，解析器不会读取本地文件。"""
     import zipfile
 
     path = tmp_path / "xxe.docx"
@@ -527,6 +560,7 @@ def test_xxe_document_is_rejected(tmp_path: Path) -> None:
 
 
 def test_secret_file_is_rejected(tmp_path: Path) -> None:
+    """敏感文件（如 .env）被读保护拦截，返回 rejected 而非泄露内容。"""
     (tmp_path / ".env").write_text("TOKEN=secret", encoding="utf-8")
     text, artifact = _invoke(
         _tool(tmp_path), path=".env", reason="test", mode="auto"
@@ -536,6 +570,7 @@ def test_secret_file_is_rejected(tmp_path: Path) -> None:
 
 
 def test_invalid_json_payload_not_confused_with_artifact(tmp_path: Path) -> None:
+    """文件内容是像 artifact 的 JSON 文本时，仍按 txt 解析，不误当作结构化产物。"""
     (tmp_path / "a.txt").write_text('{"text": "x"}', encoding="utf-8")
     text, artifact = _invoke(
         _tool(tmp_path), path="a.txt", reason="test", mode="auto"

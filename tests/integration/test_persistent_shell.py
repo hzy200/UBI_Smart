@@ -9,6 +9,7 @@ from ubismart.sandbox.wsl_exec import WslSandbox
 
 @pytest.mark.wsl
 def test_persistent_shell_reuses_one_process(require_wsl) -> None:  # noqa: ANN001
+    """常驻 shell 复用同一进程：两次 run 只启动一次底层进程。"""
     settings = require_wsl.settings.model_copy(
         update={"persistent_shell": True, "persistent_shell_pool": 2}
     )
@@ -26,6 +27,7 @@ def test_persistent_shell_reuses_one_process(require_wsl) -> None:  # noqa: ANN0
 
 @pytest.mark.wsl
 def test_persistent_shell_keeps_exit_code_and_stderr(require_wsl) -> None:  # noqa: ANN001
+    """复用进程的同时仍正确回传退出码与 stderr。"""
     settings = require_wsl.settings.model_copy(
         update={"persistent_shell": True, "persistent_shell_pool": 1}
     )
@@ -43,6 +45,7 @@ def test_persistent_shell_keeps_exit_code_and_stderr(require_wsl) -> None:  # no
 def test_persistent_shell_timeout_does_not_poison_the_next_command(  # noqa: ANN001
     require_wsl,
 ) -> None:
+    """一次超时后 shell 必须恢复干净，下一条命令照常成功。"""
     settings = require_wsl.settings.model_copy(
         update={"persistent_shell": True, "persistent_shell_pool": 1}
     )

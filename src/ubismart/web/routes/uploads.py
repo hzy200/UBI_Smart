@@ -1,4 +1,11 @@
-"""会话上传路由：配额检查、落盘与元数据。"""
+"""会话上传路由：配额检查、落盘与元数据。
+
+上传写入会话工作区的 `.agent/uploads/<thread>`，**不自动执行/解压**，也不
+授予模型修改源码的权限。三重限额分别校验：单文件（`web_max_upload_bytes`）、
+单次文件数（`web_max_upload_files`）、工作区跨会话累计（
+`web_max_upload_total_bytes`），超限返回 413 带稳定 code。
+带 `Idempotency-Key` 时同请求重试返回同一结果，不重复落盘。
+"""
 
 from __future__ import annotations
 
@@ -21,11 +28,19 @@ from ubismart.web.validation import check_thread_id
 
 
 class UploadDeleteRequest(BaseModel):
+    """删除上传的请求体；`path` 必须落在本会话上传目录内。"""
+
     path: str = Field(min_length=1, max_length=4096)
 
 
 @dataclass(frozen=True)
 class UploadDeps:
+    """会话上传路由依赖。
+
+    `agent_client` 非空时经 A3 落盘；否则用本地 `ops_runtime` 的
+    `store_upload`。`idempotency` 为 None 表示未启用控制面数据库，幂等不生效。
+    """
+
     settings: Settings
     tenant: Callable[[AuthUser], WebTenant]
     rate_limit: Callable[[AuthUser], None]
@@ -44,6 +59,7 @@ class UploadDeps:
 def _upload_error(
     code: str, message: str, **details: Any
 ) -> HTTPException:
+    """构造 413 上传错误，带稳定 `code` 与 `details` 便于前端提示。"""
     return HTTPException(
         status_code=413,
         detail={"code": code, "message": message, **details},
@@ -51,6 +67,7 @@ def _upload_error(
 
 
 def _idem_key(user: AuthUser, thread: str, raw: str) -> str:
+    """把客户端幂等键散列成全局唯一键；空键返回空串表示不做幂等。"""
     text = str(raw or "").strip()
     if not text:
         return ""
@@ -62,6 +79,7 @@ def _idem_key(user: AuthUser, thread: str, raw: str) -> str:
 
 
 def _idem_begin(deps: UploadDeps, key: str) -> dict | None:
+    """开始幂等事务；已有结果直接返回，进行中返回 409，非法键返回 400。"""
     if deps.idempotency is None or not key:
         return None
     try:
@@ -83,6 +101,7 @@ def _idem_begin(deps: UploadDeps, key: str) -> dict | None:
 
 
 def _idem_finish(deps: UploadDeps, key: str, result: dict) -> None:
+    """提交幂等结果，供同键重试命中。"""
     if deps.idempotency is not None and key:
         deps.idempotency.finish(
             key, result, ttl_s=int(deps.settings.idempotency_ttl_s or 600)
@@ -90,6 +109,7 @@ def _idem_finish(deps: UploadDeps, key: str, result: dict) -> None:
 
 
 def _idem_abort(deps: UploadDeps, key: str) -> None:
+    """放弃幂等事务，允许同一键重试。"""
     if deps.idempotency is not None and key:
         deps.idempotency.abort(key)
 
@@ -97,6 +117,7 @@ def _idem_abort(deps: UploadDeps, key: str) -> None:
 def _upload_rows(
     workspace: str, internal: str
 ) -> tuple[list[dict[str, Any]], int]:
+    """扫描会话上传目录，返回元数据与总字节；最多枚举 500 个文件。"""
     base = Path(workspace) / ".agent" / "uploads" / internal
     rows: list[dict[str, Any]] = []
     total = 0
@@ -120,6 +141,8 @@ def _upload_rows(
 
 
 def register_upload_routes(app: FastAPI, deps: UploadDeps) -> None:
+    """注册会话上传的写入、列出与删除端点。"""
+
     @app.post("/api/sessions/{thread_id}/uploads")
     async def upload_files(
         thread_id: str,
@@ -129,7 +152,11 @@ def register_upload_routes(app: FastAPI, deps: UploadDeps) -> None:
             str, Header(alias="Idempotency-Key")
         ] = "",
     ) -> dict:
-        """上传写入 `.agent/uploads`，不授予模型修改源码的能力。"""
+        """上传写入 `.agent/uploads`，不授予模型修改源码的能力。
+
+        运行中（`reject_active`）拒绝上传，避免与正在跑的 agent 争用文件；
+        先校验文件数/单文件/累计限额，再决定经 A3 还是本地落盘。
+        """
         deps.rate_limit(user)
         public_thread = check_thread_id(thread_id)
         deps.reject_active(user, public_thread)
@@ -150,6 +177,7 @@ def register_upload_routes(app: FastAPI, deps: UploadDeps) -> None:
             raise HTTPException(status_code=404, detail="会话不存在")
 
         async def _via_agent() -> dict:
+            """经 A3 代理上传：在内存里读完并校验单文件/累计限额。"""
             payload: list[tuple[str, bytes, str]] = []
             total = 0
             for item in files:
@@ -193,6 +221,7 @@ def register_upload_routes(app: FastAPI, deps: UploadDeps) -> None:
             return result
 
         async def _locally() -> dict:
+            """本地落盘：优先用 `UploadFile.size` 预检，逐文件再校验实际字节。"""
             runtime = deps.ops_runtime(tenant, config)
             internal = tenant.thread_id(public_thread)
             uploaded = []
@@ -298,6 +327,7 @@ def register_upload_routes(app: FastAPI, deps: UploadDeps) -> None:
 
     @app.get("/api/sessions/{thread_id}/uploads")
     async def list_uploads(thread_id: str, user: UserDep) -> dict:
+        """列出本会话已上传文件与配额用量（actual/accounted/workspace）。"""
         public_thread = check_thread_id(thread_id)
         deps.reject_deleted(user, public_thread)
         tenant = deps.tenant(user)
@@ -341,6 +371,7 @@ def register_upload_routes(app: FastAPI, deps: UploadDeps) -> None:
         request: UploadDeleteRequest,
         user: UserDep,
     ) -> dict:
+        """删除本会话的一个上传文件；运行中拒绝，路径必须在本会话目录内。"""
         public_thread = check_thread_id(thread_id)
         deps.reject_active(user, public_thread)
         tenant = deps.tenant(user)
@@ -364,6 +395,7 @@ def register_upload_routes(app: FastAPI, deps: UploadDeps) -> None:
         internal = tenant.thread_id(public_thread)
         prefix = f".agent/uploads/{internal}/"
         rel = request.path.strip().replace("\\", "/")
+        # 先按前缀拒绝跨会话删除；再用 resolve + relative_to 防 .. 与符号链接。
         if not rel.startswith(prefix):
             raise HTTPException(status_code=422, detail="只能删除本会话的上传")
         root = Path(config.workspace).resolve()

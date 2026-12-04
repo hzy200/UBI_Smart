@@ -30,6 +30,7 @@ _TRIGGERS = {
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -43,15 +44,18 @@ def _set_version(value: str) -> None:
 
 
 def _has_column(table: str, column: str) -> bool:
+    """检查表上是否已存在某列（用于幂等升级）。"""
     inspector = sa.inspect(op.get_bind())
     return column in {item["name"] for item in inspector.get_columns(table)}
 
 
 def _has_table(table: str) -> bool:
+    """检查表是否已存在（用于幂等升级/降级）。"""
     return table in set(sa.inspect(op.get_bind()).get_table_names())
 
 
 def _create_trigger(table: str, name: str) -> None:
+    """为指定表创建 BEFORE DELETE 触发器，以 SQLSTATE 45000 拒绝物理删除。"""
     op.execute(f"DROP TRIGGER IF EXISTS {name}")
     op.execute(
         f"""
@@ -65,6 +69,7 @@ def _create_trigger(table: str, name: str) -> None:
 
 
 def upgrade() -> None:
+    """补 owner 列与索引、回填历史行、建轨迹表与删除触发器，版本号置 21。"""
     if op.get_context().as_sql:
         _set_version("21")
         return
@@ -85,6 +90,7 @@ def upgrade() -> None:
         op.create_index(
             "ix_control_sessions_owner", "control_sessions", ["owner"]
         )
+    # 历史行 tenant 即用户名，回填 owner；已是新值的不动，保证幂等。
     op.execute(
         "UPDATE control_sessions SET owner = tenant "
         "WHERE owner IS NULL OR owner = ''"
@@ -98,6 +104,8 @@ def upgrade() -> None:
             sa.Column(
                 "owner", sa.String(128), nullable=False, server_default=""
             ),
+            # 完整 UI 轨迹（含工具卡片）可能很长，MySQL 用 LONGTEXT，
+            # 其他方言回退到普通 TEXT。
             sa.Column(
                 "messages",
                 sa.Text().with_variant(LONGTEXT, "mysql"),
@@ -123,6 +131,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """先删触发器，再移除轨迹表与 owner 列/索引，版本号回到 20。"""
     if op.get_context().as_sql:
         _set_version("20")
         return

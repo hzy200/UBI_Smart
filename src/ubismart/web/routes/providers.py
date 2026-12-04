@@ -1,4 +1,16 @@
-"""Provider 档案与密钥路由。"""
+"""Provider 档案与密钥路由。
+
+- 档案（provider/model/base_url/成本/能力）单用户/桌面可增删改；多用户模式
+  写入返回 403，必须用 `AGENT_LLM_PROVIDERS` 部署级配置。
+- 密钥只写密钥后端，接口只回 `has_key`/后四位，绝不回显明文。
+- `/api/providers/test` 会带上真实 Key 外连，目标必须先过 `security/netguard`
+  （解析后按 IP 判定，拒绝回环/内网/云元数据），连接钉到校验通过的 IP，
+  不跟随重定向、不走环境代理。
+
+所有端点要求 `UserDep`；档案新增另有 `rate_limit`（密钥写入与连通性探测
+当前未单独限流，见验收报告）。`provider` 名先做字符白名单清洗，缩小
+路径/注入面。
+"""
 
 from __future__ import annotations
 
@@ -29,10 +41,14 @@ from ubismart.web.dependencies import UserDep
 
 
 class ProviderKeyRequest(BaseModel):
+    """设置 provider Key 的请求体；Key 只写不读、不回显。"""
+
     api_key: str = Field(min_length=1, max_length=500)
 
 
 class ProviderTestRequest(BaseModel):
+    """连通性探测请求：只按 provider 名探测，不接收任意 URL。"""
+
     name: str = Field(min_length=1, max_length=64)
 
 
@@ -81,6 +97,12 @@ def _models_from_response(response: Any) -> list[str]:
 
 @dataclass(frozen=True)
 class ProviderDeps:
+    """Provider 路由注入依赖。
+
+    `is_multi_user` 控制档案是否可写；`user_store`/`provider_rows` 负责
+    按用户隔离密钥与配置；`resolve_provider` 供连通性探测取凭据。
+    """
+
     settings: Settings
     allow_write: bool
     is_multi_user: bool
@@ -94,6 +116,7 @@ class ProviderDeps:
 
 
 def _reject_profile_write(deps: ProviderDeps) -> None:
+    """多用户模式下拒绝档案写入（403）：provider 必须由部署配置统一管理。"""
     if deps.is_multi_user:
         raise HTTPException(
             status_code=403,
@@ -102,8 +125,11 @@ def _reject_profile_write(deps: ProviderDeps) -> None:
 
 
 def register_provider_routes(app: FastAPI, deps: ProviderDeps) -> None:
+    """注册 Provider 档案/密钥/探测端点（均需 `UserDep`）。"""
+
     @app.get("/api/providers")
     async def providers(user: UserDep) -> dict:
+        """返回当前用户可见 provider 及是否已配置 Key（不含明文）。"""
         deps.apply_profiles()
         return {
             "providers": deps.provider_rows(
@@ -116,6 +142,7 @@ def register_provider_routes(app: FastAPI, deps: ProviderDeps) -> None:
 
     @app.get("/api/provider-profiles")
     async def list_provider_profiles(user: UserDep) -> dict:
+        """列出 provider 档案；多用户模式标记 `profiles_enabled=false`。"""
         profiles = deps.apply_profiles()
         return {
             "profiles": [profile.to_item() for profile in profiles],
@@ -127,6 +154,7 @@ def register_provider_routes(app: FastAPI, deps: ProviderDeps) -> None:
     async def upsert_provider_profile(
         payload: dict[str, Any], user: UserDep
     ) -> dict:
+        """新增/更新档案；多用户模式 403，非法字段 422。"""
         _reject_profile_write(deps)
         deps.rate_limit(user)
         try:
@@ -145,6 +173,7 @@ def register_provider_routes(app: FastAPI, deps: ProviderDeps) -> None:
     async def delete_provider_profile(
         name: str, user: UserDep
     ) -> dict:
+        """删除档案；多用户模式 403。"""
         _reject_profile_write(deps)
         store = ProviderProfileStore(deps.profiles_path())
         profiles = store.delete(name)
@@ -160,6 +189,10 @@ def register_provider_routes(app: FastAPI, deps: ProviderDeps) -> None:
         request: ProviderKeyRequest,
         user: UserDep,
     ) -> dict:
+        """写入当前用户的 provider Key；名称清洗后为空 422。
+
+        密钥只进密钥后端（桌面为 OS 密钥环），响应只回 `has_key`。
+        """
         clean = re.sub(r"[^A-Za-z0-9_.-]", "", name)[:64]
         if not clean:
             raise HTTPException(status_code=422, detail="非法 provider 名")
@@ -171,6 +204,7 @@ def register_provider_routes(app: FastAPI, deps: ProviderDeps) -> None:
 
     @app.delete("/api/providers/{name}/key")
     async def delete_provider_key(name: str, user: UserDep) -> dict:
+        """删除当前用户的 provider Key；不存在也返回成功。"""
         clean = re.sub(r"[^A-Za-z0-9_.-]", "", name)[:64]
         deps.user_store(user).delete(clean)
         return {"ok": True, "name": clean, "has_key": False}
@@ -180,7 +214,11 @@ def register_provider_routes(app: FastAPI, deps: ProviderDeps) -> None:
         request: ProviderTestRequest,
         user: UserDep,
     ) -> dict:
-        """轻量连通性探测：只请求 `/models`，不发送用户内容、不记录 key。"""
+        """轻量连通性探测：只请求 `/models`，不发送用户内容、不记录 key。
+
+        provider 不存在 404、缺密钥 422、目标被 SSRF 守卫拒绝 422；网络错误
+        返回 `reachable=false` 而非抛错。成功时附带模型列表（最多 100 个）。
+        """
         deps.apply_profiles()
         spec = deps.resolve_provider(
             deps.settings, deps.user_store(user), request.name

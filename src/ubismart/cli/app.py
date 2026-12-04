@@ -141,6 +141,7 @@ for _command in (
 
 
 def main() -> None:
+    """CLI 入口：缺 API Key 时给出可读提示，并以退出码 2 结束。"""
     try:
         app()
     except MissingApiKeyError as exc:

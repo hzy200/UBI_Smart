@@ -15,7 +15,10 @@ ROOT = "/tmp/agent-read-cache"
 
 
 class _FakeSandbox:
+    """最小假沙箱：run 返回成功但不产出输出。"""
+
     def __init__(self, settings: Settings) -> None:
+        """保存 settings 以匹配真实沙箱的接口。"""
         self.settings = settings
 
     def run(
@@ -26,16 +29,19 @@ class _FakeSandbox:
         timeout: int | None = None,
         capture_limit: int | None = None,
     ) -> ExecResult:
+        """返回成功但无输出的执行结果。"""
         return ExecResult(
             command=command, exit_code=0, stdout="", stderr="", duration_ms=0
         )
 
 
 def _settings() -> Settings:
+    """构造指向测试工作区的配置。"""
     return Settings(_env_file=None, deepseek_api_key="x", wsl_workspace=ROOT)
 
 
 def test_read_only_shell_keeps_cache() -> None:
+    """只读 shell 命令不改文件，缓存保持不动。"""
     settings = _settings()
     cache = {f"{ROOT}/a.py": b"old"}
     tool = build_shell_tool(
@@ -48,6 +54,7 @@ def test_read_only_shell_keeps_cache() -> None:
 
 
 def test_mutating_shell_clears_cache() -> None:
+    """非只读 shell 命令保守地清空缓存（宿主不知道它改了哪些文件）。"""
     settings = _settings()
     cache = {f"{ROOT}/a.py": b"old"}
     tool = build_shell_tool(
@@ -62,6 +69,7 @@ def test_mutating_shell_clears_cache() -> None:
 # ---------------- 有界 LRU ----------------
 
 def test_read_cache_evicts_least_recently_used_by_bytes() -> None:
+    """按字节上限做 LRU 淘汰：淘汰最久未用项并累计 evictions。"""
     cache = ReadCache(max_bytes=10)
     cache["a"] = b"12345"
     cache["b"] = b"67890"
@@ -77,6 +85,7 @@ def test_read_cache_evicts_least_recently_used_by_bytes() -> None:
 
 
 def test_read_cache_skips_values_larger_than_the_limit() -> None:
+    """单项超过总上限时不缓存，占用保持为 0。"""
     cache = ReadCache(max_bytes=4)
     cache["big"] = b"12345"
     assert "big" not in cache
@@ -84,6 +93,7 @@ def test_read_cache_skips_values_larger_than_the_limit() -> None:
 
 
 def test_read_cache_clear_and_stats() -> None:
+    """命中/未命中计数正确，clear 后占用归零。"""
     cache = ReadCache(max_bytes=100)
     cache["a"] = b"1"
     cache.get("a")
@@ -103,6 +113,7 @@ def test_read_cache_is_thread_safe() -> None:
     cache = ReadCache(max_bytes=1_024)
 
     def worker(index: int) -> int:
+        """并发读写并偶发删除缓存键，返回线程编号。"""
         for turn in range(500):
             key = f"{index}-{turn % 20}"
             cache[key] = b"x" * 40

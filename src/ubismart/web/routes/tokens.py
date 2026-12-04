@@ -1,4 +1,10 @@
-"""个人访问令牌（PAT）管理；明文只在创建响应里返回一次。"""
+"""个人访问令牌（PAT）管理路由。
+
+PAT 以 Bearer 形式调用 `/api/*`，只允许 read/run/audit 三类最小 scope；
+明文只在创建响应里返回一次，服务端只存哈希，因此创建后无法再取回。
+依赖企业账号与控制面数据库：`deps.tokens` 为空表示未启用，相关写操作返回
+503，而不是伪装成成功。
+"""
 
 from __future__ import annotations
 
@@ -15,6 +21,12 @@ from ubismart.web.dependencies import UserDep
 
 
 class TokenRequest(BaseModel):
+    """创建 PAT 的请求体。
+
+    `scopes` 随后交给 `normalize_scopes` 归一并校验，最多 3 个；默认只给
+    `read`，避免默认令牌拿到写/运行权限。
+    """
+
     name: str = Field(default="CI token", max_length=64)
     scopes: list[str] = Field(
         default_factory=lambda: ["read"], max_length=3
@@ -24,12 +36,17 @@ class TokenRequest(BaseModel):
 
 @dataclass(frozen=True)
 class TokenDeps:
+    """PAT 路由依赖；`tokens` 为 None 表示未启用控制面数据库。"""
+
     tokens: Any | None
     rate_limit: Callable[[AuthUser], None]
 
 
 def register_token_routes(app: FastAPI, deps: TokenDeps) -> None:
+    """注册 `/api/tokens` 的列出、创建与撤销端点。"""
+
     def _store():
+        """取令牌存储；未配置时返回 503，避免把“未启用”误报成 500。"""
         if deps.tokens is None:
             raise HTTPException(
                 status_code=503,
@@ -39,6 +56,7 @@ def register_token_routes(app: FastAPI, deps: TokenDeps) -> None:
 
     @app.get("/api/tokens")
     async def list_tokens(user: UserDep) -> dict:
+        """列出当前用户的 PAT 元数据（不含明文或哈希）。"""
         if deps.tokens is None:
             return {"enabled": False, "tokens": [], "scopes": list(SCOPES)}
         return {
@@ -51,6 +69,10 @@ def register_token_routes(app: FastAPI, deps: TokenDeps) -> None:
     async def create_token(
         payload: TokenRequest, user: UserDep
     ) -> dict:
+        """创建 PAT 并返回一次性明文；scope 非法或为空返回 422。
+
+        限流先于落库，避免单个账号批量刷出令牌。
+        """
         deps.rate_limit(user)
         store = _store()
         try:
@@ -72,6 +94,7 @@ def register_token_routes(app: FastAPI, deps: TokenDeps) -> None:
 
     @app.delete("/api/tokens/{token_id}")
     async def revoke_token(token_id: str, user: UserDep) -> dict:
+        """撤销指定 PAT；按用户名隔离，只能撤销自己的令牌。"""
         deps.rate_limit(user)
         removed = _store().revoke(user.name, token_id)
         return {"ok": True, "revoked": bool(removed)}

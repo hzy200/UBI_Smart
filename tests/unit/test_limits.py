@@ -1,9 +1,17 @@
+"""资源限制：ulimit 前导与脚本包装。
+
+验证 ResourceLimits 的前导生成（默认限制 CPU/文件/进程、内存默认关，
+零值省略、单项失败不致命），以及 wrap_with_limits 如何套上内层 timeout、
+经 stdin 传脚本体并处理 heredoc 结束标记。
+"""
+
 from __future__ import annotations
 
 from ubismart.sandbox.limits import ResourceLimits, wrap_with_limits
 
 
 def test_defaults_limit_cpu_file_and_processes_but_not_memory() -> None:
+    """默认开启 CPU/文件/进程限制，内存默认关闭（JVM/Node 会索取大量虚拟地址）。"""
     limits = ResourceLimits()
     assert limits.enabled
     assert limits.cpu_seconds > 0
@@ -14,12 +22,14 @@ def test_defaults_limit_cpu_file_and_processes_but_not_memory() -> None:
 
 
 def test_all_zero_means_no_preamble() -> None:
+    """全部为零表示不启用任何限制，前导为空。"""
     limits = ResourceLimits(cpu_seconds=0, memory_mb=0, max_file_mb=0, max_processes=0)
     assert not limits.enabled
     assert limits.ulimit_preamble() == ""
 
 
 def test_preamble_sets_each_enabled_limit() -> None:
+    """每个启用的限制都生成对应 ulimit，内存与文件按 KB 换算。"""
     limits = ResourceLimits(
         cpu_seconds=120, memory_mb=512, max_file_mb=64, max_processes=256
     )
@@ -31,6 +41,7 @@ def test_preamble_sets_each_enabled_limit() -> None:
 
 
 def test_zero_values_are_omitted() -> None:
+    """为零的维度不出现在前导里，只保留启用的那一项。"""
     limits = ResourceLimits(cpu_seconds=0, memory_mb=0, max_file_mb=10, max_processes=0)
     preamble = limits.ulimit_preamble()
     assert "ulimit -t" not in preamble
@@ -47,6 +58,7 @@ def test_individual_ulimit_failures_do_not_abort_the_command() -> None:
 # ---------------- wrap_with_limits ----------------
 
 def test_wraps_with_inner_timeout() -> None:
+    """启用墙钟时套 timeout --kill-after，脚本体经 stdin heredoc 传入。"""
     wrapped = wrap_with_limits("echo hi", limits=ResourceLimits(), wall_seconds=30)
     assert "timeout --kill-after=" in wrapped
     assert " 30 " in wrapped
@@ -57,6 +69,7 @@ def test_wraps_with_inner_timeout() -> None:
 
 
 def test_no_timeout_when_wall_seconds_falsy() -> None:
+    """墙钟为 None/0 时不加 timeout 包裹。"""
     for wall in (None, 0):
         wrapped = wrap_with_limits("echo hi", limits=ResourceLimits(), wall_seconds=wall)
         assert "timeout" not in wrapped
@@ -64,6 +77,7 @@ def test_no_timeout_when_wall_seconds_falsy() -> None:
 
 
 def test_preamble_precedes_the_command() -> None:
+    """ulimit 前导出现在命令本体之前，先设限再执行。"""
     wrapped = wrap_with_limits(
         "echo hi", limits=ResourceLimits(cpu_seconds=5), wall_seconds=None
     )

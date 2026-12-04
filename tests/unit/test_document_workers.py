@@ -1,4 +1,8 @@
-"""document / vision / author worker 的结构化链路。"""
+"""document / vision / author worker 的结构化链路。
+
+覆盖文档读取→结构化抽取→证据矩阵/树状摘要、引用路径规范化与清洗、
+证据片段校验、浅/深两档覆盖率，以及 author 报告生成与自检、review 复核。
+"""
 
 from __future__ import annotations
 
@@ -32,10 +36,14 @@ from ubismart.tools.artifacts import pack
 
 
 class _FakeStructured:
+    """结构化输出桩，直接返回预设的 DocumentAnalysis。"""
+
     def __init__(self, result: DocumentAnalysis) -> None:
+        """保存结构化抽取结果。"""
         self.result = result
 
     async def ainvoke(self, messages: Any, config: Any = None) -> DocumentAnalysis:
+        """直接返回预设的文档分析结果。"""
         return self.result
 
 
@@ -43,16 +51,20 @@ class _FakeLLM:
     """同时满足结构化抽取与普通 ainvoke。"""
 
     def __init__(self, analysis: DocumentAnalysis | None = None) -> None:
+        """保存分析结果并初始化消息记录。"""
         self.analysis = analysis or DocumentAnalysis(summary="摘要")
         self.last_messages: Any = None
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> _FakeStructured:
+        """返回包装同一分析结果的结构化桩。"""
         return _FakeStructured(self.analysis)
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """记录消息并返回带正文与用量的假响应。"""
         self.last_messages = messages
 
         class _Response:
+            """构造带正文与 token 用量的最小响应对象。"""
             content = "# 报告\n\n正文"
             usage_metadata = {"input_tokens": 12, "output_tokens": 8}
 
@@ -60,22 +72,28 @@ class _FakeLLM:
 
 
 class _FakeTool:
+    """工具桩：记录入参并返回 pack 好的文本+artifact。"""
+
     def __init__(self, name: str, reply: str, artifact: dict[str, Any]) -> None:
+        """保存工具名、回复与 artifact 并初始化调用记录。"""
         self.name = name
         self.reply = reply
         self.artifact = artifact
         self.calls: list[dict[str, Any]] = []
 
     def invoke(self, args: dict[str, Any]) -> str:
+        """记录入参并返回打包后的文本与 artifact。"""
         self.calls.append(args)
         return pack(self.reply, self.artifact)
 
 
 def _settings(tmp_path) -> Settings:
+    """构造隔离的测试配置，报告输出到临时 reports 目录。"""
     return Settings(_env_file=None, report_output_dir="reports")
 
 
 def test_document_runner_extracts_points_and_sources(tmp_path) -> None:
+    """document worker 读文档后产出结论、来源与锚点，并按 path 调读取工具。"""
     tool = _FakeTool(
         "document_read",
         "[PDF p.1] 关键内容",
@@ -114,12 +132,16 @@ def test_document_runner_extracts_points_and_sources(tmp_path) -> None:
 
 
 class _PagedTool:
+    """分页文档读取桩：outline 模式返回页数，普通模式回显页区间。"""
+
     name = "document_read"
 
     def __init__(self) -> None:
+        """初始化分页工具调用记录。"""
         self.calls: list[dict[str, Any]] = []
 
     def invoke(self, args: dict[str, Any]) -> str:
+        """按 outline 或分页模式返回带页数信息的分页文本。"""
         self.calls.append(args)
         if args.get("mode") == "outline":
             return pack(
@@ -133,10 +155,14 @@ class _PagedTool:
 
 
 class _MatrixStructured:
+    """按目标 schema 返回矩阵/摘要的结构化桩，路径从提示词里解析。"""
+
     def __init__(self, schema: Any) -> None:
+        """保存目标 schema，供 ainvoke 分派。"""
         self.schema = schema
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """按 schema 解析消息并返回矩阵或摘要结构。"""
         text = "\n".join(str(getattr(item, "content", "")) for item in messages)
         if self.schema is DocumentMatrix:
             match = re.search(r"路径：(\S+)", text)
@@ -158,11 +184,15 @@ class _MatrixStructured:
 
 
 class _MatrixLLM:
+    """只提供 `with_structured_output` 的 LLM 桩。"""
+
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+        """用传入 schema 构造假结构化模型。"""
         return _MatrixStructured(schema)
 
 
 def test_document_runner_builds_matrix_and_tree_summary(tmp_path) -> None:
+    """多篇文档逐篇建证据矩阵，再树状归并成摘要，并记录矩阵条目数。"""
     tool = _FakeTool(
         "document_read",
         "[PDF p.1] 内容",
@@ -198,6 +228,7 @@ def test_document_runner_builds_matrix_and_tree_summary(tmp_path) -> None:
 
 
 def test_document_runner_does_not_truncate_many_inputs(tmp_path) -> None:
+    """输入文档数量多时不应被悄悄截断，每篇都要被读到。"""
     tool = _FakeTool(
         "document_read",
         "[PDF p.1] 内容",
@@ -228,6 +259,7 @@ def test_document_runner_does_not_truncate_many_inputs(tmp_path) -> None:
 
 
 def test_document_runner_reads_long_pdf_in_page_ranges(tmp_path) -> None:
+    """长 PDF 按 5 页一档分批读取，避免单次请求过大。"""
     tool = _PagedTool()
     runner = make_document_runner(
         llm=_FakeLLM(), tools=[tool], settings=_settings(tmp_path)
@@ -253,6 +285,7 @@ def test_document_runner_reads_long_pdf_in_page_ranges(tmp_path) -> None:
 
 
 def test_normalize_citation_paths_fixes_placeholder_for_single_doc() -> None:
+    """单文档时把「文件/文档」占位路径补成真实路径；真实路径保持不动。"""
     units = [{"path": "a.pdf", "text": "x"}]
     text = "结论 [来源: 文件#page=3]，另有 [来源: a.pdf#page=1]。"
     text += "锚点带空格 [来源: 文档#page=8 Table 2]，真实路径 [来源: c.pdf#page=5]。"
@@ -266,6 +299,7 @@ def test_normalize_citation_paths_fixes_placeholder_for_single_doc() -> None:
 
 
 def test_strip_document_header_keeps_only_body() -> None:
+    """去掉工具注入的文档头，只保留正文；无头时原样返回。"""
     text = (
         "文档 pdf/a.pdf（pdf，123 字节，页 3 / 表 0 / 幻灯片 0，"
         "共 10 个内容块）\n请总结\n标题：A\n\n[page=1] 正文内容"
@@ -275,6 +309,7 @@ def test_strip_document_header_keeps_only_body() -> None:
 
 
 def test_balanced_sources_round_robins_across_documents() -> None:
+    """来源按文档轮转取用，避免只取到第一篇的证据。"""
     sources = [
         {"path": path, "claim": f"{path}-{index}"}
         for path in ("a.pdf", "b.pdf", "c.pdf")
@@ -293,6 +328,7 @@ def test_balanced_sources_round_robins_across_documents() -> None:
 
 
 def test_is_plausible_anchor_rejects_descriptive_placeholders() -> None:
+    """合法锚点（页码/大纲/表格）通过；「无」「正文段落」等描述性占位被拒。"""
     for anchor in ("page=3", "page=8 Table 2", "outline=5", "Table 1"):
         assert _is_plausible_anchor(anchor)
     for anchor in ("无", "无（内容中未出现页码）", "正文段落", ""):
@@ -300,6 +336,7 @@ def test_is_plausible_anchor_rejects_descriptive_placeholders() -> None:
 
 
 def test_sanitize_citations_keeps_only_known_spans() -> None:
+    """只保留证据里真实存在的引用跨度；粗粒度/自造/未知路径被清理。"""
     sources = [
         {"path": "a.pdf", "anchor": "page=1"},
         {"path": "a.pdf", "anchor": "page=8 Table 2"},
@@ -319,6 +356,7 @@ def test_sanitize_citations_keeps_only_known_spans() -> None:
 
 
 def test_sanitize_citations_handles_space_in_path() -> None:
+    """路径含空格时仍能正确识别并保留，未知来源依旧被删。"""
     sources = [{"path": "paper 1.pdf", "anchor": "page=1"}]
     text = (
         "保留 [来源: paper 1.pdf#page=1]；"
@@ -331,6 +369,7 @@ def test_sanitize_citations_handles_space_in_path() -> None:
 
 
 def test_sanitize_citations_removes_nested_anchor_markers() -> None:
+    """锚点里嵌套的 `[outline=..]` 标记连同整个引用一起删掉，正文保留。"""
     sources = [{"path": "a.pdf", "anchor": "page=1"}]
     text = "结论 [来源: a.pdf#[outline=4] VMamba Model] 后续正文"
 
@@ -342,6 +381,7 @@ def test_sanitize_citations_removes_nested_anchor_markers() -> None:
 
 
 def test_context_text_strips_summary_citations() -> None:
+    """拼给下游的上下文会去掉摘要里的假引用，只保留证据清单里的真实锚点。"""
     context = {
         "tasks": [
             {
@@ -362,6 +402,7 @@ def test_context_text_strips_summary_citations() -> None:
 
 
 def test_context_text_keeps_every_document() -> None:
+    """来源上限限制条数，但要保证每篇文档都至少有一条证据出现。"""
     context = {
         "tasks": [
             {
@@ -384,6 +425,7 @@ def test_context_text_keeps_every_document() -> None:
 
 
 def test_verify_source_quotes_records_span_and_page() -> None:
+    """校验 quote 是否真在原文：记录跨度与页码，修正锚点，越界页码标无效。"""
     units = [
         {
             "path": "a.pdf",
@@ -432,6 +474,7 @@ def test_verify_source_quotes_records_span_and_page() -> None:
 
 
 def test_split_sections_keeps_headings_and_page_markers() -> None:
+    """切分保留标题与页码标记，图表说明不误判成小节。"""
     text = (
         "[page=1] 1 Introduction\nintro text\n\n"
         "[page=2] 2 Method\nmethod text\n\n"
@@ -447,6 +490,7 @@ def test_split_sections_keeps_headings_and_page_markers() -> None:
 
 
 def test_split_sections_splits_oversized_section_with_heading() -> None:
+    """超长小节被继续切分，且每段都带上小节的标题。"""
     text = "1 Method\n" + ("paragraph body. " * 120)
     units = _split_sections(text, 500)
 
@@ -455,6 +499,7 @@ def test_split_sections_splits_oversized_section_with_heading() -> None:
 
 
 def test_normalize_citation_paths_uses_context_for_multi_doc() -> None:
+    """多文档时按上下文把占位路径还原成对应文档的真实路径。"""
     units = [
         {"path": "pdf/DPS.pdf", "text": ""},
         {"path": "pdf/VMamba.pdf", "text": ""},
@@ -473,6 +518,7 @@ def test_normalize_citation_paths_uses_context_for_multi_doc() -> None:
 
 
 def test_normalize_citation_paths_falls_back_to_unique_anchor() -> None:
+    """占位路径下锚点唯一时按锚点回填；锚点无匹配则保持原引用。"""
     units = [
         {"path": "pdf/DPS.pdf", "text": ""},
         {"path": "pdf/VMamba.pdf", "text": ""},
@@ -490,6 +536,7 @@ def test_normalize_citation_paths_falls_back_to_unique_anchor() -> None:
 
 
 def test_resolve_evidence_path_maps_placeholder_back_to_source() -> None:
+    """证据路径解析：真实路径不改写，占位路径按 quote 或唯一文档回填。"""
     units = [
         {"path": "a.pdf", "text": "alpha quote here"},
         {"path": "b.pdf", "text": "beta quote here"},
@@ -512,6 +559,7 @@ def test_resolve_evidence_path_maps_placeholder_back_to_source() -> None:
 
 
 def test_append_evidence_refs_adds_only_missing_refs() -> None:
+    """追加证据引用只补缺失项，已存在的不重复添加。"""
     sources = [
         {"path": "a.pdf", "anchor": "page=1"},
         {"path": "b.pdf", "anchor": "page=2"},
@@ -526,6 +574,7 @@ def test_append_evidence_refs_adds_only_missing_refs() -> None:
 
 
 def test_append_evidence_refs_is_bounded_and_idempotent() -> None:
+    """引用去重、空来源安全，重复调用结果不变（幂等）。"""
     sources = [
         {"path": "a.pdf", "anchor": "page=1"},
         {"path": "a.pdf", "anchor": "page=1"},
@@ -541,6 +590,7 @@ def test_append_evidence_refs_is_bounded_and_idempotent() -> None:
 
 
 def test_deep_pdf_batches_use_deep_max_chars(tmp_path) -> None:
+    """深度档分批读取时把更大的 max_chars 透传给读取工具，覆盖状态为 complete。"""
     tool = _PagedTool()
     runner = make_document_runner(
         llm=_FakeLLM(),
@@ -569,6 +619,7 @@ def test_deep_pdf_batches_use_deep_max_chars(tmp_path) -> None:
 
 
 def _deep_settings(tmp_path, **overrides):
+    """在基础配置上开启深度文档工作流相关开关。"""
     values = {
         "deep_workflows_enabled": True,
         "document_full_coverage": True,
@@ -578,6 +629,7 @@ def _deep_settings(tmp_path, **overrides):
 
 
 def test_non_pdf_truncation_marks_coverage_partial(tmp_path) -> None:
+    """非 PDF 被截断读取时，结果与覆盖状态都应标 partial 并留下未读区间。"""
     tool = _FakeTool(
         "document_read",
         "only the head of a long document",
@@ -610,8 +662,11 @@ def test_non_pdf_truncation_marks_coverage_partial(tmp_path) -> None:
 
 
 def test_document_runner_full_coverage_reads_every_page(tmp_path) -> None:
+    """全文覆盖模式下把 40 页逐档读完（最后一档到 36-40），状态 complete。"""
     class _LongPagedTool(_PagedTool):
+        """40 页文档的假分页工具，用于验证全量覆盖。"""
         def invoke(self, args: dict[str, Any]) -> str:
+            """返回 40 页文档的 outline 或分页文本。"""
             self.calls.append(args)
             if args.get("mode") == "outline":
                 return pack(
@@ -652,8 +707,11 @@ def test_document_runner_full_coverage_reads_every_page(tmp_path) -> None:
 
 
 def test_document_runner_reports_partial_coverage(tmp_path) -> None:
+    """超过 max_pages 的超大文档标 partial，并写明未读页区间。"""
     class _HugePagedTool(_PagedTool):
+        """250 页文档的假分页工具，用于验证覆盖上限。"""
         def invoke(self, args: dict[str, Any]) -> str:
+            """返回 250 页文档的 outline 或分页文本。"""
             self.calls.append(args)
             if args.get("mode") == "outline":
                 return pack(
@@ -690,14 +748,20 @@ def test_document_runner_reports_partial_coverage(tmp_path) -> None:
 
 
 class _CountingLLM:
+    """每次调用产出递增批次的 LLM 桩，用于验证 map-reduce 会合并多批。"""
+
     def __init__(self) -> None:
+        """初始化批次调用计数。"""
         self.calls = 0
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+        """返回按批次递增产出结论的结构化桩。"""
         outer = self
 
         class _Structured:
+            """每次调用递增外层计数并返回当批文档分析。"""
             async def ainvoke(self, messages: Any, config: Any = None):
+                """递增计数并返回带批次锚点的分析结果。"""
                 outer.calls += 1
                 return DocumentAnalysis(
                     summary=f"批次 {outer.calls}",
@@ -715,6 +779,7 @@ class _CountingLLM:
 
 
 def test_document_runner_map_reduce_merges_batches(tmp_path) -> None:
+    """长文按 chunk 切分成多批抽取，再把各批摘要与来源合并进最终结果。"""
     tool = _FakeTool(
         "document_read",
         "长文本内容。" * 200,
@@ -750,22 +815,28 @@ def test_document_runner_map_reduce_merges_batches(tmp_path) -> None:
 
 
 class _FakeKnowledgeStore:
+    """记录 save_doc_index / save_claims 调用的知识库桩。"""
+
     def __init__(self) -> None:
+        """初始化文档索引与结论记录列表。"""
         self.docs: list[dict[str, Any]] = []
         self.claims: list[tuple[str, str, list[dict[str, Any]]]] = []
 
     def save_doc_index(self, run_id: str, doc_id: str, **kwargs: Any) -> str:
+        """记录文档索引并返回保存成功。"""
         self.docs.append({"run_id": run_id, "doc_id": doc_id, **kwargs})
         return "saved"
 
     def save_claims(
         self, run_id: str, artifact_id: str, claims: list[dict[str, Any]]
     ) -> str:
+        """记录结论与证据并返回保存成功。"""
         self.claims.append((run_id, artifact_id, claims))
         return "saved"
 
 
 def test_document_runner_persists_doc_index_and_claims(tmp_path) -> None:
+    """给定知识库时，文档索引与结论-证据都按 run_id 落库。"""
     tool = _FakeTool(
         "document_read",
         "[PDF p.1] 折扣逻辑位于 pricing.py",
@@ -812,6 +883,8 @@ def test_document_runner_persists_doc_index_and_claims(tmp_path) -> None:
 
 
 class _RetrievalStore:
+    """检索桩：固定返回一条证据并渲染成已知文本，便于断言注入内容。"""
+
     def search(
         self,
         run_id: str,
@@ -821,6 +894,7 @@ class _RetrievalStore:
         embedder: Any = None,
         mode: str = "lexical",
     ) -> list[dict[str, Any]]:
+        """返回固定的检索命中，模拟知识库检索。"""
         return [
             {
                 "kind": "claims",
@@ -832,10 +906,12 @@ class _RetrievalStore:
         ]
 
     def render_search(self, run_id: str, results: list[dict[str, Any]]) -> str:
+        """返回渲染后的检索结果文本。"""
         return "[知识检索] 检索到的关键证据"
 
 
 def test_author_runner_auto_injects_retrieved_evidence(tmp_path) -> None:
+    """author 写报告前自动检索并注入宿主证据到提示词。"""
     export = _FakeTool(
         "report_export",
         "已生成",
@@ -869,6 +945,7 @@ def test_author_runner_auto_injects_retrieved_evidence(tmp_path) -> None:
 
 
 def test_author_runner_receives_claim_and_quote_evidence(tmp_path) -> None:
+    """依赖上下文里的结论与原文 quote 都会进入 author 的提示词。"""
     export = _FakeTool(
         "report_export",
         "已生成",
@@ -922,6 +999,7 @@ def test_author_runner_receives_claim_and_quote_evidence(tmp_path) -> None:
 
 
 def test_document_runner_understands_embedded_images(tmp_path) -> None:
+    """文档里嵌入的图片会调用图像理解工具，并按 image_path 逐个处理。"""
     read = _FakeTool(
         "document_read",
         "正文",
@@ -959,6 +1037,7 @@ def test_document_runner_understands_embedded_images(tmp_path) -> None:
 
 
 def test_document_runner_uses_vision_for_scanned_pdf(tmp_path) -> None:
+    """扫描件（needs_ocr）先渲染成页图，再交给图像工具识别文字。"""
     read = _FakeTool(
         "document_read",
         "[PDF p.1] （无文本层）",
@@ -999,6 +1078,7 @@ def test_document_runner_uses_vision_for_scanned_pdf(tmp_path) -> None:
 
 
 def test_document_runner_without_content_fails(tmp_path) -> None:
+    """读不到任何内容时 worker 判 failed，并说明没有可分析内容。"""
     tool = _FakeTool(
         "document_read",
         "不支持的格式",
@@ -1023,6 +1103,7 @@ def test_document_runner_without_content_fails(tmp_path) -> None:
 
 
 def test_vision_runner_uses_image_tool(tmp_path) -> None:
+    """vision worker 调图像工具，产出摘要并以 image 作为来源锚点。"""
     tool = _FakeTool(
         "image_inspect",
         "图中是折线图",
@@ -1046,6 +1127,7 @@ def test_vision_runner_uses_image_tool(tmp_path) -> None:
 
 
 def test_author_runner_exports_report(tmp_path) -> None:
+    """author 用 report_export 导出报告，透传格式/模板并把证据引用写进正文。"""
     tool = _FakeTool(
         "report_export",
         "已生成",
@@ -1089,6 +1171,7 @@ def test_author_runner_exports_report(tmp_path) -> None:
 
 
 def test_author_runner_rejects_output_outside_write_scope(tmp_path) -> None:
+    """输出路径不在 write_scope 内时直接失败，不调用导出工具。"""
     tool = _FakeTool(
         "report_export",
         "不该被调用",
@@ -1118,6 +1201,7 @@ def test_author_runner_rejects_output_outside_write_scope(tmp_path) -> None:
 
 
 def test_author_runner_marks_partial_when_self_check_fails(tmp_path) -> None:
+    """自检不通过时结果标 partial，且自检与最终复核用同一套必需章节。"""
     export = _FakeTool(
         "report_export",
         "已生成",
@@ -1151,9 +1235,14 @@ def test_author_runner_marks_partial_when_self_check_fails(tmp_path) -> None:
 
 
 class _ReviewLLM:
+    """固定返回「证据不足」的复核 LLM 桩。"""
+
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+        """返回固定判定为不支持的证据审查桩。"""
         class _Structured:
+            """返回固定证据审查结果的内部桩。"""
             async def ainvoke(self, messages: Any, config: Any = None):
+                """返回固定判定为不支持的证据审查。"""
                 return EvidenceReview(
                     supported=False,
                     issues=["第 3 条结论没有引用支撑"],
@@ -1164,6 +1253,7 @@ class _ReviewLLM:
 
 
 def test_report_review_runner_runs_optional_llm_review(tmp_path) -> None:
+    """开启 LLM 复核时，证据不足会以「未通过」记进 findings 并降为 partial。"""
     check = _FakeTool(
         "report_check", "校验通过", {"kind": "report", "ok": True}
     )
@@ -1194,6 +1284,7 @@ def test_report_review_runner_runs_optional_llm_review(tmp_path) -> None:
 
 
 def test_report_review_runner_uses_report_check(tmp_path) -> None:
+    """未开 LLM 复核时只跑 report_check，通过即 success 并回报文件。"""
     tool = _FakeTool(
         "report_check",
         "校验通过",
@@ -1217,6 +1308,7 @@ def test_report_review_runner_uses_report_check(tmp_path) -> None:
 
 
 def test_dependency_context_respects_total_budget() -> None:
+    """依赖上下文的总字符数受 max_chars 约束，超出时截断并注明。"""
     context = {
         "tasks": [
             {
@@ -1243,6 +1335,7 @@ def test_dependency_context_respects_total_budget() -> None:
 
 
 def test_dependency_context_truncates_long_summary() -> None:
+    """单条超长摘要也被截到预算内，不会整段灌进上下文。"""
     context = {
         "tasks": [
             {

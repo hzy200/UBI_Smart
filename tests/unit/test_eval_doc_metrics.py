@@ -16,6 +16,7 @@ from doc_metrics import (  # noqa: E402
 
 
 def test_coverage_metrics_expands_ranges() -> None:
+    """覆盖指标把 "1-5" 这类区间展开成页数，覆盖率 = 已读/总页数。"""
     metrics = coverage_metrics(
         {
             "status": "partial",
@@ -38,6 +39,7 @@ def test_coverage_metrics_expands_ranges() -> None:
 
 
 def test_citation_metrics_counts_anchors_and_quotes() -> None:
+    """引用指标既数总数也数带 anchor 的比例；空 anchor/quote 不计入有锚。"""
     metrics = citation_metrics(
         [
             {"path": "a.pdf", "anchor": "page=1", "quote": "原文"},
@@ -51,6 +53,7 @@ def test_citation_metrics_counts_anchors_and_quotes() -> None:
 
 
 def test_evidence_coverage_matches_path_and_anchor() -> None:
+    """证据覆盖按 (path, anchor) 精确匹配：路径对但锚点不同不算被支撑。"""
     metrics = evidence_coverage(
         [
             {"evidence_path": "a.pdf", "anchor": "page=1"},
@@ -65,6 +68,7 @@ def test_evidence_coverage_matches_path_and_anchor() -> None:
 
 
 def test_summarize_document_run_combines_metrics() -> None:
+    """汇总入口把覆盖与引用指标组合进同一份 run 摘要。"""
     summary = summarize_document_run(
         {
             "task_id": "d1",

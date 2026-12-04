@@ -7,6 +7,7 @@ from ubismart.security.secrets import redact_secrets, secret_kinds
 
 
 def test_redacts_common_tokens() -> None:
+    """常见 OpenAI、GitHub、AWS token 被脱敏，种类按固定顺序识别。"""
     text = (
         "sk-abcdefghijklmnopqrstuvwxyz123456 "
         "ghp_abcdefghijklmnopqrstuvwxyz "
@@ -26,6 +27,7 @@ def test_redacts_common_tokens() -> None:
 
 
 def test_redacts_assigned_password_but_keeps_key_name() -> None:
+    """赋值密码被抹掉，但键名保留。"""
     redacted = redact_secrets('password = "hunter2hunter2"')
 
     assert "hunter2hunter2" not in redacted
@@ -33,6 +35,7 @@ def test_redacts_assigned_password_but_keeps_key_name() -> None:
 
 
 def test_redacts_database_url_credentials() -> None:
+    """数据库 URL 中的密码被脱敏，用户与主机保留。"""
     text = "DATABASE_URL=postgres://app:hunter2hunter2@db.internal:5432/app"
 
     redacted = redact_secrets(text)
@@ -54,6 +57,7 @@ def test_does_not_redact_environment_references() -> None:
 
 
 def test_redacts_slack_and_google_tokens() -> None:
+    """Slack 与 Google token 被脱敏。"""
     text = "xoxb-1234567890-abcdefghij AIza" + "a" * 35
 
     redacted = redact_secrets(text)
@@ -63,6 +67,7 @@ def test_redacts_slack_and_google_tokens() -> None:
 
 
 def test_audit_args_are_redacted_and_truncated() -> None:
+    """审计参数先脱敏再截断，嵌套字段也被覆盖。"""
     args = {
         "content": 'token = "abcdefgh12345678"\n' + "x" * 1_000,
         "nested": {"api_key": "sk-abcdefghijklmnopqrstuvwxyz123456"},
@@ -76,6 +81,7 @@ def test_audit_args_are_redacted_and_truncated() -> None:
 
 
 def test_truncate_redacts_before_cutting() -> None:
+    """截断前先脱敏，避免密钥被截半后漏出。"""
     text = "prefix " + "sk-" + "a" * 30
 
     assert "sk-" not in truncate(text, max_chars=10)

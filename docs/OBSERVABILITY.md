@@ -45,6 +45,10 @@ A2 与 A3 都暴露 Prometheus text exposition：
 | `agent_event_loop_lag_seconds` / `_events_total` | gauge / counter | — | 控制面事件循环 lag |
 | `agent_process_runs_total` / `agent_process_active` | counter / gauge | `outcome` | 进程兜底任务 |
 | `agent_lease_waiters_rejected_total` | counter | `pool` | 有界池等待队列满的快速失败 |
+| `skill_index_errors_total` | counter | `reason` | 技能索引/包校验失败（invalid/missing/hash_mismatch/load） |
+| `skill_read_total` | counter | `skill`, `outcome` | `skill_read` 调用与失败 |
+| `control_reconcile_total` | counter | `kind` | 启动对账清理的过期租约/幂等键数量 |
+| `control_idempotency_running_active` | gauge | — | 启动时仍处于 `running` 的幂等键（可能属于其他实例） |
 | `agent_library_search_total` / `agent_library_search_hits_total` | counter | `mode`, `outcome` / `mode`, `hit` | 检索量、失败与命中率 |
 | `agent_library_search_p95_ms` | gauge | `mode` | 进程内最近 512 次检索的 p95 |
 | `agent_library_ingest_total` / `agent_library_failures_total` | counter | `action`, `outcome` / `stage` | 摄取/重建完成与失败 |
@@ -102,6 +106,10 @@ A2 与 A3 都暴露 Prometheus text exposition：
 跑偏回归集写在审计目录 `regression.jsonl`，`kind` 包括
 `abort:<phase>`、`verify_fail`、`loop_detected`、`invalid_steps`；只记结构化
 摘要与指标，不记提示词/工具原文。
+
+`/readyz` 的 `checks.reconcile` 会带出启动对账结果
+（`idempotency_expired` / `idempotency_running` 等），值班可直接看到
+“卡在 running”的遗留状态。
 
 ## 2. 日志
 

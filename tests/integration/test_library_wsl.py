@@ -16,6 +16,7 @@ from ubismart.sandbox.wsl_exec import WslSandbox
 def test_library_store_roundtrip_on_wsl(
     require_wsl: WslSandbox, tmp_path
 ) -> None:
+    """资料库在真实 WSL 上完成摄取、检索、列举与删除的闭环。"""
     sandbox = require_wsl
     root = f"{sandbox.home()}/.agent-library-test-{uuid.uuid4().hex[:8]}"
     sandbox.ensure_directory(root)

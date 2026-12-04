@@ -46,14 +46,18 @@ _AUTO_HINTS = (
 
 @dataclass(slots=True)
 class PlanReview:
+    """计划评审结论：`ok` 为是否通过，`reasons` 为阻塞原因（稳定顺序）。"""
+
     ok: bool
     reasons: list[str]
 
     def as_dict(self) -> dict[str, Any]:
+        """转成可回灌给规划模型/事件的字典。"""
         return {"ok": self.ok, "reasons": list(self.reasons)}
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
+    """把 dict / pydantic 模型统一成普通字典；其它类型返回空字典。"""
     if isinstance(value, dict):
         return dict(value)
     if hasattr(value, "model_dump"):
@@ -65,6 +69,7 @@ def _as_dict(value: Any) -> dict[str, Any]:
 
 
 def _string_list(value: Any) -> list[str]:
+    """把标量/序列统一成去空白、去空项的非空字符串列表。"""
     if isinstance(value, str):
         value = [value]
     if not isinstance(value, (list, tuple, set)):
@@ -73,11 +78,13 @@ def _string_list(value: Any) -> list[str]:
 
 
 def infer_auto(rule: str) -> bool:
+    """按关键词猜测一条验收规则是否能自动判定（兜底，非精确语义）。"""
     text = str(rule or "").lower()
     return any(hint in text for hint in _AUTO_HINTS)
 
 
 def _acceptance_entry(value: Any) -> dict[str, Any] | None:
+    """把字符串/字典形式的验收规则归一成 `{rule, auto}`；空规则返回 None。"""
     if isinstance(value, str):
         rule = value.strip()
         return {"rule": rule, "auto": infer_auto(rule)} if rule else None
@@ -93,6 +100,7 @@ def _acceptance_entry(value: Any) -> dict[str, Any] | None:
 
 
 def _normalize_acceptance(values: Iterable[Any]) -> list[dict[str, Any]]:
+    """归一化验收规则并按规则文本（小写）去重，保留首次出现顺序。"""
     result: list[dict[str, Any]] = []
     seen: set[str] = set()
     for value in values or []:
@@ -129,6 +137,7 @@ def _origin_rule(task: dict[str, Any], index: int) -> dict[str, Any]:
 
 
 def _task_acceptance_rules(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """汇总各任务自身验收；既无 acceptance 也无 ref 的任务补一条兜底规则。"""
     rules: list[dict[str, Any]] = []
     for index, task in enumerate(tasks):
         for value in task.get("acceptance") or []:
@@ -141,6 +150,7 @@ def _task_acceptance_rules(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _task_side_effects(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """从任务图推导副作用：每个 write_scope 视为一次可补偿的文件写。"""
     effects: list[dict[str, Any]] = []
     for task in tasks:
         task_id = str(task.get("id", ""))
@@ -160,6 +170,7 @@ def _task_side_effects(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _normalize_side_effects(values: Iterable[Any]) -> list[dict[str, Any]]:
+    """归一化副作用；未知 kind 一律降级为 external，缺 target 的丢弃。"""
     effects: list[dict[str, Any]] = []
     for value in values or []:
         if isinstance(value, str):
@@ -272,6 +283,7 @@ def validate_nested_plan(
 
 
 def _goal_key(text: Any) -> str:
+    """目标归一化键：小写 + 压缩空白，用于判断“目标重复”。"""
     return " ".join(str(text or "").strip().lower().split())
 
 

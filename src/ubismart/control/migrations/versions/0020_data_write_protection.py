@@ -25,6 +25,7 @@ _TRIGGER = "trg_control_users_no_delete"
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -38,11 +39,13 @@ def _set_version(value: str) -> None:
 
 
 def upgrade() -> None:
+    """MySQL 上创建 control_users 的 BEFORE DELETE 禁用触发器，版本号置 20。"""
     if op.get_context().as_sql:
         _set_version("20")
         return
     bind = op.get_bind()
     if bind.dialect.name == "mysql":
+        # 先删后建，保证重复执行时幂等。
         op.execute(f"DROP TRIGGER IF EXISTS {_TRIGGER}")
         op.execute(
             f"""
@@ -57,6 +60,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """MySQL 上移除禁用触发器，版本号回到 19。"""
     if op.get_context().as_sql:
         _set_version("19")
         return

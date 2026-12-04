@@ -48,6 +48,9 @@ def verify_context(
         sign_context(header, key), str(signature)
     )
 
+# A3 对 A2 宣称的能力清单：按能力分组列出声明的操作名。A2 启动时用
+# `check_compatibility` + `AgentMeta.has()` 做能力协商；保守调用方只应
+# 调用这里声明过的项（未声明的端点仍可能可达，但不保证契约稳定）。
 AGENT_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "run_lifecycle": (
         "runs",
@@ -100,6 +103,13 @@ AGENT_CAPABILITIES: dict[str, tuple[str, ...]] = {
 
 @dataclass(slots=True)
 class AgentContext:
+    """A2 发给 A3 的运行上下文，经 base64 的 `X-Agent-Context` 头传递。
+
+    这是内部 API 的身份与路由载体：租户/用户/工作区/访问模式，以及本次
+    运行短期注入的 provider 密钥。A3 只信任 HMAC 验签后的内容（见
+    `verify_context`），并且不据此直接放行任意宿主路径。
+    """
+
     tenant: str = "local"
     user: str = "local"
     workspace: str = ""
@@ -118,15 +128,18 @@ class AgentContext:
     api_keys: dict[str, str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
+        """把缺省 api_keys 规范化为空字典，避免共享可变默认值。"""
         if self.api_keys is None:
             self.api_keys = {}
 
     def to_header(self) -> str:
+        """序列化成 base64url 的 `X-Agent-Context` 头值（UTF-8 JSON）。"""
         raw = json.dumps(asdict(self), ensure_ascii=False)
         return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
 
     @classmethod
     def from_header(cls, value: str) -> AgentContext:
+        """从 `X-Agent-Context` 头值解析；非 dict 的 JSON 抛 ValueError。"""
         raw = base64.urlsafe_b64decode(str(value).encode("ascii")).decode(
             "utf-8"
         )
@@ -158,6 +171,8 @@ class AgentContext:
 
 @dataclass(slots=True)
 class AgentRunRequest:
+    """一次运行请求：运行上下文 + 会话 thread_id + 用户 prompt。"""
+
     context: AgentContext
     thread_id: str
     prompt: str
@@ -165,6 +180,12 @@ class AgentRunRequest:
 
 @dataclass(frozen=True)
 class AgentMeta:
+    """A3 的版本与能力元信息，A2 启动时经 `/v1/meta` 读取。
+
+    `api_version` 是内部协议主版本，必须与控制面一致；`version` 是包版本，
+    不同只警告。`capabilities` 是 `AGENT_CAPABILITIES` 的可达子集。
+    """
+
     version: str = ""
     api_version: int = 0
     service: str = "agent-server"
@@ -173,6 +194,11 @@ class AgentMeta:
 
     @classmethod
     def from_dict(cls, data: Any) -> AgentMeta:
+        """从 `/v1/meta` 的 JSON 构造；缺失/非法字段按保守默认处理。
+
+        `api_version` 非整数时抛 ValueError（版本判断不能猜）；能力列表
+        只保留字典形式的列表项，其余忽略。
+        """
         if not isinstance(data, dict):
             raise ValueError("Agent meta 不是 JSON 对象")
         try:
@@ -194,6 +220,7 @@ class AgentMeta:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """序列化为 `/v1/meta` 响应体（JSON 可序列化）。"""
         return {
             "service": self.service,
             "version": self.version,
@@ -203,11 +230,14 @@ class AgentMeta:
         }
 
     def has(self, group: str, item: str) -> bool:
+        """判断 A3 是否声明了 `group` 分组下的 `item` 能力。"""
         return item in self.capabilities.get(group, ())
 
 
 @dataclass(frozen=True)
 class Compatibility:
+    """A2↔A3 版本兼容结论：`ok=False` 时 A2 应拒绝连接。"""
+
     ok: bool
     reason: str = ""
     warning: str = ""

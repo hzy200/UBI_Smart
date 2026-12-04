@@ -28,6 +28,13 @@ _LOG = logging.getLogger(__name__)
 
 
 class AcceptedHostCaller:
+    """同步工具层调用 A2L 的桥：把协程投递到 acceptor 事件循环并等结果。
+
+    每个 A2L 连接复用一个实例，从而共享本地 grant 缓存（`GrantCache`），
+    避免每次工具调用都重新走本地授权。连接断开时必须 `close()` 清缓存，
+    重连后强制重新授权，防止旧授权跨连接被复用。
+    """
+
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
@@ -36,6 +43,7 @@ class AcceptedHostCaller:
         client_id: str,
         request_timeout_s: float = 30.0,
     ) -> None:
+        """保存事件循环、客户端、ID 与超时，并新建 grant 缓存。"""
         self.loop = loop
         self.client = client
         self.client_id = str(client_id)
@@ -43,6 +51,7 @@ class AcceptedHostCaller:
         self._grants = GrantCache()
 
     def _run(self, coro, *, timeout: float | None = None):
+        """把协程调度到 acceptor 循环并阻塞等待；默认在请求超时上留 5s 余量。"""
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         return future.result(timeout=timeout or self.request_timeout_s + 5)
 
@@ -54,6 +63,7 @@ class AcceptedHostCaller:
         payload: dict[str, Any],
         grant_id: str = "",
     ) -> dict[str, Any]:
+        """执行一次 host typed op；离线时立即 `GATEWAY_OFFLINE`，不排队。"""
         if not self.client.is_online:
             raise BrokerOpError(GATEWAY_OFFLINE, "A2L 不在线")
         return call_with_grant(
@@ -70,10 +80,18 @@ class AcceptedHostCaller:
 
     def close(self) -> None:
         # 连接断开时清掉缓存，重连后必须重新走本地授权。
+        """清空本地 grant 缓存，重连后需重新授权。"""
         self._grants.clear_all()
 
 
 class HostBrokerAcceptor:
+    """A3 侧接受 A2L 外连的监听端，持有多个连接的 client/caller。
+
+    在独立线程跑事件循环，对工具层暴露同步 `caller_for()`。设备台账启用时
+    后台周期重载并断开被吊销/失效的连接，`require_encrypted` 等要求由底层
+    client 在校验 hello 时强制（fail closed）。
+    """
+
     def __init__(
         self,
         *,
@@ -91,6 +109,7 @@ class HostBrokerAcceptor:
         device_registry: DeviceRegistry | None = None,
         device_reload_s: float = 2.0,
     ) -> None:
+        """保存监听/安全参数并初始化连接与任务状态。"""
         self.host = host
         self.port = int(port)
         self.client_id = client_id
@@ -120,17 +139,20 @@ class HostBrokerAcceptor:
         self._closed = False
 
     def start(self) -> int:
+        """启动监听线程并等待就绪；返回实际监听端口（`port=0` 时系统分配）。"""
         self._thread.start()
         if not self._ready.wait(10):
             raise RuntimeError("A2L acceptor 启动超时")
         return self.port
 
     def _run_loop(self) -> None:
+        """线程入口：初始化循环、启动服务后进入 run_forever。"""
         asyncio.set_event_loop(self.loop)
         self.loop.run_until_complete(self._start())
         self.loop.run_forever()
 
     async def _start(self) -> None:
+        """在循环内真正开始监听；有台账时启动设备巡检任务并置就绪。"""
         self._server, self.port = await start_tcp_server(
             self._on_connection,
             host=self.host,
@@ -173,6 +195,7 @@ class HostBrokerAcceptor:
         return ""
 
     async def _watch_devices(self) -> None:
+        """周期重载设备台账，对不再被授权的在线连接执行断开。"""
         assert self.device_registry is not None
         while not self._closed:
             await asyncio.sleep(self.device_reload_s)
@@ -194,6 +217,7 @@ class HostBrokerAcceptor:
     async def _drop_client(
         self, broker_id: str, client: HostBrokerClient
     ) -> None:
+        """移除并关闭一个连接及其 caller；caller.close 会清掉本地 grant 缓存。"""
         self._clients.pop(broker_id, None)
         self._client_ids.pop(broker_id, None)
         caller = self._callers.pop(broker_id, None)
@@ -202,6 +226,12 @@ class HostBrokerAcceptor:
         await client.close()
 
     async def _on_connection(self, transport: TcpTransport) -> None:
+        """接入一台 A2L：握手 → 设备校验 → 登记，然后驻留直到断线。
+
+        设备校验失败时直接返回（底层 transport 会在 finally 关闭），不让未
+        授权的连接进入 `_clients`。同一 broker_id 重连会关闭旧连接，避免
+        僵尸连接抢占。
+        """
         client = HostBrokerClient(
             transport,
             client_id=self.client_id,
@@ -253,9 +283,11 @@ class HostBrokerAcceptor:
             await client.close()
 
     def clients(self) -> list[str]:
+        """返回当前在线的 broker_id 列表（已排序）。"""
         return sorted(self._clients)
 
     def caller_for(self, broker_id: str) -> AcceptedHostCaller | None:
+        """取得（或惰性创建）该连接的同步 caller；连接不存在返回 None。"""
         key = str(broker_id or "")
         client = self._clients.get(key)
         if client is None:
@@ -273,9 +305,11 @@ class HostBrokerAcceptor:
         return caller
 
     def stop(self) -> None:
+        """优雅停机：取消巡检、关闭所有连接、停服务并结束循环线程。"""
         self._closed = True
 
         async def _stop() -> None:
+            """异步收尾：取消巡检、关闭所有连接并清空缓存。"""
             if self._watch_task is not None:
                 self._watch_task.cancel()
                 try:

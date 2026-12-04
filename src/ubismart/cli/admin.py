@@ -11,6 +11,7 @@ import typer
 
 
 def register_admin_commands(app: typer.Typer, console) -> None:
+    """把 `admin` 命令组挂到根 app；仅用于冷启动创建首个企业账号。"""
     admin_app = typer.Typer(
         add_completion=False,
         no_args_is_help=True,

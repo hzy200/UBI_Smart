@@ -19,6 +19,7 @@ import pytest
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 
 from ubismart.control.accounts import SessionStore, UserStore
 from ubismart.control.backup import backup, restore
@@ -51,6 +52,7 @@ def _same_database(left: str, right: str) -> bool:
 
 
 def _url() -> str:
+    """取测试库 URL；缺配置、库名不含 test、或与业务库同库时跳过。"""
     url = os.environ.get("AGENT_TEST_MYSQL_URL", "").strip()
     if not url:
         pytest.skip(
@@ -71,6 +73,7 @@ def _url() -> str:
 
 
 def _reset(url: str) -> None:
+    """清空测试库：DROP 掉所有表，保证每个用例从零开始。"""
     engine = create_engine(url, future=True)
     try:
         with engine.begin() as connection:
@@ -82,12 +85,14 @@ def _reset(url: str) -> None:
 
 
 def _head(url: str) -> str:
+    """读取迁移脚本的当前 head 版本号。"""
     head = ScriptDirectory.from_config(alembic_config(url)).get_current_head()
     assert head
     return str(head)
 
 
 def test_mysql_upgrade_store_backup_restore(tmp_path: Path) -> None:
+    """迁移、账号/会话/凭据/配额写入、备份与恢复在真实 MySQL 上闭环。"""
     url = _url()
     _reset(url)
     head = _head(url)
@@ -174,5 +179,38 @@ def test_mysql_upgrade_store_backup_restore(tmp_path: Path) -> None:
         )
         store.close()
         assert current_revision(url) == head
+    finally:
+        _reset(url)
+
+
+def test_mysql_control_users_before_delete_trigger_blocks_delete() -> None:
+    """0020 的 BEFORE DELETE 触发器让账号删除在数据库层直接失败。"""
+    url = _url()
+    _reset(url)
+    try:
+        upgrade(url)
+        store = ControlStore(url, auto_create=False)
+        try:
+            UserStore(store.engine).create(
+                "deleteme", "password-123", email="d@example.com"
+            )
+            with pytest.raises(DBAPIError):
+                with store.engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "DELETE FROM control_users "
+                            "WHERE username = 'deleteme'"
+                        )
+                    )
+            with store.engine.connect() as connection:
+                remaining = connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM control_users "
+                        "WHERE username = 'deleteme'"
+                    )
+                ).scalar_one()
+            assert remaining == 1
+        finally:
+            store.close()
     finally:
         _reset(url)

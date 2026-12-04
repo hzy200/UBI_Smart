@@ -176,8 +176,7 @@ tests: tests/unit/test_scheduler.py::test_shared_file_implement_still_waits_for_
 
 验收锚点已写入
 [`../acceptance/acceptance-criteria.yaml`](../acceptance/acceptance-criteria.yaml)
-的 `REQ-224` / `REQ-225`（当前 `status: planned`，实现后改为 `implemented`
-并补上 `tests:`）。
+的 `REQ-224` / `REQ-225`（`status: implemented`，已补上 `tests:`）。
 
 ## 9. 替代方案与代价
 

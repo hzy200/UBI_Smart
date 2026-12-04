@@ -1,4 +1,18 @@
-"""任务图生成与重规划。"""
+"""orchestrator 的规划节点：把用户请求拆成可调度的任务图并做确定性兜底。
+
+`make_plan_tasks_node` 返回的节点按序完成：
+
+1. 读仓库画像/变更契约，决定 write/document/fix/replan 模式与写波次窗口；
+2. 调规划 LLM，或复用 `select_workflow` 预取的任务图（`_acquire_tasks`）；
+3. 宿主校验：`_salvage_task_graph` 做无歧义修正，`validate_tasks` 做结构
+   校验；失败先让模型带着错误修复一次（`_repair_degraded_plan`），仍失败
+   才确定性降级（单 implement / 文档兜底），并显式标记 degraded；
+4. S2 归一化 `TaskContract`、S4 独立评审、S5 预估卡（评审与预估并行）；
+5. 输出窄状态：tasks/status/contract/评审/预估/plan_version 等。
+
+不变量：`unknown` 非空的契约不会进入 scheduler；`plan_version` 每次递增
+让旧审批卡失效；模型产出的预算字段不可信，需在派发时夹紧。
+"""
 
 from __future__ import annotations
 
@@ -330,6 +344,11 @@ def _ensure_repo_map(
     request: str,
     knowledge_run_id: str = "",
 ) -> None:
+    """按需补建 repo_map，并原地写入 `summary`。
+
+    deep 模式需要架构信号时同步调用；失败按空串继续，worker 仍可从零
+    搜索。副作用是修改传入的 `summary`。
+    """
     # lazy 模式下 survey 没有构建 repo_map；确认要编排后在这里补一次，
     # 失败按空串继续（worker 仍可从零搜索）。
     if repo_map_builder is None or summary.get("repo_map"):
@@ -345,6 +364,11 @@ def _ensure_repo_map(
 def _plan_windows(
     settings: Settings, contract_waves: list[Any]
 ) -> tuple[bool, int]:
+    """计算生效的顺序写开关与最大写波次数。
+
+    变更契约本身含多波时强制开启顺序写；最大 stage 取配置、deep 模式与
+    契约波次三者的较大值，避免契约波次被配置截断。
+    """
     effective_sequential = bool(
         settings.orchestrator_sequential_writes or len(contract_waves) > 1
     )
@@ -416,6 +440,11 @@ def _salvage_task_graph(
 def _known_task_path(
     path: str, summary: dict[str, Any], *, allow_root_file: bool
 ) -> bool:
+    """判断任务给的路径是否可能存在于工作区。
+
+    `allow_root_file` 区分 inputs 与 write_scope：输入的根文件无法用目录
+    列表判断，宁可保留；write_scope 的根目录必须能在 top_dirs 找到。
+    """
     text = str(path).strip().replace("\\", "/").lstrip("./").rstrip("/")
     if not text:
         return True
@@ -488,6 +517,11 @@ def _validate_plan_tasks(
     effective_sequential: bool,
     repo_summary: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+    """准备、裁剪路径后做一次完整的宿主校验。
+
+    返回 (tasks, degraded, errors)；degraded=True 表示校验失败或模型自报
+    降级，调用方据此决定修复或兜底。被丢弃的路径会作为提示写回 errors。
+    """
     prepared, removed = _filter_task_paths(
         _prepare_tasks(
             raw, contract_waves, contract, effective_max_stages
@@ -523,6 +557,11 @@ def _write_mode(
     merged_any: bool,
     fix_mode: bool,
 ) -> bool:
+    """是否以写模式规划。
+
+    需要允许写、写开关打开、处于写工作流，且未合并过补丁；已合并实现
+    补丁后默认禁止再写，只有修复轮例外，避免在已有补丁上重复铺开写入。
+    """
     return bool(
         allow_write
         and settings.orchestrator_write_enabled
@@ -539,6 +578,11 @@ def _role_rules(
     author_mode: bool,
     write_mode: bool,
 ) -> tuple[str, str]:
+    """按模式拼出角色说明与写入规则，塞进规划提示。
+
+    文档模式优先于写模式：文档管线即便允许 author 写报告，也不走源码
+    写入规则。返回 (role_notes, write_rules)。
+    """
     if document_mode:
         role_notes = _DOCUMENT_ROLE_NOTES
         if author_mode:
@@ -580,6 +624,11 @@ def _build_plan_body(
     results: list[dict[str, Any]],
     merged_any: bool,
 ) -> str:
+    """组装规划 prompt 的用户消息正文。
+
+    依次注入请求、当前契约（用户 patch 后）、会话约束、恢复提示、仓库
+    画像与工作流；replan 附“已完成不要重复”清单，fix 时收窄为只修失败项。
+    """
     body = f"用户请求：{request}\n\n"
     current_contract = state.get("contract") or {}
     if isinstance(current_contract, dict) and current_contract:
@@ -628,6 +677,11 @@ async def _invoke_plan(
     retry_events: list[dict[str, Any]],
     label: str,
 ) -> Any:
+    """带重试地调用一次结构化规划。
+
+    重试交给 `retry_async`（外层不再叠加），重试事件追加到 `retry_events`
+    供审计；异常向上抛，由调用方决定降级。
+    """
     return await retry_async(
         lambda: structured.ainvoke(
             [
@@ -671,7 +725,14 @@ async def _acquire_tasks(
     list[str],
     dict[str, Any],
 ]:
+    """获取一次任务图：优先复用预取结果，否则调用规划 LLM。
+
+    返回 (raw_tasks, tasks, degraded, errors, raw_contract)。预取路径不再
+    付第二次 LLM 往返；LLM 调用失败时以空列表走校验降级，而不是抛出。
+    `raw_tasks` 保留给后续带错误反馈的修复轮。
+    """
     def validate(raw: list[Any]) -> tuple[list[dict[str, Any]], bool, list[str]]:
+        """用当前契约参数校验原始任务并返回可用任务。"""
         return _validate_plan_tasks(
             raw,
             contract_waves=contract_waves,
@@ -741,6 +802,12 @@ async def _repair_degraded_plan(
     effective_max_stages: int,
     repo_summary: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], bool, list[str], dict[str, Any]]:
+    """把校验错误反馈给模型，请求一次完整重规划。
+
+    仅在首次校验失败时调用；修复结果仍需重新过宿主校验。返回更新后的
+    (tasks, degraded, errors, contract)；修复失败时保留原任务/错误，并
+    把修复错误追加进去。
+    """
     # 校验失败时先给模型一次带错误反馈的修复机会；仍然失败才走
     # 确定性降级（write/document 的单任务兜底）。所有修复结果仍需
     # 重新经过 host 校验，安全边界不变。
@@ -808,6 +875,11 @@ def _fallback_write_plan(
     summary: dict[str, Any],
     settings: Settings,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+    """写模式的确定性兜底：单个覆盖源码顶层目录的 implement。
+
+    工作区没有可用 write_scope 时保留原任务并记一条错误；兜底图通过
+    校验才置 degraded=True，否则回退到原错误。
+    """
     fallback = _default_write_task(request, summary)
     if fallback is None:
         return (
@@ -830,6 +902,7 @@ def _fallback_write_plan(
 def _document_cap_errors(
     summary: dict[str, Any], fallback_tasks: list[dict[str, Any]]
 ) -> list[str]:
+    """记录文档/图片数量被上限截断的情况，供摘要说明缺口。"""
     available_docs = len(
         set(
             list(summary.get("uploads") or [])
@@ -867,6 +940,10 @@ def _fallback_document_plan(
     settings: Settings,
     author_mode: bool,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+    """文档模式的确定性兜底：每份文档/图片一个提取任务 + 汇总(+author)。
+
+    兜底图通过校验即置 degraded=True 并返回，同时把数量截断写进 errors。
+    """
     fallback_tasks = _default_document_tasks(
         request, summary, settings, allow_author=author_mode
     )
@@ -899,6 +976,7 @@ def _should_add_explore_tests(
     tasks: list[dict[str, Any]],
     settings: Settings,
 ) -> bool:
+    """只读单任务计划是否需要补一个“定位相关测试”的 explore。"""
     return bool(
         not degraded
         and not write_mode
@@ -911,6 +989,7 @@ def _should_add_explore_tests(
 def _append_explore_test(
     tasks: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
+    """追加一个 explore 任务，id 冲突时加 `-2` 后缀。"""
     used = {task["id"] for task in tasks}
     extra_id = "explore-tests"
     while extra_id in used:
@@ -931,6 +1010,7 @@ def _append_explore_test(
 def _prefix_task_ids(
     tasks: list[dict[str, Any]], prefix: str
 ) -> list[dict[str, Any]]:
+    """给任务 id 加前缀并同步改写 depends_on，避免跨轮撞 id。"""
     mapping = {str(task["id"]): f"{prefix}{task['id']}" for task in tasks}
     for task in tasks:
         old_id = str(task["id"])
@@ -948,6 +1028,10 @@ def _apply_replan(
     state: AgentState,
     settings: Settings,
 ) -> tuple[list[dict[str, Any]], str]:
+    """重规划：新任务加 `r<N>-` 前缀，拼到已完成任务之后并按上限截断。
+
+    已完成任务原样保留，保证 fan-in 仍能看到旧结果；返回 (tasks, 修订原因)。
+    """
     prefix = f"r{int(state.get('steering_replans', 1))}-"
     tasks = _prefix_task_ids(tasks, prefix)
     cap = max(settings.orchestrator_max_tasks - len(completed_tasks), 1)
@@ -960,6 +1044,7 @@ def _apply_replan(
 
 
 def _fix_prefix(state: AgentState) -> str:
+    """修复轮的任务 id 前缀，按已用修复轮次编号。"""
     return f"fx{max(1, int(state.get('orchestrator_fix_rounds_used', 1)))}-"
 
 
@@ -1009,6 +1094,7 @@ def _attach_task_context(
     summary: dict[str, Any],
     state: AgentState,
 ) -> None:
+    """把 repo_map（implement 按写范围裁剪）与知识产物 run id 下发到任务。"""
     # repo map / 知识产物 run id 随任务下发。
     repo_map = str(summary.get("repo_map") or "").strip()
     knowledge_run_id = str(
@@ -1033,6 +1119,7 @@ def _initial_status(
     completed_tasks: list[dict[str, Any]],
     existing_status: dict[str, str],
 ) -> dict[str, str]:
+    """新任务图的状态表：已完成任务沿用旧状态，其余从 pending 开始。"""
     keep_ids = {task["id"] for task in completed_tasks}
     return {
         task["id"]: (
@@ -1051,12 +1138,18 @@ def make_plan_tasks_node(
     allow_write: bool = False,
     repo_map_builder: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """构造 `plan_tasks` 节点。
+
+    外层负责重试，因此这里不再叠加重试。返回的节点把规划结果写成窄状态，
+    供 scheduler 与后续 fan-in 使用。
+    """
     # 外层 retry_async 已经负责重试；不要再叠一层。
     structured = with_json_output(llm, TaskGraph)
 
     async def plan_tasks(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """规划入口：按模式获取/校验/修复任务图，产出契约、评审与预估。"""
         request = request_of(state)
         summary = dict(state.get("repo_summary") or {})
         knowledge_run_id = str(
@@ -1290,6 +1383,7 @@ def make_plan_tasks_node(
                 if key in existing_contract:
                     task_contract[key] = existing_contract[key]
         async def _estimate_card() -> dict[str, Any]:
+            """S5 预估卡：规则先验 + 历史分桶，与评审并行；无任务时返回空。"""
             if not tasks or not settings.orchestrator_estimation_enabled:
                 return {}
             estimator = Estimator.from_settings(settings)
@@ -1311,6 +1405,7 @@ def make_plan_tasks_node(
         # 预估是只读的磁盘/分位数计算；与纯规则的计划评审并行。
         estimation_task = asyncio.create_task(_estimate_card())
         def _review() -> PlanReview:
+            """确定性计划评审 + 嵌套约束校验；关闭评审时直接 pass。"""
             result = (
                 review_plan(task_contract, tasks, request=request)
                 if settings.orchestrator_plan_review

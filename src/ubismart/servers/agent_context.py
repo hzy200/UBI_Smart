@@ -30,6 +30,13 @@ from ubismart.workspace.model import normalize_workspace_kind
 
 
 class AgentRuntimeFactory:
+    """按 A2 下发的 `AgentContext` 构造隔离的 A3 runtime。
+
+    A3 不信任 context 里的任意路径：租户目录由 `agent_data_root` 推导，
+    `library_root` 需经 `_validated_library_root` 校验；host 工作区还必须
+    有已连接的 A2L caller（真实盘符目录只存在客户端侧）。
+    """
+
     def __init__(
         self,
         settings: Settings,
@@ -37,6 +44,11 @@ class AgentRuntimeFactory:
         *,
         host_broker_acceptor: Any | None = None,
     ) -> None:
+        """保存进程级配置与 runtime 构造函数。
+
+        `host_broker_acceptor` 为 None 时无法服务 host 工作区；测试可注入
+        替身 `runtime_factory` 以免真正拉起图/沙箱。
+        """
         self.settings = settings
         self.runtime_factory = runtime_factory
         self.host_broker_acceptor = host_broker_acceptor
@@ -44,6 +56,11 @@ class AgentRuntimeFactory:
     def tenant_settings(
         self, context: AgentContext, *, validate_library_root: bool = False
     ) -> Settings:
+        """派生单租户配置副本（审计/checkpoint/steering/memory 均在租户目录下）。
+
+        参数 `validate_library_root=True` 时额外校验/推导资料库根（开销更大，
+        只在真正构造 runtime 时使用）。副作用：会 `mkdir` 租户数据根。
+        """
         tenant = _safe_tenant(context.tenant)
         base = Path(
             self.settings.agent_data_root
@@ -71,6 +88,9 @@ class AgentRuntimeFactory:
 
         A2 是认证与租户来源，但 A3 不能把任意绝对路径当成事实：一旦
         内部 token/HMAC 泄漏，未校验的 root 会变成跨租户读删的入口。
+
+        返回已归一化的绝对路径；单租户（`local`）可沿用配置根，多租户必须
+        落在 `<base>/<tenant>` 之内。不合法时抛 `HTTPException`（400/403）。
         """
         tenant = _safe_tenant(context.tenant)
         requested = str(context.library_root or "").strip()
@@ -135,6 +155,14 @@ class AgentRuntimeFactory:
         return requested
 
     def new(self, context: AgentContext) -> AgentRuntime:
+        """按工作区类型构造 runtime（sandbox 本地执行 / host 经 A2L 代执行）。
+
+        host 路径会组装 `HostFileAccess`/`HostFs`/`HostSnapshotStore` 与
+        `HostExecutionBackend`，并把工作目录换到 A3 侧的占位根；sandbox 在
+        未启用工作区注册表时负责创建目录，启用时只校验不创建。
+
+        异常：不可信 profile 下的 host（400）、A2L 未启用/未连接（503）。
+        """
         kind = normalize_workspace_kind(context.workspace_kind)
         profile = str(self.settings.security_profile or "").lower()
         if kind == "host" and profile == "untrusted":

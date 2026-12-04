@@ -145,3 +145,47 @@ export interface WorkspaceAcl {
   granted_by: string;
   created_at: string;
 }
+
+export interface SkillVersion {
+  skill_id: string;
+  version: string;
+  sha256: string;
+  size_bytes: number;
+  unpacked_size: number;
+  file_count: number;
+  storage_key: string;
+  uploaded_by: string;
+  uploaded_at: string;
+  approval_status: 'pending' | 'approved' | 'rejected';
+  approved_by: string;
+  approved_at: string;
+  reject_reason: string;
+  state: 'inactive' | 'active' | 'superseded';
+  activated_at: string;
+  superseded_at: string;
+}
+
+export interface SkillRow {
+  skill_id: string;
+  name: string;
+  description: string;
+  status: 'active' | 'disabled' | 'deleted';
+  current_version: string;
+  scope: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  versions: SkillVersion[];
+}
+
+export interface SkillPreview {
+  skill_id: string;
+  version: string;
+  sha256: string;
+  storage_key?: string;
+  manifest: Record<string, unknown>;
+  files: Array<{ path: string; sha256: string; size: number }>;
+  skill_md: string;
+  approval_status?: string;
+  uploaded_by?: string;
+}

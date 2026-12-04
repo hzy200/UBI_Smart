@@ -29,13 +29,15 @@ class ResourceLimits:
     虚拟地址空间，贸然开启会把正常构建直接打死。
     """
 
-    cpu_seconds: int = 600
-    memory_mb: int = 0
-    max_file_mb: int = 512
-    max_processes: int = 1024
+    # 各字段单位相异，注释写明，避免把内存 MB 与文件 MB 混用。
+    cpu_seconds: int = 600   # `ulimit -t`：整条命令可消耗的 CPU 秒数
+    memory_mb: int = 0       # `ulimit -v`：虚拟地址空间上限（MB），默认关
+    max_file_mb: int = 512   # `ulimit -f`：单个文件大小上限（MB）
+    max_processes: int = 1024  # `ulimit -u`：进程/线程数上限
 
     @property
     def enabled(self) -> bool:
+        """是否至少启用了一项限制；全为 0 时不生成任何 preamble。"""
         return any((self.cpu_seconds, self.memory_mb, self.max_file_mb, self.max_processes))
 
     def ulimit_preamble(self) -> str:
@@ -47,6 +49,8 @@ class ResourceLimits:
         if not self.enabled:
             return ""
 
+        # 每个 ulimit 都单独吞掉 stderr：某些文件系统/内核不支持某项限制时，
+        # 不能让整条命令在 preamble 阶段就失败；失败项只是不生效。
         flags: list[str] = []
         if self.cpu_seconds > 0:
             flags.append(f"ulimit -t {self.cpu_seconds} 2>/dev/null")
@@ -84,6 +88,10 @@ def wrap_with_limits(
 ) -> str:
     """把命令包上资源限制与超时。
 
+    生成顺序是 `ulimit…; timeout … bash -s <<EOF`：先由内层 shell 设置
+    资源上限，再由内层 `timeout` 到点发 TERM、宽限后 KILL。外层 subprocess
+    超时只能杀 `wsl.exe`，Linux 子进程未必跟着走，所以真正的清理必须在这里。
+
     内层用 `bash -s` + heredoc 而不是 `bash -c`：脚本体改经 **stdin** 传递，
     既绕开 argv 的长度上限，也顺带保持「脚本体不被外层 shell 二次解释」这条性质
     （heredoc 内容一律按字面量处理）。
@@ -96,5 +104,6 @@ def wrap_with_limits(
             f"bash -s <<'{delimiter}'\n{body}\n{delimiter}"
         )
 
+    # ulimit 放在 timeout 之前：让限制覆盖 timeout 及其启动的整棵子进程树。
     preamble = limits.ulimit_preamble()
     return f"{preamble}\n{body}" if preamble else body

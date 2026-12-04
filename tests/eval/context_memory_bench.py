@@ -54,6 +54,11 @@ CONCLUSION = "最近结论：discount.py 的边界已改，还差一个零值测
 
 
 def _long_history(pairs: int = 30, size: int = 4_000) -> list[Any]:
+    """造一段足够长的多轮工具历史：目标/约束开头，结论结尾。
+
+    中间插入 `pairs` 组「AI 发起 file_read + 工具返回巨量内容」的往返，
+    每条工具结果 `size` 个字符，用来把上下文撑到必须裁剪的量级。
+    """
     messages: list[Any] = [
         HumanMessage(content=f"目标：{GOAL}\n约束：{CONSTRAINT}")
     ]
@@ -83,6 +88,11 @@ def _long_history(pairs: int = 30, size: int = 4_000) -> list[Any]:
 
 
 def _visible_text(messages: list[Any], summary: str) -> str:
+    """把摘要与裁剪后消息的文本拼起来，模拟模型实际能看到的内容。
+
+    兼字符串 content 与分块列表 content，只抽取文本块；工具调用参数等
+    非文本字段不计入，避免误判关键信息“还在”。
+    """
     parts = [summary]
     for message in messages:
         content = message.content
@@ -98,6 +108,12 @@ def _visible_text(messages: list[Any], summary: str) -> str:
 
 
 def trim_benchmark() -> dict[str, Any]:
+    """跑一次上下文裁剪，报告压缩率与关键信息保持率。
+
+    预算固定在 `max_chars=6000 / max_tokens=2000`；`must_keep` 里的目标、
+    约束、最近结论、最近改过的文件是“裁剪后仍必须可见”的不变量。
+    返回字符/token 前后值、压缩率、降档标记与缺失项等过程指标。
+    """
     messages = _long_history()
     budget = ContextBudget(max_chars=6_000, max_tokens=2_000, keep_recent=6, tool_chars=400)
     summary = summarize_messages(messages)
@@ -170,10 +186,18 @@ _MEMORY_FACTS = [
 
 
 class _MemoryFs:
+    """内存版文件系统替身，满足 `LongTermMemory` 的最小读写接口。
+
+    只用于基准，不校验路径、不落盘：`read_text` 缺失时抛 `SandboxFsError`，
+    与真实实现保持同一信号，避免基准依赖真实沙箱。
+    """
+
     def __init__(self) -> None:
+        """初始化空的内存文件表（路径 → 内容）。"""
         self.files: dict[str, str] = {}
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """按路径返回内存中的内容；不存在时抛 `SandboxFsError`。"""
         if path not in self.files:
             from ubismart.sandbox.fs import SandboxFsError
 
@@ -181,15 +205,22 @@ class _MemoryFs:
         return self.files[path]
 
     def write_text(self, path: str, content: str) -> None:
+        """把内容写进内存文件表（覆盖同名路径）。"""
         self.files[path] = content
 
 
 def _new_memory() -> tuple[LongTermMemory, _MemoryFs]:
+    """构造一个挂在 `/work` 的内存记忆实例，同时返回底层 fs 便于预置数据。"""
     fs = _MemoryFs()
     return LongTermMemory(fs, "/work"), fs  # type: ignore[arg-type]
 
 
 def memory_benchmark(limit: int = 5) -> dict[str, Any]:
+    """跑记忆检索基准：recall@K、无关查询回退、冲突替换与过期过滤。
+
+    先写入 30 条事实，再逐条用自己的查询检索，统计命中率；另外检查
+    无关查询返回空、新版本替换旧版本、过期事实被过滤这三个不变量。
+    """
     memory, _ = _new_memory()
     for fact, _query in _MEMORY_FACTS:
         memory.add(fact, source="bench")
@@ -246,10 +277,12 @@ def memory_benchmark(limit: int = 5) -> dict[str, Any]:
 
 
 def run_all() -> dict[str, Any]:
+    """依次跑上下文裁剪与记忆检索两部分，返回合并后的结构化结果。"""
     return {"trim": trim_benchmark(), "memory": memory_benchmark()}
 
 
 def _print_human(result: dict[str, Any]) -> None:
+    """把 `run_all()` 的结果按中文分节打印给人工查看。"""
     trim = result["trim"]
     memory = result["memory"]
     print("== 上下文压缩 ==")
@@ -276,6 +309,7 @@ def _print_human(result: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    """命令行入口：运行基准并按 `--json` 选择结构化或人类可读输出。"""
     parser = argparse.ArgumentParser(description="上下文/记忆确定性基准")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     args = parser.parse_args()

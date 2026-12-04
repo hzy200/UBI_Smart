@@ -15,6 +15,7 @@ _MAX_SCOPES_PER_WAVE = 3
 
 
 def _normalize(path: str) -> str:
+    """路径归一：正斜杠、去 `./` 前缀、去尾斜杠（保留目录语义）。"""
     text = str(path or "").strip().replace("\\", "/")
     while text.startswith("./"):
         text = text[2:]
@@ -22,6 +23,7 @@ def _normalize(path: str) -> str:
 
 
 def _dedupe_scopes(scopes: list[str]) -> list[str]:
+    """去重写范围：目录前缀覆盖其下文件，避免父目录与子文件重复声明。"""
     normalized = [_normalize(item) for item in scopes if _normalize(item)]
     # 目录前缀覆盖其下文件，避免同一波次里父目录与子文件重复。
     result: list[str] = []
@@ -36,6 +38,7 @@ def _dedupe_scopes(scopes: list[str]) -> list[str]:
 
 
 def _wave_scopes(wave: dict[str, Any]) -> list[str]:
+    """把波次定义折成写范围；文件过多时退化为共同父目录，保证不丢范围。"""
     files = [_normalize(item) for item in wave.get("files") or []]
     modules = [str(item) for item in wave.get("modules") or []]
     scopes = _dedupe_scopes(files)
@@ -54,6 +57,7 @@ def _wave_scopes(wave: dict[str, Any]) -> list[str]:
 
 
 def _contract_waves(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    """取出契约里的合法波次定义（dict 项）。"""
     return [
         wave
         for wave in (contract.get("waves") or [])
@@ -70,6 +74,11 @@ def _tasks_for_wave(
     previous: list[str],
     max_tasks: int,
 ) -> list[str]:
+    """为单个波次的每个 scope 生成一个 implement 任务，返回其 id。
+
+    后一波的 implement 依赖前一波（`depends_mode="any"`，允许消费已合并但
+    partial 的结果）；受 `max_tasks` 总量约束。
+    """
     wave_ids: list[str] = []
     for index, scope in enumerate(scopes):
         if len(tasks) >= max_tasks:
@@ -102,6 +111,7 @@ def _build_wave_tasks(
     request: str,
     max_tasks: int,
 ) -> list[dict[str, Any]]:
+    """按 stage 升序逐波生成任务；每波只依赖上一波，形成严格递增的写波次。"""
     tasks: list[dict[str, Any]] = []
     previous: list[str] = []
     for wave in waves:
@@ -129,6 +139,7 @@ def _append_verify_task(
     contract: dict[str, Any],
     max_tasks: int,
 ) -> list[dict[str, Any]]:
+    """在所有波次之后追加受影响测试任务；它依赖全部写任务（any 模式）。"""
     tests = [
         str(item) for item in (contract.get("affected_tests") or [])[:40]
     ]

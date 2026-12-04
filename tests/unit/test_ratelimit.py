@@ -10,6 +10,7 @@ from ubismart.llm.ratelimit import RateLimitCoordinator
 
 
 def _pair(tmp_path) -> tuple[RateLimitCoordinator, RateLimitCoordinator]:
+    """两个指向同一文件的 coordinator，用来模拟跨进程共享状态。"""
     path = tmp_path / "rate_limits.json"
     return (
         RateLimitCoordinator(path=path),
@@ -18,6 +19,7 @@ def _pair(tmp_path) -> tuple[RateLimitCoordinator, RateLimitCoordinator]:
 
 
 def test_concurrency_limit_is_shared_across_processes(tmp_path) -> None:
+    """两个 coordinator 共享同一 JSON 文件：一处降并发另一处立即可见。"""
     first, second = _pair(tmp_path)
 
     assert first.record_concurrency("provider-a", 2) == 2
@@ -29,6 +31,7 @@ def test_concurrency_limit_is_shared_across_processes(tmp_path) -> None:
 
 
 def test_provider_cooldown_is_visible_across_processes(tmp_path) -> None:
+    """一个进程记录的限流冷却，另一个进程查询到剩余冷却时间。"""
     first, second = _pair(tmp_path)
 
     first.record_rate_limit("provider-a", retry_after=5)
@@ -39,6 +42,7 @@ def test_provider_cooldown_is_visible_across_processes(tmp_path) -> None:
 
 
 def test_success_clears_the_shared_cooldown(tmp_path) -> None:
+    """一次成功调用清除共享冷却，所有进程恢复可用。"""
     first, second = _pair(tmp_path)
     first.record_rate_limit("provider-a", retry_after=5)
     time.sleep(0.02)
@@ -49,6 +53,7 @@ def test_success_clears_the_shared_cooldown(tmp_path) -> None:
 
 
 def test_global_block_is_shared(tmp_path) -> None:
+    """全局熔断对两个 coordinator 同时生效。"""
     first, second = _pair(tmp_path)
 
     first.block_all(5)
@@ -57,6 +62,7 @@ def test_global_block_is_shared(tmp_path) -> None:
 
 
 def test_usage_is_accumulated_across_processes(tmp_path) -> None:
+    """token/成本用量跨进程累加，查询侧拿到合计值。"""
     first, second = _pair(tmp_path)
 
     first.record_usage(
@@ -97,6 +103,7 @@ def test_start_run_can_reset_the_previous_run(tmp_path) -> None:
 
 
 def test_resume_without_reset_keeps_the_usage(tmp_path) -> None:
+    """不带 reset 的再次 start_run 视为续跑，保留上一轮用量。"""
     first, _second = _pair(tmp_path)
     first.start_run("thread-1")
     first.record_usage(
@@ -109,6 +116,7 @@ def test_resume_without_reset_keeps_the_usage(tmp_path) -> None:
 
 
 def test_old_runs_are_pruned(tmp_path, monkeypatch) -> None:
+    """run 用量表有上限（MAX_RUNS），超出后淘汰最旧的，避免文件无限膨胀。"""
     import ubismart.llm.ratelimit as module
 
     monkeypatch.setattr(module, "MAX_RUNS", 3)
@@ -121,6 +129,7 @@ def test_old_runs_are_pruned(tmp_path, monkeypatch) -> None:
 
 
 def test_run_usage_is_reconciled_per_provider(tmp_path) -> None:
+    """同一 run 下多个 provider 的用量合并统计，providers 集合记录来源。"""
     first, second = _pair(tmp_path)
 
     first.record_usage(
@@ -174,6 +183,7 @@ def test_session_usage_accumulates_across_run_resets(tmp_path) -> None:
 
 
 def test_session_usage_is_visible_to_another_coordinator(tmp_path) -> None:
+    """会话累计用量写入共享文件，另一 coordinator 也能读到。"""
     first, second = _pair(tmp_path)
     first.record_usage(
         "provider-a", input_tokens=5, cost_usd=0.2, run_id="thread-9"
@@ -185,6 +195,7 @@ def test_session_usage_is_visible_to_another_coordinator(tmp_path) -> None:
 
 
 def test_reset_clears_sessions(tmp_path) -> None:
+    """reset() 清空会话累计用量。"""
     first, _second = _pair(tmp_path)
     first.record_usage("provider-a", cost_usd=0.3, run_id="thread-1")
 
@@ -194,6 +205,7 @@ def test_reset_clears_sessions(tmp_path) -> None:
 
 
 def test_reset_clears_the_shared_file(tmp_path) -> None:
+    """reset() 同时清空共享文件里的冷却与全局熔断，另一进程立即可见。"""
     first, second = _pair(tmp_path)
     first.record_rate_limit("provider-a", retry_after=5)
     first.block_all(5)

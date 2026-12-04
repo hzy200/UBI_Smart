@@ -6,6 +6,10 @@
 - `author`：基于依赖上下文生成 Markdown，再调用 report_export 落盘。
 
 它们共享 orchestrator 的 scheduler/fan-in/重试，不新增主图节点。
+
+document worker 的主流程：按页/整篇读取 → 覆盖报告 → map-reduce 抽取 →
+quote/anchor 核验 → (可选)每篇证据矩阵 → 树状归并 → 引用归一化。
+原文定位不到的证据不进入下游；矩阵与树归并默认关闭（deep 模式按需开启）。
 """
 
 from __future__ import annotations
@@ -42,6 +46,8 @@ _MAX_FILES = 64
 
 
 class DocumentPoint(BaseModel):
+    """一条证据：结论 + 来源路径 + 锚点 + 原文片段。"""
+
     claim: str = Field(description="一条关键信息/结论")
     evidence_path: str = Field(default="", description="来源文件相对路径")
     anchor: str = Field(default="", description="页码/工作表/幻灯片/段落锚点")
@@ -50,12 +56,16 @@ class DocumentPoint(BaseModel):
 
 
 class DocumentAnalysis(BaseModel):
+    """单次或合并后的文档分析结果。"""
+
     summary: str = Field(description="一段话总结")
     points: list[DocumentPoint] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
 
 
 class SummaryOnly(BaseModel):
+    """归并节点只取 summary 的结构化输出。"""
+
     summary: str = ""
 
 
@@ -121,6 +131,8 @@ MATRIX_SLOTS: tuple[tuple[str, str], ...] = (
 
 
 class DocumentMatrix(BaseModel):
+    """单篇文档的固定槽位证据矩阵；空槽位由已验证 claim 回填。"""
+
     path: str = ""
     title: str = ""
     problem: str = ""
@@ -134,6 +146,8 @@ class DocumentMatrix(BaseModel):
 
 
 class EvidenceReview(BaseModel):
+    """报告证据审查结果：结论是否被引用/上游证据支持。"""
+
     supported: bool = Field(
         default=True, description="报告结论是否都能被给定证据支持"
     )
@@ -215,6 +229,7 @@ def _strip_document_header(text: str) -> str:
 
 
 def _find_tool(tools: list[Any], name: str) -> Any | None:
+    """按名字在工具列表里查找；找不到返回 None。"""
     for tool in tools or []:
         if getattr(tool, "name", "") == name:
             return tool
@@ -222,6 +237,7 @@ def _find_tool(tools: list[Any], name: str) -> Any | None:
 
 
 def _usage(message: Any) -> tuple[int, int]:
+    """从消息的 usage_metadata 取 (input, output) token 数。"""
     meta = getattr(message, "usage_metadata", None) or {}
     return (
         int(meta.get("input_tokens") or 0),
@@ -417,6 +433,7 @@ def _is_placeholder_path(path: str) -> bool:
 
 
 def _citation_alias(path: str) -> str:
+    """取文件名主干并去掉非字母数字字符，作为引用消歧的名字线索。"""
     stem = str(path).rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", stem)
 
@@ -424,6 +441,7 @@ def _citation_alias(path: str) -> str:
 def _known_document_paths(
     doc_units: list[dict[str, Any]], inputs: list[str]
 ) -> set[str]:
+    """已知文档路径集合：doc_units 的来源 + 任务 inputs。"""
     known = {
         str(unit.get("path", "")).strip()
         for unit in doc_units
@@ -434,6 +452,7 @@ def _known_document_paths(
 
 
 def _citation_aliases(known: set[str]) -> dict[str, str]:
+    """构建 名字线索 → 真实路径 的映射；过短的别名跳过以防误配。"""
     return {
         alias: path
         for path in known
@@ -445,6 +464,7 @@ def _citation_aliases(known: set[str]) -> dict[str, str]:
 def _anchor_path_map(
     sources: list[dict[str, Any]] | None, known: set[str]
 ) -> dict[str, set[str]]:
+    """锚点 → 拥有该锚点的文档集合，用于“唯一锚点”消歧。"""
     anchor_paths: dict[str, set[str]] = {}
     for source in sources or []:
         if not isinstance(source, dict):
@@ -459,6 +479,7 @@ def _anchor_path_map(
 def _anchor_alias_map(
     sources: list[dict[str, Any]] | None,
 ) -> dict[str, str]:
+    """原锚点 → 归一化后锚点，记录被回写过的锚点。"""
     anchor_aliases: dict[str, str] = {}
     for source in sources or []:
         if not isinstance(source, dict):
@@ -503,6 +524,10 @@ def _replace_citation_path(
     anchor_paths: dict[str, set[str]],
     anchor_aliases: dict[str, str],
 ) -> str:
+    """纠正单条引用：真实路径保留，占位路径按默认/前文/唯一锚点消歧。
+
+    无法消歧时原样返回，交给下游 judge 报出。
+    """
     path, anchor = match.group(1), match.group(2)
     anchor_key = anchor.strip()
     normalized_anchor = anchor_aliases.get(anchor_key, anchor)
@@ -591,6 +616,7 @@ _ANCHOR_TOKEN_RE = re.compile(
 
 
 def _document_anchors(text: str) -> set[str]:
+    """抽取文本里所有形如 [page=3]/[table=1] 的锚点。"""
     return {
         match.group(1).strip()
         for match in _ANCHOR_TOKEN_RE.finditer(str(text or ""))
@@ -598,6 +624,7 @@ def _document_anchors(text: str) -> set[str]:
 
 
 def _normalize_match(text: str) -> str:
+    """归一化文本用于引文匹配：折叠空白、去首尾、casefold。"""
     return re.sub(r"\s+", " ", str(text or "")).strip().casefold()
 
 
@@ -607,6 +634,7 @@ def _quote_index(text: str) -> tuple[str, list[tuple[int | None, int, int]]]:
     spans: list[tuple[int | None, int, int]] = []
 
     def _add(segment: str, page: int | None) -> None:
+        """归一化片段并追加到全文，同时记录页码区间。"""
         nonlocal normalized
         value = _normalize_match(segment)
         if not value:
@@ -635,6 +663,7 @@ def _find_quote_span(
     normalized: str,
     spans: list[tuple[int | None, int, int]],
 ) -> tuple[bool, dict[str, int | None] | None]:
+    """在归一化文本里定位 quote，返回 (是否命中, {start,end,page})。"""
     needle = _normalize_match(quote)
     if not needle or not normalized:
         return False, None
@@ -753,6 +782,7 @@ def _is_plausible_anchor(anchor: str) -> bool:
 
 
 def _render_matrix(entry: dict[str, Any]) -> str:
+    """把矩阵渲染成带路径/标题/槽位/证据的多行文本，供归并节点输入。"""
     path = str(entry.get("path", "")).strip()
     title = str(entry.get("title", "")).strip()
     lines = [f"## {path}" + (f" | {title}" if title else "")]
@@ -801,6 +831,7 @@ def _render_matrix_compact(entry: dict[str, Any]) -> str:
 
 
 def _strip_citation_markers(text: str) -> str:
+    """去掉文本里的 [来源: ...] 标记，便于拼接/展示。"""
     return re.sub(
         r"\[来源\s*[:：](?:[^\[\]]|\[[^\]]*\])*\]",
         "",
@@ -824,6 +855,7 @@ def _sanitize_citations(
         return str(text or "")
 
     def _replace(match: re.Match[str]) -> str:
+        """校验来源路径/锚点并尽量修正或删除引用。"""
         path, anchor = match.group(1).strip(), match.group(2).strip()
         anchors = known.get(path)
         if not anchors:
@@ -846,12 +878,14 @@ class _BoundedLines:
     """按字符预算累积输出行，超预算时记录截断标记。"""
 
     def __init__(self, budget: int) -> None:
+        """初始化字符预算与截断标记。"""
         self.budget = budget
         self.lines: list[str] = []
         self.used = 0
         self.truncated = False
 
     def add(self, line: str) -> bool:
+        """追加一行；超预算时置截断标记并返回 False。"""
         text = str(line)
         if self.used + len(text) + 1 > self.budget:
             self.truncated = True
@@ -864,6 +898,7 @@ class _BoundedLines:
 def _append_context_matrix(
     out: _BoundedLines, entry: dict[str, Any]
 ) -> bool:
+    """把任务矩阵追加到有界上下文；超预算返回 False。"""
     for item in entry.get("matrix") or []:
         if not isinstance(item, dict):
             continue
@@ -883,6 +918,7 @@ def _append_context_matrix(
 def _append_context_findings(
     out: _BoundedLines, entry: dict[str, Any]
 ) -> bool:
+    """追加任务 findings（最多 8 条）；超预算返回 False。"""
     for finding in (entry.get("findings") or [])[:8]:
         if not out.add(f"  · {str(finding)[:500]}"):
             return False
@@ -895,6 +931,7 @@ def _append_context_sources(
     source_limit: int,
     quote_chars: int,
 ) -> bool:
+    """按文档轮转追加证据/引用；超预算返回 False。"""
     for source in _balanced_sources(
         list(entry.get("sources") or []), int(source_limit)
     ):
@@ -945,6 +982,7 @@ class _ReadState:
     """单篇文档读取过程中的累积状态。"""
 
     def __init__(self) -> None:
+        """初始化单篇读取的累积字段（覆盖范围、图像、OCR 等）。"""
         self.collected: list[str] = []
         self.image_paths: list[str] = []
         self.ocr_needed = False
@@ -983,6 +1021,11 @@ class _DocumentRun:
         config: RunnableConfig | None,
         dependency_context: dict[str, Any] | None,
     ) -> None:
+        """初始化一次文档 worker 调用的状态与配置快照。
+
+        上限（页数、分片字符、证据条数）在 `_load_limits` 里按文档数放大，
+        避免一份长文档占满预算。
+        """
         self.llm = llm
         self.tools = tools
         self.settings = settings
@@ -1027,6 +1070,10 @@ class _DocumentRun:
         self._load_limits()
 
     def _load_limits(self) -> None:
+        """从 settings 读取读取/切分/证据上限；deep 模式下放宽覆盖与分批。
+
+        证据点与证据源上限随输入文档数放大，并各自设硬上限。
+        """
         settings = self.settings
         self.page_size = max(
             1, int(getattr(settings, "document_read_pages_per_call", 5))
@@ -1079,6 +1126,7 @@ class _DocumentRun:
     def _worker(
         self, status: str, summary: str, **kwargs: Any
     ) -> WorkerResult:
+        """构造 document WorkerResult 的便捷方法。"""
         return WorkerResult(
             task_id=self.task_id,
             role="document",
@@ -1090,6 +1138,11 @@ class _DocumentRun:
         )
 
     async def run(self, *, cancel: Any = None) -> WorkerResult:
+        """完整流程：读输入 → 覆盖报告 → 抽取 → 组装 → 落知识产物。
+
+        读取或抽取失败时保留原始文本降级为 partial，而不是整体失败；
+        无任何内容才返回 failed。
+        """
         if cancel is not None and cancel():
             return self._worker("cancelled", "已取消")
         if self.inputs and self.tool is None:
@@ -1116,10 +1169,16 @@ class _DocumentRun:
         return self._result(summary, findings, sources, status)
 
     async def _read_inputs(self) -> None:
+        """顺序读取所有 inputs（单篇失败只记 warning，不中断）。"""
         for path in self.inputs:
             await self._read_one_document(path)
 
     async def _read_one_document(self, path: str) -> None:
+        """读取单篇：PDF 先取大纲再按页范围；其它格式整篇读取。
+
+        首次读取无内容时用兜底标签重试一次；最终由 `_finalize_document`
+        汇总覆盖状态与文本。
+        """
         state = _ReadState()
         try:
             if path.lower().endswith(".pdf"):
@@ -1146,6 +1205,7 @@ class _DocumentRun:
     async def _read(
         self, path: str, **kwargs: Any
     ) -> tuple[str, dict[str, Any] | None]:
+        """调用 document_read 并剥掉元信息头，返回 (正文, artifact)。"""
         raw = await run_blocking(
             self.tool.invoke,
             {"path": path, "reason": self.goal, **kwargs},
@@ -1156,6 +1216,7 @@ class _DocumentRun:
     async def _read_whole(
         self, path: str, label: str, state: _ReadState
     ) -> None:
+        """整篇读取（含图片/附件），把文本与截断/OCR 标记累加进 state。"""
         text, artifact = await self._read(
             path,
             mode="auto",
@@ -1177,6 +1238,11 @@ class _DocumentRun:
             self.warnings.append(f"{path}: {text[:300]}")
 
     async def _read_pdf_ranges(self, path: str, state: _ReadState) -> None:
+        """按页范围分批读取 PDF，记录已读/未读区间。
+
+        full_coverage 关闭时只读 `page_size * max_calls` 页；超出部分记为
+        未读并写入覆盖原因。
+        """
         if self.full_coverage:
             page_cap = min(state.pages, self.page_cap_limit)
         else:
@@ -1221,6 +1287,7 @@ class _DocumentRun:
     async def _finalize_document(
         self, path: str, state: _ReadState
     ) -> None:
+        """汇总单篇：可选 OCR/图片理解后写入 chunks 与覆盖记录。"""
         if state.ocr_needed:
             if bool(getattr(self.settings, "document_ocr_enabled", False)):
                 state.collected.extend(
@@ -1265,6 +1332,7 @@ class _DocumentRun:
     async def _describe_images(
         self, path: str, image_paths: list[str]
     ) -> list[str]:
+        """用图像工具理解内嵌图片；单张失败只记 warning。"""
         if self.image_tool is None or not image_paths:
             return []
         out: list[str] = []
@@ -1290,6 +1358,7 @@ class _DocumentRun:
         return out
 
     async def _ocr_pages(self, path: str, pages: int) -> list[str]:
+        """把无文本层页渲染成图片再 OCR；缺少工具时记 warning 返回空。"""
         if self.image_tool is None or self.page_tool is None:
             self.warnings.append(f"{path}: 扫描页缺少渲染/图像工具")
             return []
@@ -1328,6 +1397,7 @@ class _DocumentRun:
         return out
 
     def _use_dependency_context(self) -> None:
+        """无自身输入时，把上游任务结果渲染成待分析文本。"""
         context = _context_text(
             self.dependency_context,
             max_chars=int(
@@ -1341,6 +1411,7 @@ class _DocumentRun:
         self.chunks.append(f"### 上游任务汇总\n{context[:_MAX_SOURCE_CHARS]}")
 
     def _build_coverage(self) -> None:
+        """汇总每篇覆盖状态，生成 coverage 与缺口 findings。"""
         self.coverage_status = (
             "partial"
             if any(
@@ -1361,6 +1432,7 @@ class _DocumentRun:
         ]
 
     def _body(self, text: str) -> str:
+        """把任务目标/请求/会话约束与正文拼成 LLM 用户消息。"""
         return (
             f"任务：{self.goal}\n用户原始请求：{self.parent_request}\n"
             + (f"会话约束：{self.session_brief}\n" if self.session_brief else "")
@@ -1369,6 +1441,7 @@ class _DocumentRun:
         )
 
     def _check_token_budget(self) -> None:
+        """超硬 token 切片时抛 `_TokenBudgetExceeded`。"""
         if (
             self.max_tokens > 0
             and self.input_tokens + self.output_tokens >= self.max_tokens
@@ -1380,6 +1453,10 @@ class _DocumentRun:
     async def _analyze(
         self, text: str
     ) -> tuple[DocumentAnalysis, int, int]:
+        """一次结构化抽取；返回 (分析, 输入 token, 输出 token)。
+
+        解析失败或为空时抛 ValueError，由上层决定降级。
+        """
         self._check_token_budget()
         payload = await self.structured.ainvoke(
             [
@@ -1455,6 +1532,7 @@ class _DocumentRun:
         return "", used_in, used_out
 
     async def _analyze_documents(self) -> DocumentAnalysis:
+        """按开关选择整篇一次抽取或 map-reduce 抽取。"""
         self._check_token_budget()
         if self.map_reduce:
             return await self._map_reduce_analysis()
@@ -1466,6 +1544,7 @@ class _DocumentRun:
         return analysis
 
     def _collect_units(self) -> tuple[list[str], list[str]]:
+        """把每篇文本按章节切成 map 片段，并记录每片的来源路径。"""
         units: list[str] = []
         unit_paths: list[str] = []
         for unit in self.doc_units:
@@ -1485,6 +1564,7 @@ class _DocumentRun:
     def _trim_units(
         self, units: list[str], unit_paths: list[str]
     ) -> tuple[list[str], list[str]]:
+        """按总字符预算截断片段；超预算置 map_partial 并记 warning。"""
         budget = max(
             4_000,
             int(
@@ -1510,10 +1590,12 @@ class _DocumentRun:
     async def _analyze_limited(
         self, text: str, semaphore: asyncio.Semaphore
     ) -> tuple[DocumentAnalysis, int, int]:
+        """受并发信号量约束的单片抽取。"""
         async with semaphore:
             return await self._analyze(text)
 
     async def _map_reduce_analysis(self) -> DocumentAnalysis:
+        """并发分批抽取后合并；全部失败时退回整篇一次调用。"""
         units, unit_paths = self._collect_units()
         units, unit_paths = self._trim_units(units, unit_paths)
         semaphore = asyncio.Semaphore(self.map_concurrency)
@@ -1562,6 +1644,11 @@ class _DocumentRun:
     def _collect_sources(
         self, analysis: DocumentAnalysis
     ) -> list[dict[str, Any]]:
+        """核验 quote/anchor 后产出证据集。
+
+        只保留原文能定位、锚点可信的证据；若一条都不剩，退化到锚点可信
+        的引用，再按文档轮转取样。
+        """
         candidate_sources = _verify_source_quotes(
             [
                 {
@@ -1605,6 +1692,7 @@ class _DocumentRun:
         sources: list[dict[str, Any]],
         semaphore: asyncio.Semaphore,
     ) -> tuple[DocumentMatrix, int, int]:
+        """构造单篇矩阵：取该篇的分片摘要与证据，受并发信号量约束。"""
         async with semaphore:
             doc_analyses = [
                 item
@@ -1623,6 +1711,7 @@ class _DocumentRun:
     async def _build_matrices(
         self, sources: list[dict[str, Any]]
     ) -> None:
+        """文档矩阵开启时并发为每篇输入构建矩阵，失败只记 warning。"""
         matrix_enabled = bool(
             getattr(self.settings, "document_matrix_enabled", False)
         )
@@ -1695,6 +1784,7 @@ class _DocumentRun:
         limit: int,
         doc_sources: list[dict[str, Any]],
     ) -> tuple[DocumentMatrix, int, int]:
+        """调用矩阵结构化抽取；失败或无输出时用证据要点兜底。"""
         used_in = used_out = 0
         entry: DocumentMatrix | None = None
         try:
@@ -1771,6 +1861,10 @@ class _DocumentRun:
         )
 
     async def _merge_summary(self, summary: str) -> str:
+        """用树状归并产出最终摘要，并追加紧凑矩阵与“已解析文档”头。
+
+        多文档优先归并矩阵节点；单文档归并分片摘要。
+        """
         matrix_nodes = [
             _render_matrix(entry) for entry in self.matrix_entries
         ]
@@ -1818,6 +1912,7 @@ class _DocumentRun:
     def _check_attribution(
         self, summary: str, findings: list[str]
     ) -> None:
+        """跨文档归属校验；错配写入 attribution_issues 并记 finding。"""
         self.attribution_issues = find_attribution_issues(
             summary,
             [
@@ -1837,6 +1932,11 @@ class _DocumentRun:
     async def _assemble(
         self, analysis: DocumentAnalysis
     ) -> tuple[str, list[str], list[dict[str, Any]], str]:
+        """组装最终输出：证据核验 → 矩阵 → 归并 → 归属/引用清洗。
+
+        返回 (summary, findings, sources, status)；覆盖不完整或 map 部分
+        失败时状态为 partial。
+        """
         summary = analysis.summary.strip() or "（无摘要）"
         sources = self._collect_sources(analysis)
         findings = [
@@ -1847,6 +1947,8 @@ class _DocumentRun:
         await self._build_matrices(sources)
         summary = await self._merge_summary(summary)
         self._check_attribution(summary, findings)
+        # 顺序不能颠倒：先纠正占位路径，再补缺失证据，最后删掉对应不上
+        # 证据的引用；反过来会把刚补上的真实引用当成无效标记删掉。
         summary = _sanitize_citations(
             _append_evidence_refs(
                 _normalize_citation_paths(
@@ -1866,6 +1968,7 @@ class _DocumentRun:
     def _failure_outputs(
         self, exc: Exception
     ) -> tuple[str, list[str], list[dict[str, Any]], str]:
+        """抽取异常时的降级输出：保留原始摘要并标记 partial。"""
         summary = (
             "结构化抽取失败，保留文档摘要："
             f"{type(exc).__name__}: {exc}\n"
@@ -1874,6 +1977,7 @@ class _DocumentRun:
         return summary, self.coverage_findings, [], "partial"
 
     def _persist_knowledge(self, summary: str) -> None:
+        """把 DocIndex/Claims 落 run 知识产物；失败只记 warning。"""
         run_id = str(self.task.get("knowledge_run_id") or "")
         if (
             self.knowledge_store is None
@@ -1948,6 +2052,7 @@ class _DocumentRun:
         sources: list[dict[str, Any]],
         status: str,
     ) -> WorkerResult:
+        """构造 document 的最终 WorkerResult（含覆盖、矩阵、归属）。"""
         return WorkerResult(
             task_id=self.task_id,
             role="document",
@@ -1975,6 +2080,7 @@ class _DocumentRun:
 def _summary_nodes(
     analyses: list[DocumentAnalysis], analysis_paths: list[str]
 ) -> list[str]:
+    """把分片摘要按文档轮转成 `## 路径` 节点，供树状归并。"""
     summaries_by_path: dict[str, list[str]] = {}
     for path, item in zip(analysis_paths, analyses, strict=True):
         summary = item.summary.strip()
@@ -1998,6 +2104,7 @@ def _summary_nodes(
 def _fallback_matrix(
     path: str, stem: str, doc_sources: list[dict[str, Any]]
 ) -> DocumentMatrix:
+    """矩阵抽取失败时的兜底：用证据 claim 填 method 槽位。"""
     return DocumentMatrix(
         path=path,
         title=stem,
@@ -2024,6 +2131,7 @@ def _matrix_updates(
     stem: str,
     doc_sources: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    """归一化矩阵槽位，并用已核验证据回填空槽位。"""
     updates: dict[str, Any] = {
         "path": path,
         "title": entry.title.strip() or stem,
@@ -2069,6 +2177,7 @@ def make_document_runner(
     image_tool: Any | None = None,
     knowledge_store: Any | None = None,
 ) -> Any:
+    """构造 document worker 工厂（抽取/归并/矩阵共用同一 LLM 的结构化输出）。"""
     structured = with_json_output(llm, DocumentAnalysis, include_raw=True)
     consolidator = with_json_output(llm, SummaryOnly, include_raw=True)
     matrix_structured = with_json_output(
@@ -2087,6 +2196,7 @@ def make_document_runner(
         memories: list[str] | None = None,
         instructions: str = "",
     ) -> WorkerResult:
+        """创建一次 `_DocumentRun` 并执行；dependency_context 供无输入时汇总。"""
         state = _DocumentRun(
             llm=llm,
             tools=tools,
@@ -2108,6 +2218,8 @@ def make_document_runner(
 
 
 def make_vision_runner(*, tools: list[Any]) -> Any:
+    """构造 vision worker 工厂：逐图调用 image_inspect 并汇总。"""
+
     async def run(
         task: dict[str, Any],
         *,
@@ -2116,6 +2228,7 @@ def make_vision_runner(*, tools: list[Any]) -> Any:
         cancel: Any = None,
         **_: Any,
     ) -> WorkerResult:
+        """逐张理解输入图片；单张失败记 warning，全部失败才算 failed。"""
         started = time.perf_counter()
         task_id = str(task.get("id", ""))
         goal = str(task.get("goal", ""))
@@ -2187,6 +2300,7 @@ def _author_worker(
     summary: str,
     **kwargs: Any,
 ) -> WorkerResult:
+    """构造 author WorkerResult 的便捷方法。"""
     return WorkerResult(
         task_id=task_id,
         role="author",
@@ -2204,6 +2318,11 @@ def _author_target(
     goal: str,
     parent_request: str,
 ) -> tuple[str, str, list[str]]:
+    """解析输出格式、目标路径与 write_scope。
+
+    格式未指定时按请求推断；路径归一化后由 `_author_out_of_scope` 做越界
+    校验。返回 (fmt, out_path, scopes)。
+    """
     fmt = str(task.get("output_format") or "").strip().lower()
     if fmt not in {"md", "docx", "pdf"}:
         fmt = resolve_output_format(goal, parent_request)
@@ -2227,6 +2346,7 @@ def _author_target(
 
 
 def _author_out_of_scope(out_path: str, scopes: list[str]) -> bool:
+    """报告路径是否越界（绝对路径 / `..` / 超出 write_scope）。"""
     return (
         out_path.startswith("/")
         or ".." in out_path.split("/")
@@ -2237,6 +2357,7 @@ def _author_out_of_scope(out_path: str, scopes: list[str]) -> bool:
 def _author_dependency_paths(
     dependency_context: dict[str, Any] | None,
 ) -> set[str]:
+    """上游依赖证据里出现过的文档路径集合。"""
     return {
         str(source.get("path", "")).strip()
         for entry in (dependency_context or {}).get("tasks") or []
@@ -2250,6 +2371,7 @@ def _author_context(
     dependency_context: dict[str, Any],
     dependency_paths: set[str],
 ) -> str:
+    """渲染 author 的上游上下文；deep 模式放宽证据条数与字符上限。"""
     # 多文档时至少给每篇留 6 条证据，避免只看到第一篇。
     source_limit = max(
         int(getattr(settings, "author_evidence_top_k", 12) or 12),
@@ -2288,6 +2410,10 @@ def _author_searched_context(
     parent_request: str,
     context: str,
 ) -> str:
+    """用 knowledge_store 按目标/请求检索证据，前置到上游上下文。
+
+    检索是增强：失败或未配置时原样返回上下文。
+    """
     if knowledge_store is None or not run_id:
         return context
     try:
@@ -2329,6 +2455,7 @@ def _author_body(
     context: str,
     required_sections: list[str],
 ) -> str:
+    """拼 author 的用户消息，必要时附必需二级标题。"""
     body = (
         f"用户原始请求：{parent_request}\n任务：{goal}\n"
         f"输出格式：{fmt}\n\n可用的上游证据：\n{context}"
@@ -2346,6 +2473,7 @@ async def _author_draft(
     body: str,
     config: RunnableConfig | None,
 ) -> tuple[str, Any | None]:
+    """调用 LLM 起草报告；异常时返回空串以触发确定性兜底。"""
     response = None
     try:
         response = await llm.ainvoke(
@@ -2365,6 +2493,7 @@ async def _author_draft(
 
 
 def _author_fallback_content(goal: str, context: str) -> str:
+    """模型不可用时的确定性报告拼装（直接罗列上下文行）。"""
     return (
         f"# {goal}\n\n"
         "## 关键信息\n\n"
@@ -2378,6 +2507,7 @@ def _author_fallback_content(goal: str, context: str) -> str:
 def _author_sources(
     dependency_context: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
+    """汇总上游依赖的来源列表。"""
     return [
         dict(source)
         for entry in (dependency_context or {}).get("tasks") or []
@@ -2389,6 +2519,7 @@ def _author_sources(
 def _author_references(
     content: str, sources: list[dict[str, Any]]
 ) -> str:
+    """在报告末尾追加去重后的“参考来源”清单。"""
     if not sources:
         return content
     seen: set[str] = set()
@@ -2418,6 +2549,7 @@ async def _author_export(
     goal: str,
     fmt: str,
 ) -> tuple[str, dict[str, Any] | None]:
+    """调用 report_export 落盘并返回 (文本, artifact)。"""
     raw = await run_blocking(
         tool.invoke,
         {
@@ -2445,6 +2577,7 @@ async def _author_self_check(
     *,
     required_sections: list[str] | None = None,
 ) -> tuple[list[str], str]:
+    """用 report_check 自检报告；缺章节等按与最终复核同口径上报。"""
     findings = [f"输出格式：{fmt}"]
     check_error = ""
     checker = _find_tool(tools, REPORT_CHECK)
@@ -2483,6 +2616,10 @@ async def _run_author(
     config: RunnableConfig | None,
     cancel: Any,
 ) -> WorkerResult:
+    """author 完整阶段：定目标 → 取上下文 → 起草 → 清洗引用 → 导出 → 自检。
+
+    导出失败为 failed；自检未通过降级为 partial，但仍保留产物。
+    """
     started = time.perf_counter()
     task_id = str(task.get("id", ""))
     goal = str(task.get("goal", ""))
@@ -2589,6 +2726,8 @@ def make_author_runner(
     settings: Any,
     knowledge_store: Any | None = None,
 ) -> Any:
+    """构造 author worker 工厂。"""
+
     async def run(
         task: dict[str, Any],
         *,
@@ -2598,6 +2737,7 @@ def make_author_runner(
         cancel: Any = None,
         **_: Any,
     ) -> WorkerResult:
+        """运行一次 author worker 并返回结果。"""
         return await _run_author(
             llm=llm,
             tools=tools,
@@ -2629,6 +2769,7 @@ def make_report_review_runner(
         cancel: Any = None,
         **_: Any,
     ) -> WorkerResult:
+        """对显式报告路径跑确定性 report_check；可选 LLM 证据审查。"""
         started = time.perf_counter()
         task_id = str(task.get("id", ""))
         goal = str(task.get("goal", ""))

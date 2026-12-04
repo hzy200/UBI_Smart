@@ -5,6 +5,20 @@
 
 注意：**节点被中断后恢复时会从头重跑**，所以这里除了 `interrupt()` 之外
 必须保持纯函数（同样的 state 得到同样的结论），否则审批结果会对不上号。
+
+命令分级与不变量
+----------------
+本节点按 `tool_level` 把调用分为 L0 只读、L1 低风险写、L2 变更、L3 危险，
+再由 `SessionPolicy.decide_call` 决定 AUTO / ASK / DENY：
+
+- L0 只读无条件放行（AUTO）；
+- L1 低风险写由 `--write` 一次性授权后自动执行；
+- L2 变更性需用户确认；
+- **L3 始终确认，`-y`/approve 也不能放行**；未登记的工具按 L3 处理，
+  这是刻意的 fail-closed，不要加默认值。
+
+本节点只“决定”，不执行；真正拦住调用的是 `tools` 节点。call_id 缺失或重复时
+无法安全配对审批结果，一律 DENIED。
 """
 
 from __future__ import annotations
@@ -47,6 +61,7 @@ from ubismart.tools.memory import MEMORY_SAVE, MEMORY_SEARCH
 from ubismart.tools.report import REPORT_CHECK, REPORT_EXPORT, REPORT_READ
 from ubismart.tools.search import FIND_FILES, SEARCH_CODE
 from ubismart.tools.shell import SHELL_TOOL_NAME
+from ubismart.tools.skills import SKILL_READ_TOOL
 from ubismart.tools.symbols import SYMBOL_SEARCH
 from ubismart.tools.testrun import RUN_TESTS_TOOL
 from ubismart.tools.vision import IMAGE_INSPECT
@@ -76,6 +91,7 @@ _READ_TOOLS = frozenset(
         KNOWLEDGE_READ,
         KNOWLEDGE_SEARCH,
         LIBRARY_SEARCH,
+        SKILL_READ_TOOL,
     }
 )
 
@@ -112,6 +128,7 @@ def tool_level(
     read_deny_globs: str = "",
     *,
     security_profile: str = "local",
+    lab_network: Any | None = None,
 ) -> _Level:
     """各工具对应的风险等级；新工具必须在这里登记，否则 fail-closed 按最危险处理。
 
@@ -123,6 +140,7 @@ def tool_level(
         return _classify(
             str(args.get("command", "")),
             read_deny_globs=read_deny_globs,
+            lab_network=lab_network,
         ).level
     if name == MEMORY_SAVE and str(security_profile).strip().lower() in {
         "untrusted",
@@ -167,7 +185,16 @@ def _describe(name: str, args: dict[str, Any]) -> str:
 def make_approval_gate_node(
     policy: SessionPolicy,
 ) -> Callable[[AgentState, RunnableConfig], dict[str, Any]]:
+    """构造 approval_gate 节点。
+
+    参数 `policy` 提供每个调用的会话级决策（allow_rules、access_mode、
+    秘密 glob 等）。返回一个同步节点函数：读最后一条消息的 `tool_calls`，
+    写 `approvals`（call_id → AUTO/APPROVED/DENIED/DENY）。需要询问时通过
+    `interrupt()` 挂起，恢复后从头重跑并按答复重新填结果。
+    """
+
     def approval_gate(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """图节点入口：逐个调用分级并给出审批结果。"""
         last = state["messages"][-1]
         calls = getattr(last, "tool_calls", None) or []
 
@@ -188,6 +215,7 @@ def make_approval_gate_node(
                 args,
                 policy.read_deny_globs,
                 security_profile=policy.security_profile,
+                lab_network=policy.lab_network,
             )
             decision = policy.decide_call(name, args, level)
 

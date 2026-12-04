@@ -8,6 +8,7 @@ from ubismart.graph.nodes import tools as tools_module
 
 
 def _ctx(writer=None):  # noqa: ANN001
+    """构造最小工具依赖上下文。"""
     return tools_module._ToolDeps(
         tool_map={},
         delegate_runner=None,
@@ -21,9 +22,15 @@ def _ctx(writer=None):  # noqa: ANN001
 
 
 def test_large_tool_result_is_clipped_and_written_to_artifact() -> None:
+    """超大结果只回灌前缀，并在提示里给出 artifact 路径，供模型按需回读。
+
+    断言截断位置（第 79 行在、第 80 行不在）是为了确认回灌内容确有上限，
+    而不是把整份结果原样塞回上下文。
+    """
     written: dict[str, str] = {}
 
     def writer(thread_id: str, call_id: str, text: str) -> str:
+        """记录写入内容并返回固定 artifact 路径。"""
         written["thread"] = thread_id
         written["call"] = call_id
         written["text"] = text
@@ -45,6 +52,7 @@ def test_large_tool_result_is_clipped_and_written_to_artifact() -> None:
 
 
 def test_large_tool_result_without_writer_explains_truncation() -> None:
+    """没有 artifact 写入器时仍需明确告知已截断，并提示分段读取的办法。"""
     text = "x" * (tools_module.TOOL_TEXT_MAX_CHARS + 100)
 
     out = asyncio.run(

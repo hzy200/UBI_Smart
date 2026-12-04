@@ -6,6 +6,9 @@ Create Date: 2026-10-28
 
 Only additive table. Grants only make workspace metadata/revisions visible;
 execution binding still requires the workspace owner.
+
+新增 `control_workspace_acl`：只读共享授权，`(tenant, workspace_id, grantee)`
+唯一，`permission` 只存 read，不含执行权。
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ depends_on = None
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -33,6 +37,7 @@ def _set_version(value: str) -> None:
 
 
 def _create_acl() -> None:
+    """创建只读 ACL 表；同一被授权者在一个工作区只保留一条。"""
     op.create_table(
         "control_workspace_acl",
         sa.Column("id", sa.String(36), primary_key=True),
@@ -57,6 +62,7 @@ def _create_acl() -> None:
         sa.Column(
             "created_at", sa.String(32), nullable=False, server_default=""
         ),
+        # 一个工作区对同一被授权者只有一条授权，避免重复/冲突。
         sa.UniqueConstraint(
             "tenant",
             "workspace_id",
@@ -72,6 +78,7 @@ def _create_acl() -> None:
 
 
 def upgrade() -> None:
+    """按现状补建 ACL 表（离线只回写版本号），版本号置 13。"""
     if op.get_context().as_sql:
         _set_version("13")
         return
@@ -82,5 +89,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """只回写版本号到 12；不删表，保留授权事实。"""
     # 授权是事实数据；回退只回写版本号，不删表。
     _set_version("12")

@@ -20,6 +20,7 @@ from ubismart.tools.file_models import (
 
 
 def test_limit_has_an_upper_bound() -> None:
+    """模型传超大 limit 必须被校验挡下，否则单次读取就撑爆上下文。"""
     with pytest.raises(ValidationError):
         ReadInput(path="a.txt", reason="读", limit=10**9)
 
@@ -31,5 +32,6 @@ def test_limit_still_allows_a_generous_single_read() -> None:
 
 
 def test_limit_below_one_is_rejected() -> None:
+    """下界仍然生效：limit=0 这类无意义取值照旧拒绝。"""
     with pytest.raises(ValidationError):
         ReadInput(path="a.txt", reason="读", limit=0)

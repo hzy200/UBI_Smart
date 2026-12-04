@@ -46,6 +46,7 @@ TASK = EvalTask(
 
 @pytest.fixture
 def workspace(require_wsl: WslSandbox):
+    """建一个评测工作区，返回 (沙箱, SandboxFs, 根目录)，用完删除。"""
     fs = SandboxFs(require_wsl, resolve_workspace(require_wsl.settings, require_wsl))
     root = f"{eval_root(require_wsl.settings, require_wsl)}/_git-{uuid4().hex[:8]}"
     clean_workspace(require_wsl, root, base=eval_root(require_wsl.settings, require_wsl))
@@ -54,6 +55,7 @@ def workspace(require_wsl: WslSandbox):
 
 
 def test_materialize_leaves_a_clean_committed_repo(workspace) -> None:
+    """物化后工作区是干净的已提交仓库：种子文件都进了初始提交。"""
     sandbox, fs, root = workspace
     materialize(TASK, sandbox, fs, root)
 

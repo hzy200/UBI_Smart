@@ -2,6 +2,9 @@
 
 通知由 A2 在消费运行事件时写入控制面数据库；前端 localStorage 只保留
 离线缓存。没有控制面数据库时接口返回 `enabled: false`，前端继续用本地通知。
+
+每个端点都要求 `UserDep`，列表/SSE 按 `user.name` 过滤；写操作（标记已读、
+清空）另有 `rate_limit`。SSE 只是快照变化的推送通道，事实源仍是数据库。
 """
 
 from __future__ import annotations
@@ -25,7 +28,11 @@ from ubismart.web.dependencies import UserDep
 def notification_payload(
     payload: dict[str, Any],
 ) -> tuple[str, str, str, str] | None:
-    """把领域事件翻译成站内通知；返回 (kind, title, body, dedupe_key)。"""
+    """把领域事件翻译成站内通知；返回 (kind, title, body, dedupe_key)。
+
+    审批类正文经 `redact_secrets` 脱敏，避免命令里的密钥进入通知历史；
+    返回 `None` 表示该事件不生成通知。
+    """
     event_type = str(payload.get("type") or "")
     if event_type == "run_finished":
         return (
@@ -54,12 +61,16 @@ def notification_payload(
 
 
 class ReadRequest(BaseModel):
+    """标记已读请求；`ids` 为空且 `all=True` 表示全部已读。"""
+
     ids: list[str] = Field(default_factory=list)
     all: bool = False
 
 
 @dataclass(frozen=True)
 class NotificationDeps:
+    """通知路由注入依赖；`control_store=None` 时降级为 `enabled:false`。"""
+
     control_store: Any | None
     rate_limit: Callable[[AuthUser], None]
 
@@ -67,11 +78,14 @@ class NotificationDeps:
 def _register_list_notifications(
     app: FastAPI, deps: NotificationDeps
 ) -> None:
+    """注册 `GET /api/notifications`：当前用户最近通知（UserDep）。"""
+
     @app.get("/api/notifications")
     async def list_notifications(
         user: UserDep,
         limit: int = Query(100, ge=1, le=200),
     ) -> dict:
+        """返回当前用户名下的通知与未读数；无控制面数据库时 `enabled=false`。"""
         if deps.control_store is None:
             return {"enabled": False, "notifications": [], "unread": 0}
         return deps.control_store.list_notifications(user.name, limit=limit)
@@ -79,10 +93,13 @@ def _register_list_notifications(
 def _register_mark_notifications_read(
     app: FastAPI, deps: NotificationDeps
 ) -> None:
+    """注册 `POST /api/notifications/read`：标记已读（UserDep + 限流）。"""
+
     @app.post("/api/notifications/read")
     async def mark_notifications_read(
         payload: ReadRequest, user: UserDep
     ) -> dict:
+        """按 id 或全部标记已读；只影响当前用户的通知。"""
         deps.rate_limit(user)
         if deps.control_store is None:
             return {"ok": True, "updated": 0, "enabled": False}
@@ -94,8 +111,11 @@ def _register_mark_notifications_read(
 def _register_clear_notifications(
     app: FastAPI, deps: NotificationDeps
 ) -> None:
+    """注册 `DELETE /api/notifications`：清空当前用户通知。"""
+
     @app.delete("/api/notifications")
     async def clear_notifications(user: UserDep) -> dict:
+        """删除当前用户的全部通知并返回删除条数；无数据库时 `enabled=false`。"""
         deps.rate_limit(user)
         if deps.control_store is None:
             return {"ok": True, "removed": 0, "enabled": False}
@@ -105,13 +125,19 @@ def _register_clear_notifications(
 def _register_notification_stream(
     app: FastAPI, deps: NotificationDeps
 ) -> None:
+    """注册 `GET /api/notifications/stream`：通知快照 SSE（UserDep）。"""
+
     @app.get("/api/notifications/stream")
     async def notification_stream(
         request: Request, user: UserDep
     ) -> StreamingResponse:
-        """通知快照变化时推送；2 秒一次数据库对比，15 秒心跳。"""
+        """通知快照变化时推送；2 秒一次数据库对比，15 秒心跳。
+
+        只在快照变化时发送，降低前端延迟；断开由客户端 `after`/重连处理。
+        """
 
         async def events() -> AsyncIterator[str]:
+            """每 2 秒拉取一次通知快照，仅变化时推送；异常以事件告知。"""
             if deps.control_store is None:
                 yield (
                     'data: {"enabled": false, "notifications": [], '
@@ -149,6 +175,7 @@ def _register_notification_stream(
 def register_notification_routes(
     app: FastAPI, deps: NotificationDeps
 ) -> None:
+    """把站内通知端点挂到 app（鉴权/降级见模块说明）。"""
     _register_list_notifications(app, deps)
     _register_mark_notifications_read(app, deps)
     _register_clear_notifications(app, deps)

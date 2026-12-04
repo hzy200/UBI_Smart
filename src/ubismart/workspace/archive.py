@@ -36,6 +36,7 @@ class ArchiveError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class ExtractLimits:
+    """解包限制：文件数、总/单文件字节与最大解压比；0 表示不限制。"""
     max_files: int = 200_000
     max_total_bytes: int = 0
     max_single_bytes: int = 0
@@ -64,6 +65,11 @@ def detect_format(name: str, path: str) -> str:
 def _safe_rel(
     name: str, skip_names: frozenset[str] = frozenset({".git", ".agent"})
 ) -> str:
+    """把归档条目名规范化为安全相对路径。
+
+    拒绝 NUL、盘符、绝对路径与 `..`；命中 `skip_names` 的路径返回空串
+    （表示跳过该条目）。空串由调用方视为「不处理」。
+    """
     text = str(name or "").replace("\\", "/")
     if "\x00" in text or _DRIVE_RE.match(text) or text.startswith("/"):
         raise ArchiveError(f"归档包含非法绝对路径：{name!r}")
@@ -78,6 +84,7 @@ def _safe_rel(
 
 
 def _target(dest: str, rel: str) -> str:
+    """计算条目最终落盘路径；realpath 后必须仍在 dest 内，否则抛 ArchiveError。"""
     if not rel:
         raise ArchiveError("归档包含空条目")
     root = os.path.realpath(dest)
@@ -95,6 +102,10 @@ def _check_size(
     files: int,
     archive_size: int,
 ) -> None:
+    """校验单文件大小、总量、解压比与文件数；任一项超限抛 ArchiveError。
+
+    0 值表示该项不设限；解压比只在归档本身非空时计算（防 zip bomb）。
+    """
     if limits.max_single_bytes and size > limits.max_single_bytes:
         raise ArchiveError(f"单文件超过上限：{size} 字节")
     if limits.max_total_bytes and total > limits.max_total_bytes:
@@ -116,6 +127,11 @@ def _extract_zip(
     skip_names: frozenset[str],
     on_progress: Progress | None = None,
 ) -> tuple[int, int]:
+    """解包 zip 到 dest，返回 (解压字节数, 文件数)。
+
+    拒绝加密 zip 与符号链接，拒绝重复条目；写入过程中按块复查单文件、
+    总量与解压比上限（不回退到「先解压再检查」）。任一失败抛 ArchiveError。
+    """
     total = 0
     files = 0
     written_total = 0
@@ -204,6 +220,11 @@ def _extract_tar(
     skip_names: frozenset[str],
     on_progress: Progress | None = None,
 ) -> tuple[int, int]:
+    """解包 tar 到 dest，返回 (解压字节数, 文件数)。
+
+    只接受普通文件与目录，符号链接/硬链接/设备/FIFO 一律拒绝；其余安全
+    规则与 zip 一致。任一失败抛 ArchiveError。
+    """
     total = 0
     files = 0
     written_total = 0
@@ -282,6 +303,7 @@ def _extract_tar(
 
 
 def actual_size(root: str) -> tuple[int, int]:
+    """统计目录实际 (字节总数, 文件数)；不跟随符号链接，读失败的文件跳过。"""
     total = 0
     files = 0
     for base, _dirs, names in os.walk(root, followlinks=False):

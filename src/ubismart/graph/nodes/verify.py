@@ -39,6 +39,12 @@ from ubismart.tools.testrun import VerifyResult, run_verification
 def _skip_update(
     state: AgentState, sandbox: WslSandbox
 ) -> dict[str, Any] | None:
+    """判断本步是否需要跑验证；需要则返回 None，否则返回要写入的空结果。
+
+    跳过条件：验证被关闭、探索步（除非有编排待验证）、无改动且非 verify 步、
+    以及多步任务里非最终步（`verify_only_final`）。`pending_verification` 表示
+    编排刚合并了补丁，此时即使本步只读也要验证合并结果。
+    """
     pending = bool(state.get("pending_verification"))
     if not sandbox.settings.verify_enabled:
         # 用户显式关闭验证时，不能让这个标志永远挂着（否则每次都会再判断一遍）。
@@ -76,6 +82,11 @@ def _skip_update(
 def _same_failure_count(
     state: AgentState, result: Any, previous: dict[str, Any]
 ) -> int:
+    """连续同一失败签名的次数：与上次相同则 +1，否则归零。
+
+    签名比较跨 replan 保留（`last_failure_signature`），使停滞检测不会被
+    “replan 清空 verification”打断。
+    """
     previous_signature = str(
         state.get("last_failure_signature")
         or previous.get("failure_signature")
@@ -95,6 +106,11 @@ def _same_failure_count(
 def _verify_update(
     state: AgentState, result: VerifyResult, pending: bool
 ) -> dict[str, Any]:
+    """把验证结果写成状态增量：本步结果 + 运行级快照 + 失败签名。
+
+    只有“编排合并结果的验证失败”才置 `orchestrator_fix_eligible`；跑过合并
+    验证后清掉 `pending_verification`，后续交给 repair/replan。
+    """
     previous = state.get("verification") or {}
     result_status = str(getattr(result, "status", ""))
     result_signature = str(getattr(result, "failure_signature", "") or "")
@@ -123,6 +139,11 @@ def _verify_update(
 def _verify_impl(
     state: AgentState, config: RunnableConfig, sandbox: WslSandbox, root: str
 ) -> dict[str, Any]:
+    """verify 主体：跳过判定 → 执行验证（repair 时只重跑失败测试）→ 写结果。
+
+    执行环境异常被压成 `status="error"`，作为质量关结论返回，而不是让整轮
+    RunFailed；这类错误也不应进入 repair（模型修不了坏环境）。
+    """
     skip = _skip_update(state, sandbox)
     if skip is not None:
         return skip
@@ -165,6 +186,7 @@ def make_verify_node(
     root = root or resolve_workspace(sandbox.settings, sandbox)
 
     def verify(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """运行验证节点，返回验证状态与问题列表等状态更新。"""
         return _verify_impl(state, config, sandbox, root)
 
     return verify

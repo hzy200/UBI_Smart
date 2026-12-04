@@ -7,6 +7,13 @@ Create Date: 2026-10-28
 Only additive tables. The migration is idempotent for databases that already
 got the final schema from `create_all`; `downgrade` only rewinds the version
 marker so identity bindings/approval history are not destroyed.
+
+新增企业身份相关对象：
+- `control_user_identities`：外部 `(tenant, issuer, subject)` 到本地的唯一映射；
+- `control_oidc_states`：一次性 state/nonce/PKCE，消费即删；
+- `control_user_mfa`：TOTP 密文、恢复码哈希与上次使用时间步；
+- `control_mfa_challenges`：登录第二步的挑战 token 哈希与失败次数；
+- `control_approvals`：L3 四眼审批记录，按 (tenant, thread, call) 唯一。
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ depends_on = None
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -34,6 +42,7 @@ def _set_version(value: str) -> None:
 
 
 def _create_identities() -> None:
+    """创建外部身份绑定表；同一 IdP subject 不能映射到两个本地用户。"""
     op.create_table(
         "control_user_identities",
         sa.Column("id", sa.String(36), primary_key=True),
@@ -63,6 +72,7 @@ def _create_identities() -> None:
 
 
 def _create_oidc_states() -> None:
+    """创建 OIDC state 表；state 作主键，回调校验通过后即可删除。"""
     op.create_table(
         "control_oidc_states",
         sa.Column("state", sa.String(64), primary_key=True),
@@ -82,6 +92,7 @@ def _create_oidc_states() -> None:
 
 
 def _create_user_mfa() -> None:
+    """创建 TOTP 密钥表；secret 仅存 AES-GCM 密文，恢复码只存哈希。"""
     op.create_table(
         "control_user_mfa",
         sa.Column("user_id", sa.String(36), primary_key=True),
@@ -97,6 +108,7 @@ def _create_user_mfa() -> None:
 
 
 def _create_mfa_challenges() -> None:
+    """创建 MFA 挑战表；token 只存哈希，attempts 用于失败锁定。"""
     op.create_table(
         "control_mfa_challenges",
         sa.Column("token_hash", sa.String(64), primary_key=True),
@@ -118,6 +130,7 @@ def _create_mfa_challenges() -> None:
 
 
 def _create_approvals() -> None:
+    """创建四眼审批表；同一 thread 的同一 call_id 只能有一条审批。"""
     op.create_table(
         "control_approvals",
         sa.Column("id", sa.String(36), primary_key=True),
@@ -154,6 +167,7 @@ def _create_approvals() -> None:
 
 
 def upgrade() -> None:
+    """按现状补建缺失的身份/审批表（含旧 OIDC 表的 return_to），版本号置 12。"""
     if op.get_context().as_sql:
         _set_version("12")
         return
@@ -189,5 +203,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """只回写版本号到 11；不删表，保留身份绑定与审批历史。"""
     # 身份绑定与审批记录是事实数据；回退不删表。
     _set_version("11")

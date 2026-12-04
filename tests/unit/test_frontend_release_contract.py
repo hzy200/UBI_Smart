@@ -28,6 +28,7 @@ FRONTEND = ROOT / "src" / "ubismart" / "web" / "frontend"
 
 
 def _frontend_version() -> str:
+    """从 TS 源码解析前端版本号，作为前后端兼容性断言的单一事实来源。"""
     text = (FRONTEND / "src" / "version.ts").read_text(encoding="utf-8")
     match = re.search(
         r"FRONTEND_VERSION\s*=\s*['\"]([^'\"]+)['\"]", text
@@ -37,6 +38,7 @@ def _frontend_version() -> str:
 
 
 def _settings(tmp_path) -> Settings:
+    """构造带临时目录的最小 Settings，供 Web 契约用例启动应用。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -48,6 +50,7 @@ def _settings(tmp_path) -> Settings:
 
 
 def test_versions_are_independently_releasable() -> None:
+    """前后端版本各自维护，但前端不得低于后端要求的最小兼容版本。"""
     pyproject = tomllib.loads(
         (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     )
@@ -82,6 +85,7 @@ def test_frontend_sources_do_not_fetch_api_directly() -> None:
 
 
 def test_release_bundle_matches_version_contract(tmp_path) -> None:
+    """脚本产出的发布包本身要能通过契约校验，避免“脚本能跑、产物不合契约”。"""
     import sys
 
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -104,6 +108,7 @@ def test_release_bundle_matches_version_contract(tmp_path) -> None:
 
 
 def test_runtime_config_and_healthz_agree(tmp_path) -> None:
+    """运行时 /config.json、/healthz、/api/capabilities 三处的版本号必须一致。"""
     client = TestClient(web.create_app(_settings(tmp_path)))
     config = client.get("/config.json").json()
     health = client.get("/healthz").json()

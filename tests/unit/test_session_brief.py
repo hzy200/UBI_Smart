@@ -8,6 +8,7 @@ from ubismart.session.session_brief import build_session_brief
 
 
 def test_only_human_and_assistant_text_is_kept() -> None:
+    """只保留人与助手的纯文本；工具消息与只调用工具的助手消息被过滤。"""
     messages = [
         HumanMessage(content="不要改测试文件"),
         AIMessage(content="", tool_calls=[{"name": "file_read", "args": {}, "id": "1"}]),
@@ -23,6 +24,7 @@ def test_only_human_and_assistant_text_is_kept() -> None:
 
 
 def test_the_summary_keeps_the_most_recent_items_and_caps_length() -> None:
+    """超出长度上限时保留最近的约束，丢弃较早的，并避免超预算。"""
     messages = [
         HumanMessage(content=f"第{i}条约束" + "x" * 100)
         for i in range(30)
@@ -36,4 +38,5 @@ def test_the_summary_keeps_the_most_recent_items_and_caps_length() -> None:
 
 
 def test_zero_limit_disables_the_brief() -> None:
+    """limit=0 表示关闭摘要，返回空串而非空标注。"""
     assert build_session_brief([HumanMessage(content="约束")], limit=0) == ""

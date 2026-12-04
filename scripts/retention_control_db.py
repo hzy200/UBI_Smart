@@ -33,12 +33,14 @@ from ubismart.control.write_guard import confirmed_writes  # noqa: E402
 
 
 def _cutoff(days: int) -> str:
+    """计算 N 天前的 UTC 截止时间（ISO 秒级），作为删除分界。"""
     return (
         datetime.now(UTC) - timedelta(days=max(0, int(days)))
     ).isoformat(timespec="seconds")
 
 
 def _counts(conn, *, usage_cutoff: str, auth_cutoff: str, audit_cutoff: str) -> dict:
+    """只读统计三类可回收索引在截止时间之前的行数（dry-run 用）。"""
     return {
         "usage_events": int(
             conn.execute(
@@ -74,6 +76,7 @@ def _counts(conn, *, usage_cutoff: str, auth_cutoff: str, audit_cutoff: str) -> 
 
 
 def _notification_count(conn, keep: int) -> int:
+    """统计每租户超过 `keep` 条的通知数（按创建时间倒序排名）。"""
     return int(
         conn.execute(
             text(
@@ -91,6 +94,7 @@ def _notification_count(conn, keep: int) -> int:
 
 
 def _apply(conn, *, usage_cutoff: str, auth_cutoff: str, audit_cutoff: str, keep: int) -> dict:
+    """执行删除并返回各表删除行数；只碰可再生索引与超额通知。"""
     deleted = {}
     for table, cutoff in (
         ("control_usage_events", usage_cutoff),
@@ -124,6 +128,10 @@ def _apply(conn, *, usage_cutoff: str, auth_cutoff: str, audit_cutoff: str, keep
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：默认 dry-run 只预览；`--confirm` 才删除。
+
+    退出码：0 成功；2 参数冲突或缺少 URL。
+    """
     parser = argparse.ArgumentParser(description="控制面保留期清理")
     parser.add_argument(
         "--url", default=os.environ.get("AGENT_CONTROL_DB_URL", "")

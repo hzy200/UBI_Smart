@@ -22,9 +22,11 @@ THREAD = "t-hist"
 
 
 def _populated_saver() -> MemorySaver:
+    """写入一条含工具消息的历史并返回 saver。"""
     saver = MemorySaver()
 
     def noop(state: AgentState) -> dict:  # noqa: ANN001
+        """空图节点，仅用于生成历史。"""
         return {}
 
     graph = StateGraph(AgentState)
@@ -47,6 +49,7 @@ def _populated_saver() -> MemorySaver:
 
 
 def _history(saver: MemorySaver) -> list:
+    """用给定 saver 构造无真实图的运行时并读历史。"""
     runtime = AgentRuntime(
         Settings(_env_file=None), workspace="/ws", checkpointer=saver
     )
@@ -54,6 +57,7 @@ def _history(saver: MemorySaver) -> list:
 
 
 def test_history_returns_user_and_assistant_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """只回放用户与助手文本；建图被替换成必炸桩，证明历史恢复不建图。"""
     monkeypatch.setattr(
         "ubismart.runtime.core.build_graph",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("history 不应建图")),
@@ -66,11 +70,13 @@ def test_history_returns_user_and_assistant_text(monkeypatch: pytest.MonkeyPatch
 
 
 def test_history_skips_tool_messages() -> None:
+    """工具消息属于中间过程，不进入面向用户的历史回放。"""
     history = _history(_populated_saver())
     assert all(h.text != "工具输出" for h in history)
 
 
 def test_history_of_unknown_thread_is_empty() -> None:
+    """不存在的线程返回空列表，而不是抛错。"""
     runtime = AgentRuntime(Settings(_env_file=None), workspace="/ws", checkpointer=MemorySaver())
     assert asyncio.run(runtime.history("no-such-thread")) == []
 

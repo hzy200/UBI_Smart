@@ -1,4 +1,8 @@
-"""Phase 1 启动器：路径转换、命令构造与本地配置。"""
+"""Phase 1 启动器：路径转换、命令构造与本地配置。
+
+覆盖 Windows/POSIX 路径到 WSL 路径的转换、Agent/Control 启动命令构造、
+瞬时 WSL 启动错误的重试、端口占用拒绝，以及本地配置的保存/加载/校验。
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ from ubismart.desktop.wsl import to_wsl_path
 
 
 def test_to_wsl_path_handles_windows_and_posix() -> None:
+    """Windows 盘符转 /mnt/x，POSIX/UNC/wsl: 前缀都规范化为 WSL 路径。"""
     assert to_wsl_path(r"D:\proj\a") == "/mnt/d/proj/a"
     assert to_wsl_path("C:/tmp/x") == "/mnt/c/tmp/x"
     assert to_wsl_path("/home/me/proj") == "/home/me/proj"
@@ -25,6 +30,7 @@ def test_to_wsl_path_handles_windows_and_posix() -> None:
 
 
 def test_build_agent_command_uses_stdin_token_and_port(monkeypatch) -> None:
+    """Agent 启动命令经 wsl.exe 进入工作区，token 走 stdin，端口默认 0，不写死 workspace。"""
     monkeypatch.setattr(
         "ubismart.desktop.supervisor.home",
         lambda distro: "/home/me",
@@ -55,6 +61,7 @@ def test_build_agent_command_uses_stdin_token_and_port(monkeypatch) -> None:
 
 
 def test_build_control_command_enables_desktop() -> None:
+    """Control 启动命令用当前解释器、带 --desktop 与 stdin token，写权限随配置。"""
     config = LauncherConfig(
         distro="Ubuntu",
         workspace="/home/me/ws",
@@ -73,6 +80,7 @@ def test_build_control_command_enables_desktop() -> None:
 
 
 def test_run_retries_transient_wsl_startup_errors(monkeypatch) -> None:
+    """WSL 瞬时启动错误（如 -1073741502）会被重试，直到成功。"""
     import subprocess
 
     import ubismart.desktop.wsl as wsl
@@ -81,6 +89,7 @@ def test_run_retries_transient_wsl_startup_errors(monkeypatch) -> None:
     calls: list[list[str]] = []
 
     def fake_run(args, **kwargs):
+        """以预设返回码序列替换 subprocess.run，记录调用并模拟瞬时失败。"""
         calls.append(list(args))
         return subprocess.CompletedProcess(
             args=args, returncode=next(codes), stdout=b"", stderr=b""
@@ -95,6 +104,7 @@ def test_run_retries_transient_wsl_startup_errors(monkeypatch) -> None:
 
 
 def test_start_agent_uses_explicit_port(tmp_path, monkeypatch) -> None:
+    """显式端口被用于启动 Agent Server，并带上事件名以便识别进程。"""
     import ubismart.desktop.supervisor as supervisor
 
     calls: list[tuple[list[str], int, str]] = []
@@ -102,6 +112,7 @@ def test_start_agent_uses_explicit_port(tmp_path, monkeypatch) -> None:
     def fake_spawn(
         command, *, token, event, port, log_path, env=None, timeout=20.0
     ):
+        """替换真实进程启动，记录命令/端口/事件名并返回占位对象。"""
         calls.append((command, port, event))
         return object()
 
@@ -125,6 +136,7 @@ def test_start_agent_uses_explicit_port(tmp_path, monkeypatch) -> None:
 
 
 def test_start_agent_rejects_occupied_port(tmp_path, monkeypatch) -> None:
+    """端口已被占用时启动失败并给出「已被占用」错误。"""
     import ubismart.desktop.supervisor as supervisor
 
     monkeypatch.setattr(supervisor, "ensure_dir", lambda *a, **k: None)
@@ -143,6 +155,7 @@ def test_start_agent_rejects_occupied_port(tmp_path, monkeypatch) -> None:
 
 
 def test_launcher_config_roundtrip(tmp_path, monkeypatch) -> None:
+    """本地配置保存后可原样加载并通过校验；空发行版/相对路径则校验失败。"""
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     config = LauncherConfig(
         distro="Ubuntu",

@@ -2,6 +2,14 @@
 
 这些函数是 WSL 边界的“协议层”：输入路径/原始 stdout，输出脚本或结构化
 结果。拆出来是为了让它们能在没有 WSL 的机器上被直接单测。
+
+协议不变量：
+
+- 路径先经 `shlex.quote` 再拼进脚本，防止参数被 shell 二次解释；
+- 文件内容走 base64，保证字节精确，不受换行/编码/引号影响；
+- 大小上限在**脚本内**判定，超限时根本不 `base64`，避免先把整份文件
+  物化进宿主内存；
+- `-e || -L` 同时判存在与链接，悬空符号链接也必须走 realpath 校验。
 """
 
 from __future__ import annotations
@@ -27,6 +35,13 @@ class SandboxFsTooLarge(SandboxFsError):
 
 @dataclass(slots=True)
 class FileStat:
+    """一次 `stat` 脚本返回的文件状态。
+
+    `real_path` 是沙箱内 `realpath -m` 的结果，调用方必须用它再做一次
+    “仍在工作区内”的判定；`exists` 对悬空符号链接为假，但 `real_path`
+    仍会指向链接目标，这正是防逃逸需要的信息。
+    """
+
     exists: bool
     is_file: bool
     size: int
@@ -37,10 +52,15 @@ class FileStat:
 
 
 def quote(path: str) -> str:
+    """把路径安全地包成单个 shell 参数。
+
+    必须用于所有拼进脚本的路径；否则空格、`$()`、分号会改变脚本语义。
+    """
     return shlex.quote(path)
 
 
 def parse_kv(output: str) -> dict[str, str]:
+    """解析 `KEY=VALUE` 行，返回键值映射；无 `=` 的行忽略。"""
     result: dict[str, str] = {}
     for line in output.splitlines():
         key, sep, value = line.partition("=")
@@ -69,6 +89,11 @@ WRITE_RETRY_DELAYS = (0.05, 0.15)
 
 
 def is_retryable_write_failure(stderr: str) -> bool:
+    """stderr 是否表示**瞬时**写入占用（EBUSY/ETXTBSY 等）。
+
+    只做关键词匹配，不区分语义错误；调用方据此短退避重试，而不是让模型
+    去“修代码”。总等待由 `WRITE_RETRY_DELAYS` 限制在 1 秒以内。
+    """
     text = (stderr or "").lower()
     return any(hint in text for hint in WRITE_RETRY_HINTS)
 
@@ -117,6 +142,11 @@ fi
 
 
 def parse_stat(stdout: str) -> tuple[FileStat, bytes | None]:
+    """解析 `stat_script` 的输出，返回状态与可选内容。
+
+    `None` 表示没有 `DATA` 行（不存在/非普通文件/超过上限未读）；
+    `b""` 表示读到了空文件 —— 两者不能混为一谈，空文件必须可读。
+    """
     data = parse_kv(stdout)
     info = FileStat(
         exists=data.get("EXISTS") == "1",

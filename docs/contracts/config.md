@@ -9,7 +9,7 @@
 
 > 刻意偏离「环境变量 > .env」的通用约定：某些工具链会在进程启动时注入用户看不见也删不掉的陈旧值，导致改 .env 不生效。项目目录里的 .env 是显式写下、看得见、可编辑的意图，因此让它优先。
 
-共 **451** 个配置项。
+共 **488** 个配置项。
 
 ## 通用
 
@@ -18,7 +18,12 @@
 | `AGENT_AGENT_DATA_ROOT` | `agent_data_root` | `str` | `""` | Agent Server 的租户数据根；空 = 审计目录旁的 agent/。 |
 | `AGENT_ALLOW_GIT_CLONE` | `allow_git_clone` | `bool` | `false` | 本期不实现 git clone；保留开关，未来接入内部 Git 服务时打开。 |
 | `AGENT_ALLOW_RULES` | `allow_rules` | `str` | `""` | 持久放行规则，逗号分隔的 `tool:glob`，例如 `shell_exec:git status*,run_tests:*`。只覆盖原本会 ASK 的 L2。 |
+| `AGENT_ANSWER_JUDGE_ENABLED` | `answer_judge_enabled` | `bool` | `false` | ---- 最终答复的可选语义核对（RFC-0013 P3 / ADR-0047）---- 默认关闭：只在最终答复上多一次结构化调用，异常退化为“没有核对结果”。 |
+| `AGENT_ANSWER_JUDGE_MAX_EVIDENCE_CHARS` | `answer_judge_max_evidence_chars` | `int` | `6000` |  |
+| `AGENT_ANSWER_JUDGE_MIN_SCORE` | `answer_judge_min_score` | `int` | `0` | 核对分数下限；0 = 只看 unsupported/contradicted 列表。用 `scripts/calibrate_answer_judge.py` 在标注集上校准后写入。 |
+| `AGENT_ANSWER_JUDGE_MODEL` | `answer_judge_model` | `str` | `""` | 核对专用模型；空串 = 沿用答复模型。建议指向非 thinking 或更便宜的模型： 核对是“对照证据”，不需要长推理，用 reasoning 模型只会增加延迟与成本。 |
 | `AGENT_ANSWER_MODEL` | `answer_model` | `str` | `""` | 问答收尾专用模型；空串 = 沿用主模型。解释/对比/原理类问答可用更强的 模型换取深度，代价是额外一次调用与更高延迟。 |
+| `AGENT_ANSWER_STRICT_GROUNDING` | `answer_strict_grounding` | `bool` | `false` | 严格证据模式：发现无证据引用时**重写一次**答复；仍不做无限重试。 |
 | `AGENT_APPROVAL_ACK_TIMEOUT_S` | `approval_ack_timeout_s` | `int` | `300` | 审批卡：超时默认动作（pause / allow / deny）。当前写入卡片契约； 自动 resume 由前端/控制面按下发字段执行。 |
 | `AGENT_APPROVAL_DEFAULT_ACTION` | `approval_default_action` | `str` | `"pause"` |  |
 | `AGENT_APPROVAL_FOUR_EYES` | `approval_four_eyes` | `bool` | `false` | 四眼审批：L3 默认；0 = 关闭（但仍可用独立开关关闭整个特性）。 |
@@ -74,6 +79,8 @@
 | `AGENT_CONTEXT_KEEP_RECENT` | `context_keep_recent` | `int` | `12` |  |
 | `AGENT_CONTEXT_MAX_CHARS` | `context_max_chars` | `int` | `60000` | ---------- 上下文裁剪 ---------- 0 表示不裁剪；这些值作用于发给模型的历史，不改写会话状态 |
 | `AGENT_CONTEXT_MAX_TOKENS` | `context_max_tokens` | `int` | `80000` | token 上限默认开启作安全网：字符预算仍是主口径，这一层兜住 token 密度高（中文/代码）导致字符预算低估的情况。 |
+| `AGENT_CONTEXT_REASONING_CHARS` | `context_reasoning_chars` | `int` | `8000` | 最近一条 assistant 的推理内容上限；历史推理在发送副本里降为占位符。 0 = 不裁剪推理。thinking 模型的长推理同样占输入 token，必须有上限。 |
+| `AGENT_CONTEXT_RETRIEVAL_CHARS` | `context_retrieval_chars` | `int` | `4000` | 检索类工具结果（search/library/knowledge/memory）的字符上限；0 = 沿用 `context_tool_chars`。检索一次可能返回数千字证据，按普通工具压到 1.5k 会把支持结论的片段截掉。 |
 | `AGENT_CONTEXT_TOOL_CHARS` | `context_tool_chars` | `int` | `1500` |  |
 | `AGENT_CONTROL_DB_AUTO_CREATE` | `control_db_auto_create` | `bool` | `true` | SQLite/开发环境自动建表；MySQL 生产迁移用 alembic upgrade 或 control_server --migrate（迁移前自动备份）。 |
 | `AGENT_CONTROL_DB_MIGRATE_URL` | `control_db_migrate_url` | `str` | `""` | 迁移账号（DDL/TRIGGER）；空 = SQLite 回退 control_db_url。 |
@@ -129,7 +136,7 @@
 | `AGENT_EXPLORE_MAX_REPORT_CHARS` | `explore_max_report_chars` | `int` | `4000` | 返回给主模型的摘要上限（字符） |
 | `AGENT_EXPLORE_MAX_ROUNDS` | `explore_max_rounds` | `int` | `8` | 子智能体最多几轮「模型 → 工具」；到顶后强制生成报告，状态记 partial。 定位一个跨文件功能通常需要 6–10 轮只读检索；6 轮实测会频繁 partial。 |
 | `AGENT_EXPLORE_TIMEOUT` | `explore_timeout` | `int` | `120` | 整个子智能体的墙钟上限（秒） |
-| `AGENT_GRANTS_ENABLED` | `grants_enabled` | `bool` | `false` |  |
+| `AGENT_GRANTS_ENABLED` | `grants_enabled` | `bool` | `false` | 客户端 grant 机制（路径前缀 × 动词，带 TTL、可撤销）；默认关闭， 关闭时 host 写路径不可用。服务端只持有 grant_id，不持有 scope。 |
 | `AGENT_HOST_A2L_ID` | `host_a2l_id` | `str` | `"a2l-local"` |  |
 | `AGENT_HOST_BROKER_ACCOUNT` | `host_broker_account` | `str` | `""` |  |
 | `AGENT_HOST_BROKER_ALLOW_WRITE` | `host_broker_allow_write` | `bool` | `false` | P1/P2：host 写与受控 exec 默认关闭；安装永远只返回人工指令。 |
@@ -159,12 +166,12 @@
 | `AGENT_HOST_BROKER_TLS_SERVER_NAME` | `host_broker_tls_server_name` | `str` | `""` |  |
 | `AGENT_HOST_BROKER_TOOLCHAINS` | `host_broker_toolchains` | `str` | `""` | JSON 数组；每项 {id,kind,root,commands,output_roots}。root 不下发模型。 |
 | `AGENT_HOST_BROKER_URL` | `host_broker_url` | `str` | `""` |  |
-| `AGENT_HOST_DENY_ROOTS` | `host_deny_roots` | `str` | `""` |  |
+| `AGENT_HOST_DENY_ROOTS` | `host_deny_roots` | `str` | `""` | ZX 绝对禁止根（系统目录/其他用户/凭据/浏览器 profile）；Deny 优先于 任何 grant，仍需 OS ACL 兜底。 |
 | `AGENT_HOST_ROOT_HANDLE` | `host_root_handle` | `str` | `""` |  |
-| `AGENT_HOST_ROOT_POLICY` | `host_root_policy` | `str` | `"local_ntfs_only"` |  |
-| `AGENT_HOST_SENSITIVE_ROOTS` | `host_sensitive_roots` | `str` | `""` |  |
+| `AGENT_HOST_ROOT_POLICY` | `host_root_policy` | `str` | `"local_ntfs_only"` | host 工作区根策略，默认 local_ntfs_only：拒绝 OneDrive/云占位、网络/ 映射盘、UNC、reparse 与设备路径，只允许本地固定 NTFS。 |
+| `AGENT_HOST_SENSITIVE_ROOTS` | `host_sensitive_roots` | `str` | `""` | 敏感根（Documents/Desktop/OneDrive/.ssh 等）；需逐次本地确认， 不允许长 TTL 宽 scope。 |
 | `AGENT_HOST_SNAPSHOT_DIR` | `host_snapshot_dir` | `str` | `""` |  |
-| `AGENT_HOST_TOOLCHAIN_ROOTS` | `host_toolchain_roots` | `str` | `""` |  |
+| `AGENT_HOST_TOOLCHAIN_ROOTS` | `host_toolchain_roots` | `str` | `""` | 允许探测工具链的根；模型只看到 ToolchainRef 摘要，不暴露绝对路径。 |
 | `AGENT_HOST_WORKSPACE_ID` | `host_workspace_id` | `str` | `""` |  |
 | `AGENT_IDEMPOTENCY_TTL_S` | `idempotency_ttl_s` | `int` | `600` | 幂等键保留时间。 |
 | `AGENT_IMAGE_MAX_BYTES` | `image_max_bytes` | `int` | `10485760` | 图片理解上限；默认 LLM 视为多模态模型。 |
@@ -178,6 +185,8 @@
 | `AGENT_KNOWLEDGE_ARTIFACTS_ENABLED` | `knowledge_artifacts_enabled` | `bool` | `false` |  |
 | `AGENT_KNOWLEDGE_EMBEDDING_DIM` | `knowledge_embedding_dim` | `int` | `0` | 0 = 继承 memory_embedding_dim。 |
 | `AGENT_KNOWLEDGE_EMBEDDING_PROVIDER` | `knowledge_embedding_provider` | `str` | `""` | 空串 = 继承 memory_embedding_provider；支持 hash/local/remote/none。 remote 仍受 memory_allow_remote_embeddings + base_url/key 双重门禁。 |
+| `AGENT_KNOWLEDGE_SEARCH_MIN_RELATIVE` | `knowledge_search_min_relative` | `float` | `0.1` | 相对分数下限：低于本次最高分的该比例不注入（0 = 不启用）。 默认 0.1 用来挡掉“只沾到一个常见字”的低相关片段。 |
+| `AGENT_KNOWLEDGE_SEARCH_MIN_SCORE` | `knowledge_search_min_score` | `float` | `0.0` | 绝对分数下限：低于它不注入（0 = 不过滤绝对分）。 |
 | `AGENT_KNOWLEDGE_SEARCH_MODE` | `knowledge_search_mode` | `str` | `"lexical"` | 知识检索模式：lexical（默认，零依赖）\| vector \| hybrid。 |
 | `AGENT_LIBRARY_CHUNK_CHARS` | `library_chunk_chars` | `int` | `4000` |  |
 | `AGENT_LIBRARY_CHUNK_OVERLAP` | `library_chunk_overlap` | `int` | `200` |  |
@@ -194,12 +203,15 @@
 | `AGENT_LIBRARY_RERANK_ENABLED` | `library_rerank_enabled` | `bool` | `true` | 确定性 rerank：查询短语/标题命中的小幅加权。 |
 | `AGENT_LIBRARY_ROOT` | `library_root` | `str` | `""` | WSL 内绝对路径；空则按沙箱 $HOME/.agent-library 推导。 Web 多用户由 TenancyManager 覆盖成 per-user 目录。 |
 | `AGENT_LIBRARY_SEARCH_MAX_CHARS` | `library_search_max_chars` | `int` | `8000` |  |
+| `AGENT_LIBRARY_SEARCH_MIN_RELATIVE` | `library_search_min_relative` | `float` | `0.1` |  |
+| `AGENT_LIBRARY_SEARCH_MIN_SCORE` | `library_search_min_score` | `float` | `0.0` | 绝对/相对分数下限；语义同 knowledge（0 = 不启用该维度）。 |
 | `AGENT_LIBRARY_SEARCH_MODE` | `library_search_mode` | `str` | `"lexical"` | lexical（默认，零依赖）\| vector \| hybrid；vector/hybrid 失败回退词法。 |
 | `AGENT_LIBRARY_SEARCH_TOP_K` | `library_search_top_k` | `int` | `8` |  |
 | `AGENT_LIBRARY_VECTOR_BACKEND` | `library_vector_backend` | `str` | `"linear"` | linear（默认）\| hnswlib；hnswlib 未安装/失败时自动回退 linear。 |
 | `AGENT_LIBRARY_VECTOR_CANDIDATES` | `library_vector_candidates` | `int` | `50` |  |
 | `AGENT_LLM_AIMD_MAX` | `llm_aimd_max` | `int` | `8` |  |
 | `AGENT_LLM_AIMD_MIN` | `llm_aimd_min` | `int` | `1` | LLM 每个 provider 的自适应并发范围。 |
+| `AGENT_LLM_EXTRA_BODY_JSON` | `llm_extra_body` | `str` | `""` | 额外请求体 JSON（对象），与上面的推理参数合并进 extra_body。 用于 provider 特有的推理开关，例如 {"thinking": {"type": "enabled"}}。 |
 | `AGENT_LLM_FALLBACK_ON_ERROR` | `llm_fallback_on_error` | `bool` | `true` | 非 429 错误是否也尝试下一个 provider。 |
 | `AGENT_LLM_PROVIDERS` | `llm_providers` | `str` | `""` | 可选多 provider JSON；空 = 只用 DEEPSEEK_* 单 provider。 [{"name":"deepseek","base_url":"...","api_key":"...","model":"...", "priority":0}, {"name":"backup","api_key_env":"BACKUP_API_KEY",...}] |
 | `AGENT_LLM_PROVIDER_MAX_WAIT_S` | `llm_provider_max_wait_s` | `float` | `30.0` | 所有 provider 都在冷却时，单次调用最多等待多久再放弃。 |
@@ -214,8 +226,8 @@
 | `AGENT_MAX_CONCURRENT_AGENTS` | `max_concurrent_agents` | `int` | `4` | 同一条消息里的多个 delegate 调用最多同时跑几个。 子智能体只读，所以并发不会产生写冲突；限制主要是控制成本与 wsl.exe 压力。 |
 | `AGENT_MAX_CONCURRENT_TOOLS` | `max_concurrent_tools` | `int` | `4` | 同一条消息里的多个只读工具最多同时跑几个；写工具始终串行。 |
 | `AGENT_MAX_DELEGATE_CALLS` | `max_delegate_calls` | `int` | `6` | 单个任务最多委派几次探索 —— 与主 agent 的工具轮次预算相互独立。 默认给到 6：提示词鼓励把互不依赖的区域拆成多个并发 delegate， 预算若只有 2 会与这条建议直接冲突（实测 5 个里 3 个被预算拒绝）。 |
-| `AGENT_MAX_FILE_READ_BYTES` | `max_file_read_bytes` | `int` | `2000000` |  |
-| `AGENT_MAX_OUTPUT_CHARS` | `max_output_chars` | `int` | `20000` |  |
+| `AGENT_MAX_FILE_READ_BYTES` | `max_file_read_bytes` | `int` | `2000000` | 单次文件读取上限（字节）；必须在读取前生效，避免先把超大文件整份拉进内存。 |
+| `AGENT_MAX_OUTPUT_CHARS` | `max_output_chars` | `int` | `20000` | 回灌给模型的工具输出文本上限（字符）；捕获阶段的字节上限另见 max_capture_bytes，二者作用在不同阶段。 |
 | `AGENT_MAX_PLAN_STEPS` | `max_plan_steps` | `int` | `5` |  |
 | `AGENT_MAX_REPAIR_ROUNDS` | `max_repair_rounds` | `int` | `3` | ---------- Agent 循环 ---------- |
 | `AGENT_MAX_REPLANS` | `max_replans` | `int` | `2` | 执行中「重建剩余计划」的次数上限。计划可以修正，但不能无限改 —— 边做边改没有收敛点，而每次重规划都要多一次模型调用 |
@@ -243,6 +255,10 @@
 | `AGENT_MFA_ISSUER` | `mfa_issuer` | `str` | `"CodingAgent"` |  |
 | `AGENT_MFA_MAX_ATTEMPTS` | `mfa_max_attempts` | `int` | `5` |  |
 | `AGENT_MFA_WINDOW_STEPS` | `mfa_window_steps` | `int` | `1` |  |
+| `AGENT_NET_ALLOW_CAPTURE` | `net_allow_capture` | `bool` | `false` | 抓包默认关闭；开启后仍只允许 stdout，禁止 -w/-r。 |
+| `AGENT_NET_ALLOW_CIDRS` | `net_allow_cidrs` | `str` | `""` |  |
+| `AGENT_NET_ALLOW_PORTS` | `net_allow_ports` | `str` | `"53,80,443"` |  |
+| `AGENT_NET_PROFILE` | `net_profile` | `str` | `"default"` | ---- 显式网络实验档（RFC-0013 P3 / ADR-0046）---- default = 原策略；lab = 仅把少数实验命令在显式 CIDR 内降到 L2。 lab 必须同时配置 AGENT_NET_ALLOW_CIDRS，否则启动时报错。 |
 | `AGENT_NUDGE_EMPTY_STEPS` | `nudge_empty_steps` | `bool` | `true` | 「一步没有任何改动」时是否给它一次重做的机会。  背景：`dirty=False` 时 verify 与 review 都会短路，控制流直接 advance —— 于是「这一步只读了文件」与「这一步做完了」在图上**无法区分**。实测过一整批 长程任务因此把计划"读"完就算完成：10 次运行里 5 次一次写都没尝试过。  默认开启，但**必须可关**：它会改变所有任务的行为，现有基线因此不再可比 （评测的 baseline 里记了这个开关）。 |
 | `AGENT_OIDC_ALLOW_INSECURE_HTTP` | `oidc_allow_insecure_http` | `bool` | `false` | 仅本地开发允许 http:// issuer；生产必须 HTTPS。 |
 | `AGENT_OIDC_AUTO_CREATE_USERS` | `oidc_auto_create_users` | `bool` | `true` |  |
@@ -275,7 +291,7 @@
 | `AGENT_ORCHESTRATOR_DOCUMENT_TOKEN_BUDGET` | `orchestrator_document_token_budget` | `int` | `120000` | 角色级累计 token 硬预算；0 = 不限制。文档/报告是单次成本最高的角色， 给保守默认值，避免一份大文档或一轮报告无限消耗；超限只阻塞该角色。 |
 | `AGENT_ORCHESTRATOR_ENABLED` | `orchestrator_enabled` | `bool` | `true` | ---------- Orchestrator（Phase 3A）---------- 新架构默认启用：满足规模阈值的仓库走 harness；小仓库仍走 direct 快速路径。 |
 | `AGENT_ORCHESTRATOR_ESTIMATION_ENABLED` | `orchestrator_estimation_enabled` | `bool` | `true` | 执行前预估（S5）：规则先验 + 历史分桶（task_type × role × model）。 |
-| `AGENT_ORCHESTRATOR_ESTIMATION_MIN_SAMPLES` | `orchestrator_estimation_min_samples` | `int` | `5` |  |
+| `AGENT_ORCHESTRATOR_ESTIMATION_MIN_SAMPLES` | `orchestrator_estimation_min_samples` | `int` | `10` | 历史分桶需要的最小样本数。5 条样本的 p90 几乎是最大值，噪声大； 默认 10 条，避免一次偶发长任务触发模型升级。 |
 | `AGENT_ORCHESTRATOR_EXPLORE_MODEL` | `orchestrator_explore_model` | `str` | `"deepseek-flash"` | 角色级模型覆盖；空串表示沿用 orchestrator_worker_model（再退到主模型）。 explore/review 默认用便宜模型，失败重试时自动升级到主模型； 网关不支持 deepseek-flash 时，把这两个变量置空即可回退。 |
 | `AGENT_ORCHESTRATOR_FANIN_REDUCER` | `orchestrator_fanin_reducer` | `bool` | `false` | fan-in 超预算/有冲突时才调用一次 reducer LLM；失败回退确定性汇总。 |
 | `AGENT_ORCHESTRATOR_FANOUT_ARTIFACTS` | `orchestrator_fanout_artifacts` | `bool` | `true` | fan-in 是否落 artifact store 并输出结构化结果。 |
@@ -329,6 +345,7 @@
 | `AGENT_OTEL_ENDPOINT` | `otel_endpoint` | `str` | `""` | OTLP HTTP trace；空 = 关闭。需要 `pip install -e ".[otel]"`。 |
 | `AGENT_OTEL_HEADERS` | `otel_headers` | `str` | `""` | `k=v,k2=v2` 形式的 collector headers。 |
 | `AGENT_OTEL_SERVICE_NAME` | `otel_service_name` | `str` | `"coding-agent"` |  |
+| `AGENT_PATCH_REVIEW_MODEL` | `patch_review_model` | `str` | `""` | 补丁审查专用模型；空串 = 沿用 review worker 模型。审查只读 diff， 可指向更便宜/非 thinking 的模型，避免合并尾部每次都长思考。 |
 | `AGENT_PDF_EXTRACT_ANNOTATIONS` | `pdf_extract_annotations` | `bool` | `true` |  |
 | `AGENT_PDF_EXTRACT_ATTACHMENTS` | `pdf_extract_attachments` | `bool` | `true` |  |
 | `AGENT_PDF_EXTRACT_FORMS` | `pdf_extract_forms` | `bool` | `true` |  |
@@ -338,15 +355,19 @@
 | `AGENT_PDF_TEXT_ONLY` | `pdf_text_only` | `bool` | `true` | 默认只处理文本型 PDF；扫描页不自动 OCR。 |
 | `AGENT_PERSISTENT_SHELL` | `persistent_shell` | `bool` | `true` | 常驻 WSL bash 会话池。默认开启：实测读/检索从 ~170ms 降到 ~20ms。 会话异常时会自动退回逐命令 wsl.exe，因此可安全地作为默认值。 |
 | `AGENT_PERSISTENT_SHELL_POOL` | `persistent_shell_pool` | `int` | `4` |  |
+| `AGENT_PLANNER_MODEL` | `planner_model` | `str` | `""` | 主图 planner 专用模型；空串 = 沿用主模型。规划只需要结构化 JSON， 简单任务可指向非 thinking 模型，避免每个小请求都长思考。 |
 | `AGENT_PROCESS_RUNNER_MAX_CONCURRENT` | `process_runner_max_concurrent` | `int` | `2` |  |
 | `AGENT_PROVIDER_PROBE_ALLOWED_HOSTS` | `provider_probe_allowed_hosts` | `str` | `""` | 目标主机后缀白名单（逗号分隔，如 `deepseek.com,openai.com`）； 空 = 不额外限制，仍需过 IP 判定。企业部署建议填上，可以顺带收敛 DNS rebinding 的残余风险。 |
 | `AGENT_PROVIDER_PROBE_ALLOW_PRIVATE_NETWORK` | `provider_probe_allow_private_network` | `bool` | `false` | ---------- 服务端外连守卫（SSRF） ---------- provider 连通性探测会带上真实 API Key，目标必须过 security/netguard.py 的解析后 IP 判定。默认拒绝回环 / 内网 / 保留地址； 链路本地（169.254.169.254 等云元数据）**永远**拒绝，不受此开关影响。 本机或内网 OpenAI-compatible 端点显式打开它。 |
+| `AGENT_QA_MODEL` | `qa_model` | `str` | `""` | 单步问答（plan 只有一步且不要求改动）专用模型；空串 = 沿用主模型。 用来把“解释/概念/改写”这类请求挡在 thinking 模型之外。 |
 | `AGENT_QUOTA_RESERVATION_TTL_S` | `quota_reservation_ttl_s` | `int` | `3600` | 配额预留的存活时间；进程崩溃后由其他实例/下次启动清理。 |
 | `AGENT_RATE_LIMIT_BACKEND` | `rate_limit_backend` | `str` | `"memory"` | memory = 单进程内存；redis = 多实例共享固定窗口。 |
 | `AGENT_RATE_LIMIT_REDIS_URL` | `rate_limit_redis_url` | `str` | `""` |  |
 | `AGENT_RATE_LIMIT_STATE_PATH` | `rate_limit_state_path` | `str` | `""` | 跨进程限流状态文件；留空 = <当前目录>/.agent/rate_limits.json；:memory: 关闭 |
 | `AGENT_READ_CACHE_MAX_BYTES` | `read_cache_max_bytes` | `int` | `"64 * 1024 * 1024"` | run 级文件内容缓存的字节上限（LRU）。0 = 关闭缓存。 |
 | `AGENT_READ_DENY_GLOBS` | `read_deny_globs` | `str` | `"DEFAULT_READ_DENY_GLOBS"` | 秘密文件读保护 glob（逗号分隔）；.env.example 等模板自动放行。 |
+| `AGENT_REASONING_EFFORT` | `reasoning_effort` | `str` | `""` | 可选推理参数：provider 支持时才透传。空串/0 = 不发送，保持默认行为。 `reasoning_effort` 通常接受 low/medium/high；`reasoning_max_tokens` 会放进 extra_body.max_reasoning_tokens（具体键名因 provider 而异）。 |
+| `AGENT_REASONING_MAX_TOKENS` | `reasoning_max_tokens` | `int` | `0` |  |
 | `AGENT_REGRESSION_CAPTURE` | `regression_capture_enabled` | `bool` | `true` | 跑偏轨迹回归集：只记结构化摘要/指标，不记提示词或工具原文。 |
 | `AGENT_REPORT_ALLOW_ANY_PATH` | `report_allow_any_path` | `bool` | `false` |  |
 | `AGENT_REPORT_FONT_PATH` | `report_font_path` | `str` | `""` |  |
@@ -363,6 +384,11 @@
 | `AGENT_RUN_DEADLINE_S` | `run_deadline_s` | `int` | `1800` | 一次完整运行（含审批/暂停后的 resume）的总墙钟上限，0 表示不限制。 与 recursion_limit 互补：后者管步数，这里管时间（例如模型长时间卡住）。 |
 | `AGENT_RUN_LEASE_TTL_S` | `run_lease_ttl_s` | `int` | `120` | ---------- 一致性与内部签名（M4） ---------- 会话级运行租约 TTL；A2 崩溃后到期自动释放。 |
 | `AGENT_SANDBOX_MAX_CONCURRENT_COMMANDS` | `sandbox_max_concurrent_commands` | `int` | `8` | 同时启动的 wsl.exe 进程上限。并发 worker 会各自调用沙箱，没有这层 背压时 4 个 worker 的一次工具轮次就能同时拉起十几个 WSL 进程。 |
+| `AGENT_SCENARIO_CONFIG` | `scenario_config_path` | `str` | `""` | 可选 JSON 覆盖文件；只允许覆盖内置 profile 字段，不允许新增 id。 |
+| `AGENT_SCENARIO_LLM_RESOLVE` | `scenario_llm_resolve` | `bool` | `false` | 规则不确定时的一次结构化 LLM 兜底；P0 默认关，后续阶段再启用。 |
+| `AGENT_SCENARIO_PROFILE` | `scenario_profile` | `str` | `"auto"` | ---------- 场景画像（RFC-0013 / ADR-0044）---------- auto = 确定性规则解析；显式值必须在内置 profile 内，非法值回退 general 并留痕（不中断运行、不扩大权限）。P0 只用于观测，不改变路径选择。 |
+| `AGENT_SCENARIO_PROMPTS_ENABLED` | `scenario_prompts_enabled` | `bool` | `true` | 场景提示模块：显式场景始终注入；规则命中需达到下面的置信度。 |
+| `AGENT_SCENARIO_PROMPT_MIN_CONFIDENCE` | `scenario_prompt_min_confidence` | `float` | `0.8` |  |
 | `AGENT_SECRET_MASTER_KEY` | `secret_master_key` | `str` | `""` | 上游 provider Key 的 AES-GCM 主密钥（base64 32B）或文件。 |
 | `AGENT_SECRET_MASTER_KEY_FILE` | `secret_master_key_file` | `str` | `""` |  |
 | `AGENT_SECRET_MASTER_KEY_VERSION` | `secret_master_key_version` | `int` | `1` | 主密钥代次；轮换脚本递增，写入每条密文的 key_version。 |
@@ -377,7 +403,17 @@
 | `AGENT_SHELL_MEMORY_MB` | `shell_memory_mb` | `int` | `0` |  |
 | `AGENT_SHELL_NETWORK` | `shell_network` | `bool` | `true` | 仅 bwrap 模式生效：false 时加 --unshare-net，命令完全无网络。 off 模式没有内核级隔离，词法策略无法禁止 curl/wget 出网。 |
 | `AGENT_SHELL_SANDBOX` | `shell_sandbox` | `str` | `"off"` | shell 隔离后端：off（默认，仅工作区 cwd 约束）\| bwrap（挂载命名空间隔离） bwrap 模式下若沙箱内不可用，会**拒绝执行**（fail closed），不静默降级 |
-| `AGENT_SHELL_TIMEOUT` | `shell_timeout` | `int` | `60` |  |
+| `AGENT_SHELL_TIMEOUT` | `shell_timeout` | `int` | `60` | 单条 shell 命令的默认超时（秒）；自动验证用独立的 verify_timeout。 |
+| `AGENT_SKILLS_ENABLED` | `skills_enabled` | `bool` | `false` | ---------- 技能包（RFC-0012） ---------- 管理员在 A2 上传/审批/激活；A3 只读共享卷。默认关闭，灰度上线。 |
+| `AGENT_SKILLS_FILE_MAX_CHARS` | `skills_file_max_chars` | `int` | `16000` |  |
+| `AGENT_SKILLS_INDEX_MAX_CHARS` | `skills_index_max_chars` | `int` | `4000` |  |
+| `AGENT_SKILLS_MAX_FILES` | `skills_max_files` | `int` | `256` |  |
+| `AGENT_SKILLS_MAX_FILE_BYTES` | `skills_max_file_bytes` | `int` | `2097152` |  |
+| `AGENT_SKILLS_MAX_PACKAGE_BYTES` | `skills_max_package_bytes` | `int` | `5242880` |  |
+| `AGENT_SKILLS_MAX_SKILLS` | `skills_max_skills` | `int` | `32` | 提示词索引只放名称/描述/when_to_use；正文由 skill_read 按需读取。 |
+| `AGENT_SKILLS_MAX_UNPACKED_BYTES` | `skills_max_unpacked_bytes` | `int` | `20971520` |  |
+| `AGENT_SKILLS_REPO` | `skills_repo` | `str` | `""` | A2 可写、A3/A4 只读挂载的技能仓库根目录；空 = 未配置，管理端不可用。 |
+| `AGENT_SKILLS_REQUIRE_FOUR_EYES` | `skills_require_four_eyes` | `bool` | `true` | 激活必须由非上传者的 approver 批准。 |
 | `AGENT_SMTP_FROM` | `smtp_from` | `str` | `""` |  |
 | `AGENT_SMTP_HOST` | `smtp_host` | `str` | `""` | 自助密码重置邮件（SMTP）；host 为空 = 不发送。 |
 | `AGENT_SMTP_PASSWORD` | `smtp_password` | `str` | `""` |  |
@@ -437,6 +473,7 @@
 | `AGENT_WORKER_JOURNAL_REQUIRE_CLEAN_GIT` | `worker_journal_require_clean_git` | `bool` | `true` | 只有「git 仓库 + 干净工作区 + 能拿到 HEAD」时才复用：HEAD 相同 且没有未提交改动，输入与代码状态才足够一致。 |
 | `AGENT_WORKER_JOURNAL_REUSE_PARTIAL` | `worker_journal_reuse_partial` | `bool` | `false` |  |
 | `AGENT_WORKER_JOURNAL_ROLES` | `worker_journal_roles` | `str` | `"explore,review"` | 允许复用/落盘的角色，逗号分隔。test 默认排除：结果依赖当时环境。 |
+| `AGENT_WORKFLOW_OVERRIDE` | `workflow_override` | `str` | `"auto"` | 用户显式覆盖执行路径：auto（默认）/ direct / orchestrated。 orchestrated 仍受 orchestrator_enabled、只读档与 plan_only 约束。 |
 | `AGENT_WORKSPACE_ARCHIVE_ROOT` | `workspace_archive_root` | `str` | `""` | revision 归档根；空 = 关闭归档（仍可运行，但不能灾难恢复）。 |
 | `AGENT_WORKSPACE_EXTRACT_MAX_RATIO` | `workspace_extract_max_ratio` | `int` | `200` | 解压比上限：解压后总字节 / 归档字节，防止 zip bomb。 |
 | `AGENT_WORKSPACE_IMPORT_MODE` | `workspace_import_mode` | `str` | `"copy"` | copy = 桌面默认复制到 ext4；mount = 显式降级，需二次确认。 |
@@ -455,15 +492,15 @@
 | `AGENT_WSL_BREAKER_COOLDOWN_S` | `wsl_breaker_cooldown_s` | `float` | `15.0` |  |
 | `AGENT_WSL_BREAKER_FAILURES` | `wsl_breaker_failures` | `int` | `3` |  |
 | `AGENT_WSL_BREAKER_MAX_COOLDOWN_S` | `wsl_breaker_max_cooldown_s` | `float` | `60.0` |  |
-| `AGENT_WSL_DISTRO` | `wsl_distro` | `str` | `"Ubuntu"` | ---------- WSL2 沙箱 ---------- |
+| `AGENT_WSL_DISTRO` | `wsl_distro` | `str` | `"Ubuntu"` | ---------- WSL2 沙箱 ---------- 专用 WSL2 发行版名（默认 Ubuntu）；应非 root 且 appendWindowsPath=false， 这是 T2/T3 威胁模型下默认隔离面的前提（见 ARCHITECTURE §14）。 |
 | `AGENT_WSL_HEALTH_CHECK` | `wsl_health_check_enabled` | `bool` | `true` | WSL 健康检查与熔断。连续失败达到阈值后，短时间内直接 fail fast， 避免每个工具调用都去拉起一个注定失败的 wsl.exe；冷却后放一个探测请求。 |
 | `AGENT_WSL_HEALTH_TIMEOUT_S` | `wsl_health_timeout_s` | `int` | `10` |  |
 | `AGENT_WSL_HEALTH_TTL_S` | `wsl_health_ttl_s` | `float` | `30.0` |  |
 | `AGENT_WSL_WORKSPACE` | `wsl_workspace` | `str` | `""` | 留空表示自动使用沙箱内 $HOME/agent-ws，避免与真实用户名不匹配 |
-| `DEEPSEEK_API_KEY` | `deepseek_api_key` | `str` | `""` | ---------- DeepSeek ---------- |
-| `DEEPSEEK_BASE_URL` | `deepseek_base_url` | `str` | `"https://api.deepseek.com"` |  |
-| `DEEPSEEK_MODEL` | `deepseek_model` | `str` | `"deepseek-chat"` |  |
-| `LANGSMITH_API_KEY` | `langsmith_api_key` | `str` | `""` |  |
-| `LANGSMITH_PROJECT` | `langsmith_project` | `str` | `"coding-agent"` |  |
-| `LANGSMITH_TRACING` | `langsmith_tracing` | `bool` | `false` | ---------- LangSmith ---------- |
+| `DEEPSEEK_API_KEY` | `deepseek_api_key` | `str` | `""` | ---------- DeepSeek ---------- 上游 DeepSeek Key；默认空 = 该 provider 不可用。密钥只进内存/密钥环， 不写审计也不回灌前端。优先从 `.env` 读取（见模块 docstring 的优先级）。 |
+| `DEEPSEEK_BASE_URL` | `deepseek_base_url` | `str` | `"https://api.deepseek.com"` | OpenAI 兼容的 API 根，默认官方端点；指向自建网关时保持 https。 |
+| `DEEPSEEK_MODEL` | `deepseek_model` | `str` | `"deepseek-chat"` | 主模型名，默认 deepseek-chat；orchestrator 各角色可再覆盖（见下方 *_model）。 |
+| `LANGSMITH_API_KEY` | `langsmith_api_key` | `str` | `""` | 追踪 Key；不落审计、不回灌前端。 |
+| `LANGSMITH_PROJECT` | `langsmith_project` | `str` | `"coding-agent"` | 追踪项目名，默认 coding-agent（见 `apply_tracing_env` 回写）。 |
+| `LANGSMITH_TRACING` | `langsmith_tracing` | `bool` | `false` | ---------- LangSmith ---------- 追踪导出默认关闭：开启会把提示词/工具参数发往外部 SaaS，仅在确认 可外发敏感内容后启用。 |
 

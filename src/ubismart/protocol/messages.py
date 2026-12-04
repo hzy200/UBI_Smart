@@ -1,8 +1,12 @@
-"""消息处理辅助。"""
+"""消息处理辅助：文本/推理内容提取、最近用户输入、悬空 tool_calls 检测与修复。
+
+只做消息结构上的确定性处理，不调用模型；供 graph 节点与 runtime 共用。
+"""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from langchain_core.messages import (
     AIMessage,
@@ -72,7 +76,7 @@ def last_human_text(messages: Sequence[BaseMessage]) -> str:
 
 def unanswered_tool_calls(
     messages: Sequence[BaseMessage],
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """返回尾部 tool_calls 批次里仍未被 ToolMessage 应答的调用。
 
     只在**尾部的 tool_calls 批次**上工作：如果它后面已经出现非 ToolMessage，
@@ -103,7 +107,7 @@ def unanswered_tool_calls(
     }
     return [
         call
-        for call in messages[start].tool_calls or []
+        for call in getattr(messages[start], "tool_calls", None) or []
         if str(call.get("id", "")) and str(call.get("id", "")) not in answered
     ]
 

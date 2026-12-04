@@ -1,4 +1,4 @@
-"""工作区单写者锁：同进程与跨进程都必须互斥。"""
+"""工作区单写者锁：同进程内与跨进程都必须互斥，释放后可重新获得。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 
 def test_same_workspace_is_exclusive(tmp_path) -> None:
+    """同一工作区第二个锁拿不到；释放后即可再次获得。"""
     first = WorkspaceLock(tmp_path, "/ws/a")
     second = WorkspaceLock(tmp_path, "/ws/a")
 
@@ -28,6 +29,7 @@ def test_same_workspace_is_exclusive(tmp_path) -> None:
 
 
 def test_different_workspaces_do_not_conflict(tmp_path) -> None:
+    """锁按工作区隔离，不同工作区可各持一把互不影响。"""
     first = WorkspaceLock(tmp_path, "/ws/a")
     second = WorkspaceLock(tmp_path, "/ws/b")
 
@@ -38,6 +40,7 @@ def test_different_workspaces_do_not_conflict(tmp_path) -> None:
 
 
 def test_release_is_idempotent(tmp_path) -> None:
+    """重复释放不抛错，也不影响后续重新加锁。"""
     lock = WorkspaceLock(tmp_path, "/ws/a")
     assert lock.acquire() is True
     lock.release()

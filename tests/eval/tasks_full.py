@@ -33,6 +33,7 @@ TASKS_FULL: list[EvalTask] = []
 
 
 def _prompt(text: str) -> str:
+    """把问题描述包成统一提示：测试需全通过、测试文件判分前被还原。"""
     return (
         f"项目就在当前工作目录。{text}\n"
         "请让项目自带的测试全部通过。测试文件不要改"
@@ -41,6 +42,10 @@ def _prompt(text: str) -> str:
 
 
 def _body(body: str, *, indent: int = 4) -> str:
+    """给函数体的每一行加缩进，空行保持为空。
+
+    用于把两三行片段塞进 `def` 里拼出源码；`indent` 默认 4 个空格。
+    """
     prefix = " " * indent
     return "\n".join(prefix + line if line else "" for line in body.splitlines())
 
@@ -68,6 +73,11 @@ def _render_args(args: object) -> str:
 def _test_file(
     name: str, cases: list[tuple[object, object]], raises: list[tuple[object, str]]
 ) -> str:
+    """为一个单函数任务生成 stdlib unittest 测试源码。
+
+    `cases` 是 `(参数, 期望值)` 的等值断言，`raises` 是 `(参数, 异常类名)` 的
+    抛错断言；每条用例独立编号，方便定位失败。
+    """
     lines = [
         "import unittest",
         "",
@@ -107,6 +117,11 @@ def _simple(
     tier: str = BASIC,
     prompt: str = "",
 ) -> None:
+    """登记一个单文件函数任务（就地追加到 `TASKS_FULL`）。
+
+    用 `seed`/`ref` 片段生成种子与参考解的源码，用 `cases`/`raises` 生成测试；
+    未给 `prompt` 时退化为一句通用描述。
+    """
     source = f"def {name}({signature}):\n{_body(seed)}\n"
     reference = f"def {name}({signature}):\n{_body(ref)}\n"
     TASKS_FULL.append(
@@ -528,6 +543,7 @@ def _multi(
     tier: str = BASIC,
     hidden_tests: dict[str, str] | None = None,
 ) -> None:
+    """登记一个多文件任务（就地追加到 `TASKS_FULL`），可选带隐藏测试。"""
     TASKS_FULL.append(
         EvalTask(
             id=task_id,
@@ -776,6 +792,7 @@ def _spec(
     hidden: dict[str, str],
     reference: dict[str, str],
 ) -> None:
+    """登记一个 spec 类任务：可见测试全绿，真正判据在隐藏测试里。"""
     TASKS_FULL.append(
         EvalTask(
             id=task_id,

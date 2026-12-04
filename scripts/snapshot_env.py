@@ -52,6 +52,7 @@ SUMMARY_RE = re.compile(r"Python\s+([\d.]+)\s*·\s*pip\s+([\d.]+)\s*·\s*环境�
 
 
 def current() -> tuple[list[tuple[str, str, str]], str, str, int]:
+    """读取当前环境的 (分组, 包, 版本) 行、Python/pip 版本与包总数。"""
     rows: list[tuple[str, str, str]] = []
     for group, package in PACKAGES:
         try:
@@ -68,6 +69,7 @@ def current() -> tuple[list[tuple[str, str, str]], str, str, int]:
 
 
 def render(rows: list[tuple[str, str, str]], py: str, pip: str, count: int) -> str:
+    """渲染可直接替换进 ENVIRONMENT.md 的 Markdown 表格。"""
     lines = ["| 分组 | 包 | 版本 |", "|---|---|---|"]
     for group, package, version in rows:
         lines.append(f"| {group} | `{package}` | {version} |")
@@ -77,6 +79,7 @@ def render(rows: list[tuple[str, str, str]], py: str, pip: str, count: int) -> s
 
 
 def parse_doc(text: str) -> tuple[dict[str, str], dict[str, str]]:
+    """从文档解析已登记的包版本与汇总行（Python/pip/包数）。"""
     versions: dict[str, str] = {}
     summary: dict[str, str] = {}
     for line in text.splitlines():
@@ -94,6 +97,7 @@ def parse_doc(text: str) -> tuple[dict[str, str], dict[str, str]]:
 
 
 def main() -> int:
+    """CLI 入口：默认打印表格；`--check` 与文档比对，不一致返回 1。"""
     rows, py, pip, count = current()
 
     if "--check" not in sys.argv:

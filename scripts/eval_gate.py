@@ -55,6 +55,7 @@ class Verdict:
 
 
 def _rate(stats: dict[str, Any]) -> float:
+    """档位通过率；任务数为 0 时返回 0，避免除零。"""
     total = int(stats.get("total") or 0)
     return (int(stats.get("passed") or 0) / total) if total else 0.0
 
@@ -130,6 +131,7 @@ def judge(
 
 
 def render(verdict: Verdict, *, markdown: bool = True) -> str:
+    """把 Verdict 渲染成 markdown 或纯文本摘要。"""
     marker = "❌" if verdict.failed else ("⚠️" if verdict.saturated else "✅")
     if markdown:
         lines = [f"### {marker} 评测结论：`{verdict.suite}`", ""]
@@ -153,6 +155,7 @@ def render(verdict: Verdict, *, markdown: bool = True) -> str:
 
 
 def _load(path: Path) -> dict[str, Any]:
+    """读取评测结果 JSON；顶层不是对象时抛 ValueError（便于调用方区分）。"""
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"{path} 不是评测结果对象")
@@ -160,6 +163,7 @@ def _load(path: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：读文件失败返回 2；可比且退化返回 1；其余返回 0。"""
     parser = argparse.ArgumentParser(description="把评测结果读成结论")
     parser.add_argument("result", type=Path, help="本次评测输出 JSON")
     parser.add_argument("--compare", type=Path, help="上一份基线 JSON")

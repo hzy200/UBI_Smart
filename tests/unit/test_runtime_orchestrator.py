@@ -1,4 +1,4 @@
-"""runtime 对 orchestrator 事件的翻译与开关关闭时的回归。"""
+"""runtime 对 orchestrator 事件的翻译与审计，以及开关关闭时的 direct 回归。"""
 
 from __future__ import annotations
 
@@ -34,29 +34,39 @@ THREAD = "t-orch"
 
 
 class _NullMemory:
+    """内存桩：load/search 均返回空，避免真实内存层干扰用例。"""
+
     def load(self) -> list[str]:
+        """返回空的历史片段。"""
         return []
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """返回空的检索结果。"""
         return []
 
 
 class FakeGraph:
+    """按脚本回放 `(mode, data)` 帧的假图，同时记录每次 astream 的入参。"""
+
     def __init__(self, script: list[tuple[str, Any]]) -> None:
+        """保存回放脚本并初始化 astream 入参记录列表。"""
         self.script = script
         self.payloads: list[Any] = []
 
     async def astream(self, payload, config=None, stream_mode=None, subgraphs=None):  # noqa: ANN001
+        """记录本次 payload 后按脚本逐帧产出 `(mode, data)`。"""
         self.payloads.append(payload)
         for mode, data in self.script:
             yield mode, data
 
 
 def _updates(**kwargs: Any) -> tuple[str, dict]:
+    """构造 `("updates", kwargs)` 帧，模拟图节点产出的更新事件。"""
     return ("updates", kwargs)
 
 
 def _runtime(tmp_path, **overrides) -> AgentRuntime:
+    """构建注入空内存的 AgentRuntime，便于各用例复用同一初始化路径。"""
     settings = Settings(_env_file=None, audit_dir=str(tmp_path), **overrides)
     runtime = AgentRuntime(
         settings, workspace="/mnt/d/proj", audit=AuditLogger(tmp_path)
@@ -66,6 +76,7 @@ def _runtime(tmp_path, **overrides) -> AgentRuntime:
 
 
 def _worker_result() -> dict[str, Any]:
+    """返回一份编排 worker 成功结果的样例字典。"""
     return {
         "task_id": "t1",
         "role": "explore",
@@ -85,18 +96,21 @@ def _worker_result() -> dict[str, Any]:
 def _collect(
     runtime: AgentRuntime, prompt: str = "改功能"
 ) -> list[Any]:
+    """同步收集 runtime.run 产生的全部事件。"""
     return asyncio.run(_collect_async(runtime, prompt))
 
 
 async def _collect_async(
     runtime: AgentRuntime, prompt: str = "改功能"
 ) -> list[Any]:
+    """异步遍历 runtime.run 并收集全部事件到列表。"""
     return [
         event async for event in runtime.run(prompt, thread_id=THREAD)
     ]
 
 
 def test_orchestrator_events_are_translated_and_audited(tmp_path) -> None:
+    """工作流选择、任务图、worker 起止与编排收尾都翻译成事件并落审计。"""
     runtime = _runtime(tmp_path, orchestrator_enabled=True, orchestrator_min_files=30)
     runtime._repo_profile_cache = RepoProfile(file_count=50, test_file_count=5)
     graph = FakeGraph(
@@ -154,6 +168,7 @@ def test_orchestrator_events_are_translated_and_audited(tmp_path) -> None:
 
 
 def test_worker_tool_calls_and_merge_are_audited(tmp_path) -> None:
+    """worker 内部的工具调用以子 agent 身份落审计，并带 task_id 与等级。"""
     runtime = _runtime(tmp_path, orchestrator_enabled=True, orchestrator_min_files=30)
     runtime._repo_profile_cache = RepoProfile(file_count=50, test_file_count=5)
     result = _worker_result()
@@ -222,6 +237,7 @@ def test_worker_tool_calls_and_merge_are_audited(tmp_path) -> None:
 
 
 def test_run_inputs_carry_orchestrator_mode_and_reset_state(tmp_path) -> None:
+    """新 run 传入 orchestrated 模式并清零任务/worker 状态，主图不再重复委派预算。"""
     runtime = _runtime(tmp_path, orchestrator_enabled=True, orchestrator_min_files=30)
     runtime._repo_profile_cache = RepoProfile(file_count=50, test_file_count=5)
     graph = FakeGraph([_updates(respond={"messages": [AIMessage(content="完成")]})])
@@ -241,23 +257,28 @@ def test_run_inputs_carry_orchestrator_mode_and_reset_state(tmp_path) -> None:
 
 
 class _FakeCheckpointSaver:
+    """返回预置 channel_values 的 checkpoint 桩，并记录读取次数。"""
+
     def __init__(
         self,
         messages: list[Any] | None = None,
         *,
         values: dict[str, Any] | None = None,
     ) -> None:
+        """保存预置的 channel_values 并重置读取计数。"""
         self._values = (
             dict(values) if values is not None else {"messages": messages or []}
         )
         self.calls = 0
 
     async def aget_tuple(self, config):  # noqa: ANN001
+        """自增读取计数并返回携带预置 channel_values 的 checkpoint。"""
         self.calls += 1
         return SimpleNamespace(checkpoint={"channel_values": self._values})
 
 
 def test_session_brief_carries_prior_constraints_into_the_payload(tmp_path) -> None:
+    """session_brief 从 checkpoint 抽取历史约束注入 payload，且不含本轮 prompt。"""
     saver = _FakeCheckpointSaver(
         [
             HumanMessage(content="不要改测试文件，沿用现有接口"),
@@ -291,6 +312,7 @@ def test_session_brief_carries_prior_constraints_into_the_payload(tmp_path) -> N
 
 
 def test_session_brief_can_be_disabled(tmp_path) -> None:
+    """摘要长度设为 0 时不注入内容，但仍读一次 checkpoint 以修复悬空调用。"""
     saver = _FakeCheckpointSaver([HumanMessage(content="旧约束")])
     settings = Settings(
         _env_file=None,
@@ -318,6 +340,7 @@ def test_session_brief_can_be_disabled(tmp_path) -> None:
 
 
 def test_dangling_tool_calls_are_repaired_before_the_new_prompt(tmp_path) -> None:
+    """上轮未收到结果的 tool_call 先补一条 interrupted ToolMessage，再接新 prompt。"""
     saver = _FakeCheckpointSaver(
         [
             HumanMessage(content="改文件"),
@@ -358,6 +381,7 @@ def test_dangling_tool_calls_are_repaired_before_the_new_prompt(tmp_path) -> Non
 
 
 def test_interrupted_run_produces_a_recovery_notice(tmp_path) -> None:
+    """上次 run 状态仍为 running 时生成恢复提示（含未落盘路径与验证结论）并落审计。"""
     saver = _FakeCheckpointSaver(
         values={
             "messages": [HumanMessage(content="上次的请求")],
@@ -388,6 +412,7 @@ def test_interrupted_run_produces_a_recovery_notice(tmp_path) -> None:
 
 
 def test_finished_run_does_not_produce_a_recovery_notice(tmp_path) -> None:
+    """上次 run 正常收尾时不生成恢复提示。"""
     saver = _FakeCheckpointSaver(
         values={
             "messages": [HumanMessage(content="上次的请求")],
@@ -410,6 +435,7 @@ def test_finished_run_does_not_produce_a_recovery_notice(tmp_path) -> None:
 
 
 def test_workspace_lock_blocks_a_second_runtime(tmp_path) -> None:
+    """同一工作区第二个 runtime 抢不到锁；第一个释放后可获得。"""
     first = _runtime(tmp_path)
     second = _runtime(tmp_path)
 
@@ -424,6 +450,7 @@ def test_workspace_lock_blocks_a_second_runtime(tmp_path) -> None:
 
 
 def test_snapshot_prefix_is_comparable_with_snapshot_ids() -> None:
+    """时间戳规范化成可与快照 id 按字典序比较的前缀；非法时间返回空串。"""
     assert (
         AgentRuntime._snapshot_prefix("2026-01-01T00:00:00+00:00")
         == "20260101T000000000000"
@@ -432,6 +459,7 @@ def test_snapshot_prefix_is_comparable_with_snapshot_ids() -> None:
 
 
 def test_last_run_started_at_reads_the_audit(tmp_path) -> None:
+    """`last_run_started_at` 返回该 thread 最新一条 run_start 的时间。"""
     runtime = _runtime(tmp_path)
     runtime.audit.write(
         AuditRecord(
@@ -458,7 +486,10 @@ def test_last_run_started_at_reads_the_audit(tmp_path) -> None:
 
 
 class _FakeSnapshots:
+    """快照存储桩：预置新旧两条，记录被恢复的路径。"""
+
     def __init__(self) -> None:
+        """预置新旧两条快照记录并初始化被恢复路径列表。"""
         self.entries = [
             SnapshotEntry("20260102T000000000000-aaa", "new.py"),
             SnapshotEntry("20251231T000000000000-bbb", "old.py"),
@@ -466,9 +497,11 @@ class _FakeSnapshots:
         self.restored: list[str] = []
 
     def list(self):  # noqa: ANN201
+        """返回当前快照列表的副本。"""
         return list(self.entries)
 
     def restore(self, entry: SnapshotEntry) -> RestoreResult:
+        """记录被恢复的路径并返回成功的恢复结果。"""
         self.restored.append(entry.path)
         return RestoreResult(
             ok=True, path=entry.path, snapshot_id=entry.snapshot_id
@@ -476,6 +509,7 @@ class _FakeSnapshots:
 
 
 def test_restore_since_only_touches_snapshots_after_the_prefix(tmp_path) -> None:
+    """`restore_since` 只恢复前缀之后（更新）的快照。"""
     runtime = _runtime(tmp_path)
     fake = _FakeSnapshots()
     runtime._snapshots = fake  # type: ignore[assignment]
@@ -487,6 +521,7 @@ def test_restore_since_only_touches_snapshots_after_the_prefix(tmp_path) -> None
 
 
 def test_restore_since_dry_run_does_not_write(tmp_path) -> None:
+    """dry-run 只报告将被恢复的内容，不实际写盘。"""
     runtime = _runtime(tmp_path)
     fake = _FakeSnapshots()
     runtime._snapshots = fake  # type: ignore[assignment]
@@ -500,12 +535,16 @@ def test_restore_since_dry_run_does_not_write(tmp_path) -> None:
 
 
 class _SlowGraph:
+    """每次 astream 都睡过运行总时限的假图，用于触发 deadline。"""
+
     async def astream(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        """睡过运行总时限后再产出一帧，用于触发 deadline 逻辑。"""
         await asyncio.sleep(5)
         yield ("updates", {})
 
 
 def test_run_deadline_stops_a_stuck_graph(tmp_path) -> None:
+    """图卡住超过总时限时终止并发出含「总时限」的 RunFailed。"""
     runtime = _runtime(
         tmp_path, orchestrator_enabled=False, run_deadline_s=1
     )
@@ -520,6 +559,7 @@ def test_run_deadline_stops_a_stuck_graph(tmp_path) -> None:
 
 
 def test_orchestrator_disabled_stays_direct(tmp_path) -> None:
+    """编排关闭时执行模式保持 direct。"""
     runtime = _runtime(tmp_path, orchestrator_enabled=False)
     graph = FakeGraph([_updates(respond={"messages": [AIMessage(content="完成")]})])
     runtime._graph = graph
@@ -530,6 +570,7 @@ def test_orchestrator_disabled_stays_direct(tmp_path) -> None:
 
 
 def test_blocked_task_is_translated_with_reason(tmp_path) -> None:
+    """blocked 任务翻译成 TaskBlocked，带上 task_id 与阻塞原因。"""
     runtime = _runtime(
         tmp_path, orchestrator_enabled=True, orchestrator_min_files=30
     )
@@ -562,6 +603,7 @@ def test_blocked_task_is_translated_with_reason(tmp_path) -> None:
 
 
 def test_task_graph_extended_is_translated_and_audited(tmp_path) -> None:
+    """任务图扩展翻译成 TaskGraphExtended（含被拒提议），并落 task_graph 审计。"""
     runtime = _runtime(
         tmp_path, orchestrator_enabled=True, orchestrator_min_files=30
     )
@@ -655,6 +697,7 @@ def test_custom_worker_events_are_not_duplicated_by_the_dispatch_update(
 
 
 def test_estimate_recursion_limit_includes_the_orchestrator_path() -> None:
+    """编排路径按任务数与检查点边界放大递归上限估算。"""
     base = estimate_recursion_limit(5, 12, 3, 2)
     orch = estimate_recursion_limit(
         5,
@@ -679,6 +722,7 @@ def _record_usage_during_stream(graph: FakeGraph, provider: str, **usage: Any) -
     original = graph.astream
 
     async def astream(payload, config=None, stream_mode=None, subgraphs=None):  # noqa: ANN001
+        """先记录用量，再转发原图的流式输出。"""
         GLOBAL_LIMITER.record_usage(provider, run_id=THREAD, **usage)
         async for chunk in original(
             payload, config, stream_mode=stream_mode, subgraphs=subgraphs
@@ -691,6 +735,7 @@ def _record_usage_during_stream(graph: FakeGraph, provider: str, **usage: Any) -
 def test_cost_report_includes_billing_reconciliation(
     monkeypatch, tmp_path
 ) -> None:
+    """成本报告并入 provider 账单金额，差额过大时给出告警。"""
     import ubismart.runtime.stream as runtime_module
     from ubismart.llm.billing import BillingResult
 
@@ -728,6 +773,7 @@ def test_cost_report_includes_billing_reconciliation(
 
 
 def test_run_emits_cost_report_and_budget_alert(tmp_path) -> None:
+    """运行结束发出 CostReport，含 token/成本/预算并按比例给出告警。"""
     runtime = _runtime(
         tmp_path,
         run_cost_budget_usd=1.0,
@@ -759,6 +805,7 @@ def test_run_emits_cost_report_and_budget_alert(tmp_path) -> None:
 
 
 def test_fresh_run_is_blocked_when_session_budget_exhausted(tmp_path) -> None:
+    """会话成本预算已耗尽时新 run 直接失败，图不会被启动。"""
     GLOBAL_LIMITER.reset()
     GLOBAL_LIMITER.record_usage("provider-a", cost_usd=1.2, run_id=THREAD)
     runtime = _runtime(
@@ -781,6 +828,7 @@ def test_fresh_run_is_blocked_when_session_budget_exhausted(tmp_path) -> None:
 def test_cost_report_alerts_when_session_budget_is_approaching(
     tmp_path,
 ) -> None:
+    """会话预算接近阈值时成本报告带「接近」告警。"""
     GLOBAL_LIMITER.reset()
     runtime = _runtime(
         tmp_path,
@@ -807,9 +855,11 @@ def test_cost_report_alerts_when_session_budget_is_approaching(
 
 
 def test_workspace_lock_error_is_fail_closed(tmp_path, monkeypatch) -> None:
+    """加锁本身报错时按失败处理（返回 False 并记「锁不可用」），不静默放行。"""
     runtime = _runtime(tmp_path)
 
     def boom(*args, **kwargs):
+        """模拟工作区锁创建失败。"""
         raise OSError("audit directory is not writable")
 
     monkeypatch.setattr("ubismart.runtime.core.WorkspaceLock", boom)

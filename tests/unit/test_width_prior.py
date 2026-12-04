@@ -14,6 +14,7 @@ from ubismart.config import Settings
 
 
 def _settings(**overrides) -> Settings:  # noqa: ANN003
+    """构造开启编排的测试配置。"""
     values = {
         "orchestrator_enabled": True,
         "orchestrator_min_files": 30,
@@ -23,6 +24,7 @@ def _settings(**overrides) -> Settings:  # noqa: ANN003
 
 
 def test_file_count_buckets() -> None:
+    """文件数按固定边界分桶，边界值归入较高一档。"""
     assert bucket_for_files(0) == "<30"
     assert bucket_for_files(29) == "<30"
     assert bucket_for_files(30) == "30-99"
@@ -31,6 +33,7 @@ def test_file_count_buckets() -> None:
 
 
 def test_calibration_needs_enough_samples() -> None:
+    """样本不足时不做校准，返回 None，避免用噪声当结论。"""
     pairs = [
         {
             "direct_wall_ms": 1000,
@@ -44,6 +47,7 @@ def test_calibration_needs_enough_samples() -> None:
 
 
 def test_calibration_detects_a_clear_benefit() -> None:
+    """编排明显更快时给出较低阈值（宽度 2 即可编排）。"""
     pairs = [
         {
             "direct_wall_ms": 1000,
@@ -62,6 +66,7 @@ def test_calibration_detects_a_clear_benefit() -> None:
 
 
 def test_calibration_detects_harm() -> None:
+    """编排反而更慢时提高阈值（宽度 3 才编排）。"""
     pairs = [
         {
             "direct_wall_ms": 1000,
@@ -77,6 +82,7 @@ def test_calibration_detects_harm() -> None:
 
 
 def test_calibration_rejects_noise() -> None:
+    """结果在好坏之间来回摆动时不校准，保持默认阈值。"""
     pairs = [
         {
             "direct_wall_ms": 1000,
@@ -90,6 +96,7 @@ def test_calibration_rejects_noise() -> None:
 
 
 def test_prior_round_trip(tmp_path) -> None:
+    """宽度先验能保存再读回，且按文件数查到对应桶的阈值。"""
     prior = WidthPrior(
         thresholds={"30-99": 3, "300+": 2},
         samples={"30-99": 40, "300+": 12},
@@ -105,6 +112,7 @@ def test_prior_round_trip(tmp_path) -> None:
 
 
 def test_should_orchestrate_uses_the_calibrated_threshold() -> None:
+    """有校准先验时，入口判定改用该桶阈值，而非规则默认值 2。"""
     profile = RepoProfile(file_count=50)
     settings = _settings()
     two_files = "同时修改 app/a.py 和 app/b.py"

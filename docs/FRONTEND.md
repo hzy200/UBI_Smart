@@ -82,6 +82,7 @@ web/static/vendor/*                                (直接由 A2 提供)
 | 系统 | 控制面数据库连通性、活跃运行/SSE/待审批/认证/审计写失败等指标，10s 刷新 |
 | Provider | 部署环境可用的 provider 列表与 Key 配置状态 |
 | 审批 | 待审批队列 + 历史；SSE 推送（`/api/admin/approvals/stream`），不可用时回退 5s 轮询；支持批量批准/拒绝、历史筛选与 CSV 导出 |
+| 技能 | 管理员上传 zip、四眼审批预览/批准、激活/停用/软删；approver 可读可批，auditor 只读；上传者看不到自己的批准按钮 |
 
 约束：
 
@@ -485,7 +486,8 @@ checkpoint 只保存 user/assistant 文本，不保存工具卡片与过程状�
 
 - `POST /api/thread/{thread_id}/transcript`
 - 保存内容：user/assistant/system/tool 消息、phase、工具摘要/输出/状态。
-- 存储：租户审计目录下 `transcripts/<thread>.json`；跨重启保留。
+- 存储：优先写控制面 `control_session_transcripts`（MySQL）；DB 不可用时回退到
+  租户审计目录 `transcripts/<thread>.json`；跨重启保留。
 - 打开会话：`GET /api/thread/{id}` 返回 `transcript`，前端优先恢复；
   没有轨迹的旧会话回退到 checkpoint 文本。
 - 限制：最多 500 条消息 / 约 4MB 文本；工具预览单条最多 80KB。
@@ -670,7 +672,7 @@ checkpoint 只保存 user/assistant 文本，不保存工具卡片与过程状�
 - 事件缓冲/重放有上限（A2 侧 8MB/5000 条/5 分钟，按实现为准）。
 - 分离后静态产物按 hash 长缓存，`index.html`/配置 `no-cache`，API/SSE
   `no-store`；SSE 经过反代时禁缓冲、禁压缩并保留心跳。
-- 已有 40 个 jsdom 交互用例与 6 个 Playwright E2E（用户端 smoke + `/admin`）
+- 已有 45 个 jsdom 交互用例与 14 个 Playwright E2E（用户端 smoke + `/admin`）
   （pywebview 探针作为手工冒烟补充）。
 
 ---
@@ -742,7 +744,7 @@ fuzzy/前缀解析、虚拟列表区间、Git 状态映射、Problems 聚合、�
 | 限制 | 影响 | 备注 |
 |---|---|---|
 | 顶栏右侧按钮在部分 DPI 下不绘制/被裁切 | 设置入口不可见 | 侧栏已提供设置/+ 本机兜底 |
-| 真实浏览器覆盖 | jsdom + 6 个 Playwright smoke | 已覆盖壳层、草稿、语言切换与 `/admin` |
+| 真实浏览器覆盖 | jsdom + 14 个 Playwright smoke | 已覆盖壳层、草稿、语言切换与 `/admin` |
 | 键盘焦点仍是浏览器全局 | 各会话保留自己的编辑器标签，但焦点不按会话保存 | 后续可做每视图焦点隔离 |
 | 分屏审批不自动抢焦点 | 分屏出现审批卡时不转移键盘焦点 | 避免打断主区输入；可点卡片或切主区处理 |
 | 轨迹只在桌面 UI 运行时保存 | 旧会话/CLI 运行无工具卡片 | 不替代 checkpoint/审计 |
@@ -881,7 +883,9 @@ fuzzy/前缀解析、虚拟列表区间、Git 状态映射、Problems 聚合、�
   预检 204；CORS 位于 RequestId 内层、业务外层，
   401/403/413/426/429/5xx 也带头；允许并暴露 `X-Request-ID`。
 - SSE：fetch + Authorization（不换 EventSource）；服务端每 15s 发
-  `: keepalive` 注释帧，A2→A3 代理流也由 A2 注入心跳；响应头固定
+  `: keepalive` 注释帧（源已就绪时首帧优先，只有间隔内没有新数据才插入
+  心跳；Windows 的短定时器不会把心跳挤到业务首帧之前），A2→A3 代理流
+  也由 A2 注入心跳；响应头固定
   `Cache-Control: no-cache, no-transform`、`X-Accel-Buffering: no`、
   `Connection: keep-alive`；前端 45s 收不到任何字节会主动断开并按 `seq` 重连；
   反代必须禁缓冲、禁压缩，读超时大于心跳；代理不重试已发送的流；

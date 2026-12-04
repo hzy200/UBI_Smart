@@ -34,10 +34,11 @@ _KIND_NAMES = {
 
 
 class LspError(RuntimeError):
-    pass
+    """LSP 客户端错误：启动失败、超时、进程退出或 JSON-RPC 返回错误。"""
 
 
 def path_to_uri(path: str) -> str:
+    """把本地路径转成 `file://` URI（反斜杠转 `/`，缺失时补前导 `/`）。"""
     normalized = str(path).replace("\\", "/")
     if not normalized.startswith("/"):
         normalized = "/" + normalized
@@ -45,6 +46,7 @@ def path_to_uri(path: str) -> str:
 
 
 def uri_to_path(uri: str) -> str:
+    """把 `file://` URI 转回本地路径；非 file scheme 原样返回。"""
     parsed = urlparse(str(uri))
     if parsed.scheme and parsed.scheme != "file":
         return str(uri)
@@ -79,6 +81,7 @@ def _locations(result: Any) -> list[tuple[str, int, int]]:
 
 
 class LspClient:
+    """最简 LSP 客户端：启动服务器、收发请求并维护诊断缓存。"""
     def __init__(
         self,
         command: list[str],
@@ -86,6 +89,16 @@ class LspClient:
         root: str,
         timeout: float = 10.0,
     ) -> None:
+        """启动语言服务器子进程并开启后台读取线程。
+
+        参数:
+            command: 服务器 argv；经 `command_from_settings` 从配置拆出。
+            root: 工作区根，用于 `initialize` 的 `rootUri`。
+            timeout: 单次请求默认超时（秒）。
+
+        异常:
+            LspError: argv 为空或子进程启动失败。
+        """
         if not command:
             raise LspError("LSP 命令为空")
         self.root = root
@@ -115,9 +128,11 @@ class LspClient:
     # ---------------- 生命周期 ----------------
 
     def alive(self) -> bool:
+        """子进程是否仍在运行。"""
         return self._proc.poll() is None
 
     def close(self) -> None:
+        """尽力优雅关闭：shutdown → exit，超时则 kill；可重复调用。"""
         if not self.alive():
             return
         try:
@@ -131,12 +146,14 @@ class LspClient:
             self._proc.kill()
 
     def __del__(self) -> None:  # pragma: no cover - best effort
+        """析构时尽力关闭子进程；异常吞掉，避免解释器退出时报错。"""
         try:
             self.close()
         except Exception:  # noqa: BLE001
             pass
 
     def initialize(self) -> dict[str, Any]:
+        """发送 initialize 与 initialized 握手，返回服务器能力字典。"""
         result = self._request(
             "initialize",
             {
@@ -151,6 +168,11 @@ class LspClient:
     # ---------------- 查询 ----------------
 
     def workspace_symbol(self, query: str) -> list[Symbol]:
+        """调用 `workspace/symbol`，把 LSP 符号转成本项目的 `Symbol`。
+
+        缺字段或类型异常的条目被跳过；kind 映射见 `_KIND_NAMES`，
+        未识别的 kind 记为 `symbol`。
+        """
         raw = self._request("workspace/symbol", {"query": query})
         if not isinstance(raw, list):
             return []
@@ -209,6 +231,7 @@ class LspClient:
     def definition(
         self, path: str, line: int, character: int
     ) -> list[tuple[str, int, int]]:
+        """查询定义位置；行/列按 1-based 传入，内部转 0-based 发给服务器。"""
         result = self._request(
             "textDocument/definition",
             {
@@ -229,6 +252,7 @@ class LspClient:
         *,
         include_declaration: bool = True,
     ) -> list[tuple[str, int, int]]:
+        """查询引用位置；`include_declaration` 决定是否包含定义本身。"""
         result = self._request(
             "textDocument/references",
             {
@@ -282,11 +306,13 @@ class LspClient:
     # ---------------- JSON-RPC ----------------
 
     def _notify(self, method: str, params: Any) -> None:
+        """发送无 id 的通知（不等待响应）。"""
         self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
     def _request(
         self, method: str, params: Any, *, timeout: float | None = None
     ) -> Any:
+        """发送带 id 的请求并等待同 id 响应；期间的通知/日志被忽略。"""
         self._next_id += 1
         request_id = self._next_id
         self._send(
@@ -310,6 +336,7 @@ class LspClient:
             return message.get("result")
 
     def _send(self, payload: dict[str, Any]) -> None:
+        """按 LSP 的 `Content-Length` 帧格式写入 stdin；管道断裂转 LspError。"""
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         header = f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
         try:
@@ -320,12 +347,18 @@ class LspClient:
             raise LspError(f"LSP 写入失败：{exc}") from exc
 
     def _read_message(self, timeout: float) -> dict[str, Any] | None:
+        """从队列取一条消息；超时抛 LspError，`None` 表示进程已退出。"""
         try:
             return self._messages.get(timeout=max(0.01, timeout))
         except queue.Empty as exc:
             raise LspError("LSP 响应超时") from exc
 
     def _read_loop(self) -> None:
+        """后台线程：按 Content-Length 解析帧，缓存 push 诊断，其余入队。
+
+        这是唯一从 stdout 读数据的地方；遇到 EOF、读短或 OSError 时向队列
+        投一条 `None`，让等待方感知进程结束。
+        """
         assert self._proc.stdout is not None
         stream = self._proc.stdout
         try:

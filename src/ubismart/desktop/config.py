@@ -10,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 
 
 def app_home() -> Path:
+    """应用数据根目录：`%LOCALAPPDATA%/CodingAgent`（缺省回落到用户目录）。"""
     base = os.environ.get("LOCALAPPDATA") or str(
         Path.home() / "AppData" / "Local"
     )
@@ -17,14 +18,17 @@ def app_home() -> Path:
 
 
 def config_path() -> Path:
+    """启动器配置文件（`launcher.json`）路径。"""
     return app_home() / "launcher.json"
 
 
 def logs_dir() -> Path:
+    """日志目录（`launcher.log` / `agent.log` / `control.log` 等）。"""
     return app_home() / "logs"
 
 
 def state_dir() -> Path:
+    """运行时状态目录，也承载启动器单实例锁。"""
     return app_home() / "state"
 
 
@@ -34,11 +38,18 @@ def webview_storage_dir() -> Path:
 
 
 def wsl_install_dir() -> Path:
+    """专用 WSL 发行版的落盘目录（`wsl --import` 的目标）。"""
     return app_home() / "wsl" / "CodingAgent"
 
 
 def bundled_rootfs() -> Path | None:
-    """安装包内的专用 WSL 发行版 rootfs（有则优先使用）。"""
+    """安装包内的专用 WSL 发行版 rootfs（有则优先使用）。
+
+    查找顺序：`CODING_AGENT_WSL_ROOTFS` 环境变量 → 可执行文件旁的
+    `wsl/CodingAgent-rootfs.tar`（PyInstaller onedir 布局）→ 源码树
+    `packaging/wsl/CodingAgent-rootfs.tar`。首个存在的文件被采用，都没有
+    则返回 None。
+    """
     env = os.environ.get("CODING_AGENT_WSL_ROOTFS", "").strip()
     candidates = []
     if env:
@@ -62,6 +73,14 @@ def bundled_rootfs() -> Path | None:
 
 @dataclass
 class LauncherConfig:
+    """桌面启动器持久化配置（`launcher.json`）。
+
+    `distro`/`workspace`/`python` 是 WSL 侧运行参数；`host_*` 字段驱动 A2L
+    宿主工作区；`control_db_url` 指向 A2 控制面数据库。旧 `workspace` 字段
+    保留以兼容历史配置，`workspace_id` 与 `recent_workspaces` 对应 RFC-0001
+    的工作区注册表。
+    """
+
     distro: str = "Ubuntu"
     workspace: str = ""
     python: str = ""
@@ -91,6 +110,12 @@ class LauncherConfig:
 
     @classmethod
     def load(cls) -> LauncherConfig | None:
+        """读取 `launcher.json`。
+
+        Returns:
+            解析成功的配置；文件不存在、不可读、不是 JSON 对象或解析失败时
+            返回 None（不抛异常），由调用方决定回退到向导。
+        """
         path = config_path()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -157,6 +182,7 @@ class LauncherConfig:
         )
 
     def save(self) -> None:
+        """把当前配置写回 `launcher.json`（自动创建父目录，UTF-8、缩进 JSON）。"""
         path = config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -165,6 +191,11 @@ class LauncherConfig:
         )
 
     def validate(self) -> list[str]:
+        """校验必填项，返回人类可读的问题列表；空列表表示通过。
+
+        只做路径形态检查（WSL 侧要求 `/` 开头，host 侧要求 Windows 绝对
+        路径），不探测这些路径是否真实存在。
+        """
         problems: list[str] = []
         if not self.distro.strip():
             problems.append("未选择 WSL 发行版")

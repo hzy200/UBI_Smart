@@ -16,7 +16,6 @@ from pydantic import BaseModel, Field
 from ubismart.config import Settings
 from ubismart.execution.file_access import (
     FileAccess,
-    LocalFileAccess,
     SandboxFileAccess,
 )
 from ubismart.platform.process_runner import (
@@ -51,6 +50,7 @@ from ubismart.tools.documents.models import (
     DocumentLimits,
     DocumentModel,
 )
+from ubismart.workspace.local_access import LocalFileAccess
 
 DOCUMENT_READ = "document_read"
 PDF_PAGE_IMAGE = "pdf_page_image"
@@ -64,12 +64,16 @@ _CLEANED: set[str] = set()
 
 
 class PdfPageImageInput(BaseModel):
+    """`pdf_page_image` 的参数；`page` 从 1 开始。"""
+
     path: str = Field(description="工作区内 PDF 的相对路径")
     page: int = Field(default=1, ge=1, description="从 1 开始的页码")
     reason: str = Field(description="渲染页面的意图，一句话说明")
 
 
 class DocumentReadInput(BaseModel):
+    """`document_read` 的参数：分页/分表/分幻灯片选择与返回长度控制。"""
+
     path: str = Field(description="工作区内文档的相对路径")
     reason: str = Field(description="读取文档的意图，一句话说明")
     mode: Literal["auto", "outline", "text", "tables"] = Field(
@@ -103,6 +107,7 @@ class DocumentReadInput(BaseModel):
 
 
 def _limits(settings: Settings) -> DocumentLimits:
+    """从 settings 组装解析限制；缺失字段回落到安全默认值。"""
     return DocumentLimits(
         max_bytes=int(getattr(settings, "document_max_bytes", 20 * 1024 * 1024)),
         max_pages=int(getattr(settings, "document_max_pages", 200)),
@@ -125,10 +130,12 @@ def _limits(settings: Settings) -> DocumentLimits:
 
 
 def _cache_rel(sha: str) -> str:
+    """解析结果缓存路径（内容寻址，sha256 为键）。"""
     return f".agent/documents/{sha}/extract.json"
 
 
 def _cache_dir_files(fs: Any, directory: str) -> tuple[list[str], int]:
+    """列出一个缓存目录下的文件及其总大小；读取失败视为空。"""
     files: list[str] = []
     size = 0
     try:
@@ -155,6 +162,7 @@ def _cache_dir_files(fs: Any, directory: str) -> tuple[list[str], int]:
 
 
 def _cache_items(fs: Any, base: str) -> list[tuple[float, int, list[str]]]:
+    """列出缓存根下的每个条目 (mtime, 大小, 文件列表)；目录不存在返回空。"""
     try:
         entries = fs.list_dir(fs.lexical(base), max_depth=1, limit=5_000)
     except Exception:  # noqa: BLE001 - 没有缓存目录是常态
@@ -175,6 +183,7 @@ def _cache_items(fs: Any, base: str) -> list[tuple[float, int, list[str]]]:
 
 
 def _remove_cache_files(fs: Any, files: list[str]) -> int:
+    """尽力删除给定文件，返回成功数；单个失败不影响其余。"""
     removed = 0
     for path in files:
         try:
@@ -216,6 +225,7 @@ def cleanup_document_cache(
 
 
 def _disk_get(sha: str, fs: Any | None, root: str | None) -> DocumentModel | None:
+    """从磁盘缓存读解析结果；缓存缺失/损坏一律按 miss 处理。"""
     rel = _cache_rel(sha)
     try:
         if fs is not None:
@@ -232,6 +242,7 @@ def _disk_get(sha: str, fs: Any | None, root: str | None) -> DocumentModel | Non
 def _disk_put(
     model: DocumentModel, fs: Any | None, root: str | None
 ) -> None:
+    """把解析结果写入磁盘缓存；写失败静默忽略（缓存是 best-effort）。"""
     rel = _cache_rel(model.sha256)
     try:
         payload = model.model_dump_json()
@@ -246,6 +257,7 @@ def _disk_put(
 
 
 def _remember(model: DocumentModel) -> None:
+    """写入进程内 LRU 缓存（深拷贝，避免调用方改坏缓存条目）。"""
     _CACHE[model.sha256] = model.model_copy(deep=True)
     while len(_CACHE) > _CACHE_SIZE:
         _CACHE.popitem(last=False)
@@ -261,6 +273,11 @@ def _parse_cached(
     cache_enabled: bool = True,
     settings: Settings | None = None,
 ) -> tuple[DocumentModel, bool]:
+    """内存缓存 → 磁盘缓存 → 解析（必要时进程隔离），返回 (模型, 是否命中)。
+
+    进程隔离用于 CPU 密集且底层库通常不可取消的格式，超时由
+    `document_process_timeout_s` 控制。
+    """
     sha = hashlib.sha256(data).hexdigest()
     cached = _CACHE.get(sha)
     if cached is not None:
@@ -347,6 +364,7 @@ def _range(text: str, total: int) -> set[int] | None:
 
 
 def _block_page_number(block: DocumentBlock) -> int:
+    """从 `page=N` 锚点取页码；解析失败返回 0。"""
     try:
         return int(block.anchor.split("=", 1)[1])
     except ValueError:
@@ -354,6 +372,7 @@ def _block_page_number(block: DocumentBlock) -> int:
 
 
 def _block_slide_number(block: DocumentBlock) -> int:
+    """从 `slide=N[/...]` 锚点取幻灯片页号；解析失败返回 0。"""
     try:
         return int(block.anchor.split("=", 1)[1].split("/", 1)[0])
     except ValueError:
@@ -366,18 +385,21 @@ def _block_in_range(
     values: set[int] | None,
     parser: Any,
 ) -> bool:
+    """判断块是否落在给定范围；`values=None` 表示不限，非匹配锚点一律保留。"""
     if values is None or not block.anchor.startswith(prefix):
         return True
     return parser(block) in values
 
 
 def _sheet_selected(block: DocumentBlock, sheet: str) -> bool:
+    """只按工作表名过滤 sheet 块；空 sheet 表示不过滤。"""
     if not sheet or block.kind != "sheet":
         return True
     return str(block.meta.get("sheet") or "") == sheet
 
 
 def _mode_selected(block: DocumentBlock, mode: str) -> bool:
+    """按 mode 选块：outline 只看标题/表/幻灯片，text 排除表，tables 只看表。"""
     if mode == "outline":
         return block.kind in {"heading", "sheet", "slide"}
     if mode == "text":
@@ -392,6 +414,7 @@ def _selected(
     args: DocumentReadInput,
     model: DocumentModel,
 ) -> list[DocumentBlock]:
+    """组合工作表/页码/幻灯片/mode/表格开关，过滤出本次返回的块。"""
     pages = _range(args.page_range, model.pages)
     slides = _range(args.slide_range, model.slides)
     selected: list[DocumentBlock] = []
@@ -411,6 +434,7 @@ def _selected(
 
 
 def _render(block: DocumentBlock) -> str:
+    """把单个块渲染成带锚点的文本；回灌前统一做 secret 脱敏。"""
     label = f"[{block.anchor}]" if block.anchor else ""
     if block.kind == "image":
         image_path = str(block.meta.get("image_path") or "")
@@ -436,6 +460,7 @@ _NESTED_DOCUMENT_SUFFIXES = {".pdf", ".docx", ".xlsx", ".xls", ".pptx"}
 
 
 def _is_file_info(info: Any) -> bool:
+    """判断路径信息是否表示普通文件。"""
     if isinstance(info, dict):
         return bool(info.get("is_file"))
     return bool(getattr(info, "is_file", False))
@@ -443,6 +468,8 @@ def _is_file_info(info: Any) -> bool:
 
 @dataclass
 class _ToolContext:
+    """工具运行期上下文：settings、文件访问、缓存目录、快照与写作用域。"""
+
     settings: Settings
     access: FileAccess
     fs: Any | None
@@ -451,12 +478,14 @@ class _ToolContext:
     scope: list[str]
 
     def display(self, target: str) -> str:
+        """把绝对路径压回工作区相对路径；失败时原样返回。"""
         try:
             return self.access.relative_to_root(target)
         except Exception:  # noqa: BLE001 - 展示失败不影响操作
             return str(target)
 
     def write_cache_bytes(self, rel: str, payload: bytes) -> None:
+        """把字节写到缓存相对路径；沙箱有 fs 时走 fs，否则用本地路径。"""
         if self.fs is not None:
             self.fs.write_bytes(self.fs.lexical(rel), payload)
         else:
@@ -465,12 +494,14 @@ class _ToolContext:
             target.write_bytes(payload)
 
     def reject(self, path: str, message: str) -> str:
+        """构造被策略拒绝的产物（与普通失败区分）。"""
         artifact = DocumentArtifact(path=path, ok=False, rejected=True)
         return pack(message, artifact)
 
     def error(
         self, path: str, message: str, artifact: DocumentArtifact | None = None
     ) -> str:
+        """构造失败产物；可复用调用方已准备好的 artifact。"""
         payload = artifact or DocumentArtifact(path=path, ok=False)
         payload.ok = False
         return pack(message, payload)
@@ -481,6 +512,7 @@ def _resolve_access(
     fs: Any | None,
     root: str | None,
 ) -> FileAccess:
+    """选择文件访问实现：显式 file_access > SandboxFileAccess > 本地访问。"""
     if file_access is not None:
         return file_access
     if fs is not None:
@@ -495,6 +527,7 @@ def _resolve_snapshots(
     root: str | None,
     snapshots: Any | None,
 ) -> Any | None:
+    """没有显式 snapshots 且沙箱可用时，构造 `SnapshotStore` 供编辑写盘留底。"""
     if snapshots is not None or sandbox is None or fs is None:
         return snapshots
     from ubismart.sandbox.snapshots import SnapshotStore
@@ -508,6 +541,7 @@ def _resolve_snapshots(
 
 
 def _normalize_scope(write_scope: list[str] | None) -> list[str]:
+    """规整 write_scope：统一分隔符、去首尾斜杠、丢弃空项。"""
     return [
         str(item).replace("\\", "/").strip("/")
         for item in (write_scope or [])
@@ -525,6 +559,7 @@ def _build_context(
     snapshots: Any | None,
     write_scope: list[str] | None,
 ) -> _ToolContext:
+    """组装工具上下文：解析根目录、文件系统、访问实现、快照与写作用域。"""
     if root is None:
         if sandbox is None:
             raise ValueError("build_document_tools 需要 sandbox 或 root")
@@ -544,6 +579,7 @@ def _build_context(
 
 
 def _bootstrap_cache(ctx: _ToolContext) -> None:
+    """每个 fs/root 只做一次缓存清理（TTL + 容量），失败忽略。"""
     settings = ctx.settings
     if ctx.fs is None or not getattr(settings, "document_cache_enabled", True):
         return
@@ -568,6 +604,7 @@ def _bootstrap_cache(ctx: _ToolContext) -> None:
 
 
 def _read_target(ctx: _ToolContext, path: str) -> tuple[str | None, str | None]:
+    """路径词法校验 + 只读保护；返回 (展示路径, 错误)。"""
     try:
         target = ctx.access.lexical(path)
     except Exception as exc:  # noqa: BLE001
@@ -580,6 +617,7 @@ def _read_target(ctx: _ToolContext, path: str) -> tuple[str | None, str | None]:
 
 
 def _read_stat(ctx: _ToolContext, path: str) -> str | None:
+    """stat 校验：realpath 是否受保护、是否为普通文件；返回错误或 None。"""
     try:
         info = ctx.access.stat(path)
     except Exception as exc:  # noqa: BLE001
@@ -607,6 +645,7 @@ def _read_document(
     limits: DocumentLimits,
     cache_enabled: bool,
 ) -> tuple[bytes | None, DocumentModel | None, bool, str | None]:
+    """读取字节并解析，返回 (data, model, 是否缓存命中, 错误)。"""
     try:
         data = ctx.access.read_bytes(path, max_bytes=limits.max_bytes)
         if len(data) > limits.max_bytes:
@@ -642,6 +681,7 @@ def _read_images(
     display: str,
     data: bytes,
 ) -> list[str]:
+    """提取内嵌图片写入缓存并追加 image 块，返回缓存内的相对路径列表。"""
     image_paths: list[str] = []
     if not args.include_images:
         return image_paths
@@ -673,6 +713,7 @@ def _read_images(
 def _attachment_text_blocks(
     index: int, name: str, blob: bytes
 ) -> list[DocumentBlock]:
+    """附件若是文本类后缀，解码为正文块（最多 20000 字符）。"""
     suffix = Path(name).suffix.lower()
     if suffix not in _ATTACHMENT_TEXT_SUFFIXES:
         return []
@@ -698,6 +739,7 @@ def _attachment_nested_blocks(
     blob: bytes,
     limits: DocumentLimits,
 ) -> list[DocumentBlock]:
+    """附件若是可解析文档，递归解析并改写锚点，总量受 20000 字符限制。"""
     if Path(name).suffix.lower() not in _NESTED_DOCUMENT_SUFFIXES:
         return []
     try:
@@ -727,6 +769,7 @@ def _read_attachments(
     data: bytes,
     limits: DocumentLimits,
 ) -> int:
+    """提取 PDF 附件写入缓存，并尝试解析文本类/嵌套文档；返回附件数。"""
     if not args.include_attachments or model.format != "pdf":
         return 0
     try:
@@ -769,6 +812,7 @@ def _render_body(
     args: DocumentReadInput,
     model: DocumentModel,
 ) -> tuple[list[str], int, bool]:
+    """从 offset 开始累积渲染，直到 max_chars；返回 (行列表, 字符数, 是否截断)。"""
     body: list[str] = []
     used = 0
     truncated = bool(model.truncated)
@@ -790,6 +834,7 @@ def _read_header(
     body: list[str],
     truncated: bool,
 ) -> str:
+    """生成回灌头部：来源/格式/页表幻灯片计数/标题/警告/截断与空结果提示。"""
     header = (
         f"文档 {display}（{model.format or '未知'}，{model.size} 字节"
         f"，页 {model.pages} / 表 {model.sheets} / 幻灯片 {model.slides}"
@@ -823,6 +868,7 @@ def _read(
     offset: int = 0,
     max_chars: int = 20_000,
 ) -> str:
+    """`document_read` 入口：校验 → 读取/解析（含缓存）→ 选取 → 渲染 → 打包。"""
     args = DocumentReadInput(
         path=path,
         reason=reason,
@@ -887,6 +933,7 @@ def _read(
 def _page_image_target(
     ctx: _ToolContext, path: str
 ) -> tuple[str | None, str | None]:
+    """校验 PDF 路径：后缀、词法路径与只读保护。"""
     if Path(str(path or "")).suffix.lower() != ".pdf":
         return None, ctx.error(path, "pdf_page_image 只接受 PDF")
     try:
@@ -903,6 +950,7 @@ def _page_image_target(
 def _page_image_data(
     ctx: _ToolContext, path: str
 ) -> tuple[bytes | None, str | None]:
+    """stat 校验后读取 PDF 字节（不超过 max_bytes）。"""
     try:
         info = ctx.access.stat(path)
         if not _is_file_info(info):
@@ -919,6 +967,7 @@ def _page_image_data(
 def _render_pdf_page(
     data: bytes, page: int
 ) -> tuple[tuple[int, bytes] | None, str | None]:
+    """用 pypdfium2 把指定页渲染成 PNG；返回 ((总页数, PNG 字节), 错误)。"""
     try:
         import pypdfium2 as pdfium
     except ImportError:
@@ -944,6 +993,7 @@ def _render_pdf_page(
 
 
 def _page_image(ctx: _ToolContext, path: str, page: int, reason: str) -> str:
+    """`pdf_page_image` 入口：校验 → 读取 → 渲染 → 写缓存 → 打包路径。"""
     display, error = _page_image_target(ctx, path)
     if error is not None:
         return error
@@ -982,6 +1032,7 @@ def _page_image(ctx: _ToolContext, path: str, page: int, reason: str) -> str:
 def _edit_paths(
     ctx: _ToolContext, path: str, args: DocumentEditInput
 ) -> tuple[tuple[str, str, str, str, str] | None, str | None]:
+    """校验源/输出路径并解析为绝对路径；失败返回拒绝产物。"""
     try:
         rel_out, fmt, source = validate_paths(args.path, args.out_path)
         source_target = ctx.access.lexical(source)
@@ -994,6 +1045,7 @@ def _edit_paths(
 def _edit_source_check(
     ctx: _ToolContext, path: str, source: str, source_target: str
 ) -> tuple[str | None, str | None]:
+    """确认源文件可读、非受保护路径且是普通文件；返回展示路径或错误。"""
     display = ctx.display(source_target)
     protected = protected_read_reason(display, ctx.settings.read_deny_globs)
     if protected:
@@ -1014,6 +1066,7 @@ def _apply_edit_payload(
     source: str,
     operations: list[Any],
 ) -> tuple[tuple[bytes, int, list[str], DocumentLimits] | None, str | None]:
+    """读取源文件并在内存中应用编辑；输出超过上限时拒绝。"""
     limits = _limits(ctx.settings)
     try:
         data = ctx.access.read_bytes(source, max_bytes=limits.max_bytes)
@@ -1037,6 +1090,7 @@ def _apply_edit_payload(
 def _edit_write_check(
     ctx: _ToolContext, path: str, rel_out: str
 ) -> str | None:
+    """写入前检查：write_scope 白名单、写保护 glob、输出不得已存在。"""
     scope = ctx.scope
     if scope and not any(
         rel_out == item or rel_out.startswith(item + "/")
@@ -1067,6 +1121,7 @@ def _edit_write_check(
 def _write_edit_output(
     ctx: _ToolContext, path: str, out_target: str, payload: bytes
 ) -> tuple[str | None, str | None]:
+    """写盘前先留快照，再写入新文件；返回 (snapshot_id, 错误)。"""
     snapshot_id = ""
     try:
         if ctx.snapshots is not None:
@@ -1097,6 +1152,7 @@ def _edit_result(
     warnings: list[str],
     snapshot_id: str,
 ) -> str:
+    """构造编辑成功产物：记录输出路径、字节数、快照、操作数与替换次数。"""
     artifact = DocumentEditArtifact(
         path=rel_out,
         action="create",
@@ -1126,6 +1182,7 @@ def _edit(
     reason: str,
     operations: Any,
 ) -> str:
+    """`document_edit` 入口：参数校验 → 路径/源检查 → 内存编辑 → 写检查 → 落盘。"""
     try:
         args = DocumentEditInput(
             path=path,
@@ -1182,6 +1239,7 @@ def _edit(
 
 
 def _make_read_tool(ctx: _ToolContext) -> Any:
+    """构造绑定上下文与只读权限的文档读取工具。"""
     def _bound_read(
         path: str,
         reason: str,
@@ -1195,6 +1253,7 @@ def _make_read_tool(ctx: _ToolContext) -> Any:
         offset: int = 0,
         max_chars: int = 20_000,
     ) -> str:
+        """调用文档读取实现并返回解析文本。"""
         return _read(
             ctx,
             path,
@@ -1214,22 +1273,27 @@ def _make_read_tool(ctx: _ToolContext) -> Any:
 
 
 def _make_page_image_tool(ctx: _ToolContext) -> Any:
+    """构造绑定上下文的页面转图工具。"""
     def _bound_page_image(path: str, page: int, reason: str) -> str:
+        """调用页面转图实现并返回生成图片的路径。"""
         return _page_image(ctx, path, page, reason)
 
     return _bound_page_image
 
 
 def _make_edit_tool(ctx: _ToolContext) -> Any:
+    """构造绑定上下文的文档编辑工具。"""
     def _bound_edit(
         path: str, out_path: str, reason: str, operations: Any
     ) -> str:
+        """调用文档编辑实现并返回结果。"""
         return _edit(ctx, path, out_path, reason, operations)
 
     return _bound_edit
 
 
 def _make_tools(ctx: _ToolContext, allow_write: bool) -> list[BaseTool]:
+    """根据写权限组装文档工具列表。"""
     tools: list[BaseTool] = [
         StructuredTool.from_function(
             func=_make_read_tool(ctx),
@@ -1282,6 +1346,16 @@ def build_document_tools(
     root: str | None = None,
     snapshots: Any | None = None,
 ) -> list[BaseTool]:
+    """构建文档工具集：`document_read`、`pdf_page_image`，可选 `document_edit`。
+
+    参数：
+    - `allow_write`：False 时不暴露编辑工具（只读会话）。
+    - `write_scope`：编辑输出允许写入的相对路径前缀白名单。
+    - `sandbox`/`root`/`fs`/`file_access`/`snapshots`：文件访问与留底实现，
+      缺省时按沙箱或本地访问自行构造。
+
+    返回只读工具 +（可选）编辑工具；首次构建会 best-effort 清理过期缓存。
+    """
     configure_process_runner(
         max_concurrent=int(
             getattr(settings, "process_runner_max_concurrent", 2) or 2

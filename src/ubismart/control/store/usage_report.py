@@ -14,6 +14,11 @@ from ubismart.control.schema import ControlUserUsageDaily
 
 
 def _usage_row(row: Any, day: str) -> dict[str, Any]:
+    """把日用量行投影成 dict；`row` 为 None 时返回该日全零的默认值。
+
+    `tokens` 是四类 token（普通/worker 的输入/输出）之和，与配额判定口径
+    保持一致。`reserved_*` 是当前未结算的预留量，不是已用量。
+    """
     if row is None:
         return {
             "day": str(day),
@@ -60,6 +65,14 @@ class UsageReportMixin:
         limit: int = 0,
         offset: int = 0,
     ) -> dict[str, Any]:
+        """按日区间汇总用量，返回 `{"rows", "totals"}`。
+
+        - `[from_day, to_day]` 为闭区间（按 `day` 字符串比较）；`user` 非空时
+          只统计该用户，否则统计整个租户。
+        - `totals` 是符合条件的**全量聚合**（不受 `limit/offset` 影响）；
+          `rows` 是明细，`limit<=0` 表示不限制。
+        - 只读查询，无副作用。
+        """
         conditions = [
             ControlUserUsageDaily.tenant == str(tenant),
             ControlUserUsageDaily.day >= str(from_day),
@@ -163,6 +176,17 @@ class UsageReportMixin:
         rate: float,
         day: str,
     ) -> dict[str, Any] | None:
+        """判定一次“已用 + 已预留 + 本次预留”是否超限；超限返回原因，否则 None。
+
+        两个维度独立判断（先 token 后成本），任一超限即返回对应的
+        `{"kind", "limit", "used", "day"}`：
+
+        - token：`已用 + reserved_tokens + reserve_tokens > limit_tokens`；
+        - 成本：`(已用成本 + 预留成本) * 汇率 + reserve_cost * 汇率 > 限额`，
+          按人民币口径比较。`limit<=0` 表示该维度不限额。
+
+        纯函数，不改数据库。
+        """
         used_tokens = (
             daily.input_tokens
             + daily.output_tokens

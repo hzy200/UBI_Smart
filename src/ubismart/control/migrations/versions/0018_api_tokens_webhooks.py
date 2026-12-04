@@ -6,6 +6,12 @@ Create Date: 2026-10-29
 
 Additive only. PATs store sha256 only; webhook secrets must remain
 recoverable because they sign outbound payloads.
+
+新增：
+- `control_api_tokens`：个人访问令牌，只存 sha256、展示前缀与 scope，
+  明文 token 仅在创建时返回一次；
+- `control_webhooks`：出站 Webhook，保存 HTTPS URL、事件订阅、HMAC secret
+  与最近投递状态。
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ depends_on = None
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -33,6 +40,7 @@ def _set_version(value: str) -> None:
 
 
 def upgrade() -> None:
+    """按现状补建 PAT 与 Webhook 表（离线只回写版本号），版本号置 18。"""
     if op.get_context().as_sql:
         _set_version("18")
         return
@@ -91,6 +99,7 @@ def upgrade() -> None:
                 nullable=False,
                 server_default="",
             ),
+            # token 哈希全局唯一：同一明文 token 不能对应两个 PAT 记录。
             sa.UniqueConstraint(
                 "token_hash", name="uq_api_token_hash"
             ),
@@ -184,6 +193,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """删除 PAT 与 Webhook 表，版本号回到 17。"""
     op.drop_table("control_webhooks")
     op.drop_table("control_api_tokens")
     _set_version("17")

@@ -182,10 +182,12 @@ def _configure_stdio() -> None:
 
 
 def banner(text: str, char: str = "=") -> None:
+    """打印一条 72 字符宽的分隔横幅，用于分隔场景与收尾。"""
     print(f"\n{char * 72}\n{text}\n{char * 72}", flush=True)
 
 
 def show_scenario(index: int, scenario: dict) -> None:
+    """打印场景标题、创新点、指令与观察点（``--list`` 与实跑都复用）。"""
     banner(f"{scenario['title']}")
     print(f"对应创新点：{scenario['point']}", flush=True)
     print(f"\n指令：{scenario['prompt']}", flush=True)
@@ -198,6 +200,7 @@ def show_scenario(index: int, scenario: dict) -> None:
 
 
 def run_agent(args: list[str], env: dict[str, str]) -> int:
+    """以演示工作区为 ``-C`` 运行 ``agent <args>``，返回其进程退出码。"""
     import os
 
     assert AGENT is not None  # main() 已在调用前确保找到入口
@@ -210,6 +213,10 @@ def run_agent(args: list[str], env: dict[str, str]) -> int:
 
 
 def main() -> int:
+    """CLI 入口：列场景或依次实跑；每个场景前重置工作区。
+
+    找不到 ``agent`` 或准备工作区失败返回 2；跑完返回 0。
+    """
     _configure_stdio()
     parser = argparse.ArgumentParser(description="UBISmart 典型场景演示")
     parser.add_argument("--only", type=int, help="只跑第 N 个场景（从 1 开始）")

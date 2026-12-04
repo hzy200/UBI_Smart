@@ -39,6 +39,7 @@ MAX_JOURNAL_BYTES = 10 * 1024 * 1024
 
 
 def _digest(args: dict[str, Any]) -> str:
+    """参数摘要：稳定序列化后取 sha1 前 16 位，用于校验「是不是同一次调用」。"""
     try:
         payload = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
     except (TypeError, ValueError):
@@ -47,6 +48,7 @@ def _digest(args: dict[str, Any]) -> str:
 
 
 def _safe(value: Any) -> Any:
+    """保证值可 JSON 序列化：不可序列化时转成字符串，避免日志写失败。"""
     # artifact 通常是可 JSON 化的 dict；不是的话转成字符串，别让日志写失败。
     try:
         json.dumps(value, ensure_ascii=False, default=str)
@@ -68,7 +70,14 @@ def _redact_value(value: Any) -> Any:
 
 
 class ToolJournal:
+    """有副作用工具的执行日志：以 (thread_id, call_id) 记录 started/finished。
+
+    日志位于宿主审计目录，用于崩溃恢复时判断某次调用是「已执行、结果未知」
+    还是「已完成、可复用」。`path` 为空或 `enabled=False` 时退化为无日志。
+    """
+
     def __init__(self, path: str | Path | None, *, enabled: bool = True) -> None:
+        """初始化日志；无 path 或禁用时不落盘，所有查询返回 None。"""
         self.path = Path(path) if path else None
         self.enabled = bool(enabled and self.path)
         # 惰性索引：lookup 不再逐次扫描整个文件。文件变化（轮转/另一进程写入）
@@ -77,6 +86,7 @@ class ToolJournal:
         self._cache_state: tuple[int, int] | None = None
 
     def _file_state(self) -> tuple[int, int] | None:
+        """日志文件 (mtime_ns, size) 快照；用来判断缓存是否失效。"""
         if self.path is None:
             return None
         try:
@@ -86,6 +96,11 @@ class ToolJournal:
         return stat.st_mtime_ns, stat.st_size
 
     def _append(self, record: dict[str, Any]) -> None:
+        """在文件锁内追加一条记录，超过上限先轮转一次。
+
+        追加成功后同步更新内存索引（若已加载）。任何 OSError 都会禁用日志：
+        它是增强能力，磁盘满/权限不足时不能阻断工具执行。
+        """
         if not self.enabled or self.path is None:
             return
         try:
@@ -118,6 +133,7 @@ class ToolJournal:
             self._cache_state = None
 
     def _load_cache(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """整文件加载为 (thread_id, call_id) → 最新记录；后写覆盖先写。"""
         cache: dict[tuple[str, str], dict[str, Any]] = {}
         if self.path is None or not self.path.exists():
             return cache
@@ -147,6 +163,7 @@ class ToolJournal:
         tool: str,
         args: dict[str, Any],
     ) -> None:
+        """记录调用开始（写 started）；崩溃后据此识别「结果未知」。"""
         self._append(
             {
                 "event": "started",
@@ -168,6 +185,11 @@ class ToolJournal:
         artifact: Any,
         args: dict[str, Any] | None = None,
     ) -> None:
+        """记录调用完成（写 finished）；content/artifact 先脱敏再截断落盘。
+
+        `args` 传入时记录与 `begin` 相同的摘要，供 `lookup` 校验是否同一次调用。
+        输出超过上限会截断并打 `*_truncated` 标记。
+        """
         text = redact_secrets(str(content))
         truncated = len(text) > MAX_RESULT_CHARS
         if truncated:

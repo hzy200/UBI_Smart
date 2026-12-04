@@ -20,6 +20,7 @@ from ubismart.knowledge.judge_calibration import calibrate_threshold  # noqa: E4
 
 
 def test_builds_target_size_and_valid_schema() -> None:
+    """构建器按请求数量产出，结构校验通过，且统计只含 pass/fail 与合成来源。"""
     cases = build_cases(1_000)
 
     assert len(cases) == 1_000
@@ -31,6 +32,7 @@ def test_builds_target_size_and_valid_schema() -> None:
 
 
 def test_require_human_rejects_synthetic() -> None:
+    """开启 require_human 后，合成样本必须被逐条判为不合规并给出原因。"""
     cases = build_cases(8)
 
     errors = validate_cases(cases, require_human=True)
@@ -40,6 +42,10 @@ def test_require_human_rejects_synthetic() -> None:
 
 
 def test_dedupe_and_split_are_deterministic() -> None:
+    """去重丢弃重复 id，切分结果与输入顺序无关（train 内容保持稳定）。
+
+    把剩余样本逆序后再切分，仍得到相同的 train 序列，证明切分不依赖遍历顺序。
+    """
     cases = build_cases(100)
     duplicated = cases + cases[:10]
 
@@ -55,6 +61,7 @@ def test_dedupe_and_split_are_deterministic() -> None:
 
 
 def test_large_dataset_calibrates_well() -> None:
+    """在千条合成样本上，确定性判定分数经校准后准确率与 F1 应达标。"""
     cases = build_cases(1_000)
     samples = [
         {

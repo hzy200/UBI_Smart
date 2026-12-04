@@ -33,6 +33,11 @@ from ubismart.session.recovery import retry_async
 
 @dataclass(slots=True)
 class ToolOutcome:
+    """一次工具执行的归一结果：回灌给模型的文本、成败标记与耗时。
+
+    `ok=False` 不中止循环，只作为证据可靠性与最终状态（partial）的依据。
+    """
+
     content: str
     ok: bool = True
     duration_ms: int = 0
@@ -54,6 +59,12 @@ class ProgressPolicy:
 
 @dataclass(slots=True)
 class ToolLoopResult:
+    """一次工具循环的完整结果与统计，供调用方组装报告、审计与评测。
+
+    各布尔标记互相独立：`timed_out` / `budget_exhausted` / `stale_exhausted`
+    都可能同时置 `truncated=True`，表示结果可能不完整而非失败。
+    """
+
     final_text: str = ""
     rounds: int = 0
     records: list[dict[str, Any]] = field(default_factory=list)
@@ -74,6 +85,7 @@ class ToolLoopResult:
 
 
 def _usage(message: Any) -> tuple[int, int]:
+    """从模型消息里取 `(input_tokens, output_tokens)`；provider 未回报时按 0 计。"""
     meta = getattr(message, "usage_metadata", None) or {}
     return (
         int(meta.get("input_tokens") or 0),
@@ -109,6 +121,7 @@ async def run_tool_loop(
     result = ToolLoopResult()
 
     async def _invoke_once() -> Any:
+        """带重试与退避地调用一次模型。"""
         return await retry_async(
             lambda: llm.ainvoke(messages, config),
             attempts=retry_attempts,
@@ -124,6 +137,7 @@ async def run_tool_loop(
         round_index: int,
         semaphore: asyncio.Semaphore,
     ) -> tuple[str, str, dict[str, Any], ToolOutcome]:
+        """在并发信号量下执行单个工具调用，异常回灌为失败结果。"""
         name = str(call.get("name", ""))
         call_id = str(call.get("id", "")) or f"r{round_index}-{index}"
         args = dict(call.get("args") or {})
@@ -147,6 +161,7 @@ async def run_tool_loop(
         return name, call_id, args, outcome
 
     async def _loop() -> None:
+        """推进模型–工具循环直到无工具调用或触发终止条件。"""
         evidence_seen: set[str] = set()
         stale_rounds = 0
         for round_index in range(1, max(1, int(max_rounds)) + 1):

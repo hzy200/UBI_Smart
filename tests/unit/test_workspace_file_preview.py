@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from ubismart.execution.file_access import LocalFileAccess
 from ubismart.workspace.file_preview import (
     PreviewError,
     list_session_uploads,
@@ -15,9 +14,11 @@ from ubismart.workspace.file_preview import (
     read_raw,
     sniff_mime,
 )
+from ubismart.workspace.local_access import LocalFileAccess
 
 
 def test_read_raw_and_range(tmp_path: Path) -> None:
+    """原始读取返回 MIME/文件名；Range 请求回 206，ETag 命中回 304。"""
     path = tmp_path / "a.md"
     path.write_text("# hi\n\ntext", encoding="utf-8")
     access = LocalFileAccess(str(tmp_path))
@@ -35,6 +36,7 @@ def test_read_raw_and_range(tmp_path: Path) -> None:
 
 
 def test_read_document_returns_blocks(tmp_path: Path) -> None:
+    """结构化读取按块返回，块锚点可用于前端跳转定位。"""
     path = tmp_path / "a.md"
     path.write_text("# 标题\n\n正文", encoding="utf-8")
     model = read_document(LocalFileAccess(str(tmp_path)), "a.md")
@@ -43,6 +45,7 @@ def test_read_document_returns_blocks(tmp_path: Path) -> None:
 
 
 def test_read_document_can_embed_pptx_images(tmp_path: Path) -> None:
+    """开启 include_images 时，PPTX 内的图片作为 data URL 块嵌入。"""
     from PIL import Image
     from pptx import Presentation
     from pptx.util import Inches
@@ -65,12 +68,14 @@ def test_read_document_can_embed_pptx_images(tmp_path: Path) -> None:
 
 
 def test_path_traversal_is_rejected(tmp_path: Path) -> None:
+    """`..` 越出工作区根目录时必须拒绝，预览不能成为越权读文件的入口。"""
     access = LocalFileAccess(str(tmp_path))
     with pytest.raises(PreviewError):
         read_raw(access, "../outside.txt")
 
 
 def test_secret_file_is_rejected(tmp_path: Path) -> None:
+    """`.env` 等秘密文件即使在工作区内也必须命中读保护。"""
     (tmp_path / ".env").write_text("TOKEN=x", encoding="utf-8")
     with pytest.raises(PreviewError) as exc:
         read_raw(LocalFileAccess(str(tmp_path)), ".env")
@@ -78,11 +83,13 @@ def test_secret_file_is_rejected(tmp_path: Path) -> None:
 
 
 def test_sniff_mime_by_magic(tmp_path: Path) -> None:
+    """MIME 按文件魔数判定，不信任扩展名（伪装成 .bin 的 PDF/PNG）。"""
     assert sniff_mime("x.bin", b"%PDF-1.7") == "application/pdf"
     assert sniff_mime("x.bin", b"\x89PNG\r\n\x1a\nrest") == "image/png"
 
 
 def test_list_session_uploads_is_scoped_to_thread(tmp_path: Path) -> None:
+    """上传收件箱按 thread 隔离，只列出本会话上传，空 thread 返回空。"""
     uploads = tmp_path / ".agent" / "uploads" / "t1"
     uploads.mkdir(parents=True)
     (uploads / "a.pdf").write_bytes(b"%PDF-1.7")

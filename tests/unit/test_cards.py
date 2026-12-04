@@ -18,12 +18,15 @@ from ubismart.runtime.cards import CardProjector
 
 @dataclass
 class _Ctx:
+    """投影器读取的最小运行上下文：计划、步号与 progress。"""
+
     plan: list[str] = field(default_factory=list)
     step_idx: int = 0
     progress: dict = field(default_factory=dict)
 
 
 def _projector(**overrides) -> CardProjector:
+    """构造带两段计划、plan_version=2 的卡片投影器，节流窗口可测。"""
     return CardProjector(
         thread_id="t1",
         ctx=_Ctx(plan=["a", "b"], step_idx=1, progress={"plan_version": 2}),
@@ -36,6 +39,7 @@ def _projector(**overrides) -> CardProjector:
 
 
 def test_first_card_is_immediate_and_estimate_upserts_same_id() -> None:
+    """首卡立即发出；预估卡用同一 card_id upsert 并标 warn。"""
     projector = _projector()
     first = projector.observe(RunStarted(thread_id="t1"))
     assert first[0].kind == "progress"
@@ -61,6 +65,7 @@ def test_first_card_is_immediate_and_estimate_upserts_same_id() -> None:
 
 
 def test_approval_card_carries_ack_timeout_and_default_action() -> None:
+    """审批卡要求确认，带超时、默认动作与待审批计数。"""
     projector = _projector()
     cards = projector.observe(
         ApprovalRequested(
@@ -81,6 +86,7 @@ def test_approval_card_carries_ack_timeout_and_default_action() -> None:
 
 
 def test_fault_cards_are_not_throttled() -> None:
+    """验证失败与预算耗尽属于故障卡，立即发出且严重度为 error。"""
     projector = _projector()
     first = projector.observe(
         Verification(status="failed", command="pytest", summary="1 failed")
@@ -97,6 +103,7 @@ def test_fault_cards_are_not_throttled() -> None:
 
 
 def test_progress_cards_are_throttled_but_faults_are_not() -> None:
+    """进度卡受最小间隔节流，故障卡不受限。"""
     projector = _projector()
     projector.observe(RunStarted(thread_id="t1"))
     # 首卡刚刚发过；把进度窗口拨到 10s 前，模拟下一次允许推送。
@@ -118,6 +125,7 @@ def test_progress_cards_are_throttled_but_faults_are_not() -> None:
 
 
 def test_heartbeat_only_after_max_silence() -> None:
+    """静默超过 max_silence 才发心跳卡，body 带当前步骤并继承 plan_version。"""
     projector = _projector()
     assert projector.heartbeat() == []
 
@@ -130,6 +138,7 @@ def test_heartbeat_only_after_max_silence() -> None:
 
 
 def test_done_card_on_run_finished() -> None:
+    """运行结束发 done 卡，card_id 用 done:<thread>。"""
     card = _projector().observe(RunFinished(answer="ok"))[0]
 
     assert card.kind == "done"

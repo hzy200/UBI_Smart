@@ -24,6 +24,7 @@ from .event_map import (
 )
 from .sessions import HistoryMessage
 
+# 下划线判定函数被前端与测试复用，故随包一并再导出，保持导入路径稳定。
 __all__ = [
     "AgentRuntime",
     "HistoryMessage",

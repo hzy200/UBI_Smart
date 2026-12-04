@@ -35,10 +35,12 @@ from ubismart.desktop.wsl import (  # noqa: E402
 
 
 def _text(raw: bytes) -> str:
+    """解码 WSL 命令输出（替换非法字节并去空白）。"""
     return (raw or b"").decode("utf-8", errors="replace").strip()
 
 
 def _probe(distro: str, script: str) -> tuple[int, str]:
+    """在发行版里执行探针命令，返回 (退出码, 文本)；异常转成 (1, 描述)。"""
     try:
         proc = run(distro, script, timeout=30)
     except Exception as exc:  # noqa: BLE001
@@ -47,6 +49,7 @@ def _probe(distro: str, script: str) -> tuple[int, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """检查发行版/硬化/工具/工作区；发行版缺失返回 2，有问题返回 1。"""
     parser = argparse.ArgumentParser(
         description="桌面/WSL 部署冒烟（不调用模型）"
     )

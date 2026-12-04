@@ -17,6 +17,7 @@ TRUSTED = "http://127.0.0.1:8780"
 
 
 def _config() -> LauncherConfig:
+    """构造测试用 LauncherConfig。"""
     return LauncherConfig(
         distro="CodingAgent",
         workspace="/home/agent/.coding-agent/workspaces/default",
@@ -25,6 +26,7 @@ def _config() -> LauncherConfig:
 
 
 def _bridge(actual: str = TRUSTED) -> desktop_api.DesktopApi:
+    """构造带可信 origin 的 DesktopApi。"""
     return desktop_api.DesktopApi(
         _config(),
         allowed_origin=TRUSTED,
@@ -33,12 +35,14 @@ def _bridge(actual: str = TRUSTED) -> desktop_api.DesktopApi:
 
 
 def test_copy_rejects_non_mnt_source() -> None:
+    """非 /mnt 源路径被拒绝。"""
     result = _bridge().copy_to_wsl("/home/me/proj")
     assert result["ok"] is False
     assert "/mnt" in result["error"]
 
 
 def test_copy_rejects_illegal_names() -> None:
+    """非法目标名（越界/空格/超长）被拒绝。"""
     bridge = _bridge()
     for name in ("../x", "a b", "x" * 65):
         result = bridge.copy_to_wsl("/mnt/d/proj", name)
@@ -46,10 +50,13 @@ def test_copy_rejects_illegal_names() -> None:
 
 
 def test_open_in_vscode_builds_wsl_remote_command(monkeypatch) -> None:
+    """用 wsl+发行版参数构造 VS Code 远程命令。"""
     calls: list[list[str]] = []
 
     class FakePopen:
+        """记录启动命令的假 Popen。"""
         def __init__(self, args, **kwargs) -> None:
+            """记录传入的命令参数。"""
             calls.append(list(args))
 
     monkeypatch.setattr(desktop_api.shutil, "which", lambda name: "code")
@@ -64,6 +71,7 @@ def test_open_in_vscode_builds_wsl_remote_command(monkeypatch) -> None:
 
 
 def test_host_editor_and_reveal_respect_workspace(monkeypatch, tmp_path) -> None:
+    """宿主侧打开/定位限定在工作区内。"""
     root = tmp_path / "proj"
     root.mkdir()
     target = root / "a.py"
@@ -71,7 +79,9 @@ def test_host_editor_and_reveal_respect_workspace(monkeypatch, tmp_path) -> None
     calls: list[list[str]] = []
 
     class FakePopen:
+        """记录启动命令的假 Popen。"""
         def __init__(self, args, **kwargs) -> None:
+            """记录传入的命令参数。"""
             calls.append(list(args))
 
     monkeypatch.setattr(desktop_api.shutil, "which", lambda name: "code")
@@ -92,21 +102,27 @@ def test_host_editor_and_reveal_respect_workspace(monkeypatch, tmp_path) -> None
 
 
 def test_copy_runs_cp_without_shell_and_reports_done(monkeypatch) -> None:
+    """复制用 argv 调 cp（不经 shell）并回报完成。"""
     calls: list[list[str]] = []
 
     class ImmediateThread:
+        """同步执行目标函数的假线程，避免异步等待。"""
         def __init__(self, target, **kwargs) -> None:
+            """保存待执行的目标函数。"""
             self._target = target
 
         def start(self) -> None:
+            """立即同步执行目标函数。"""
             self._target()
 
     def fake_run(distro: str, script: str, **kwargs):
+        """模拟 WSL 执行并返回预置 stdout。"""
         return subprocess.CompletedProcess(
             args=["wsl.exe"], returncode=0, stdout=b"SRC\n", stderr=b""
         )
 
     def fake_subprocess_run(args, **kwargs):
+        """记录 argv 并返回成功的 CompletedProcess。"""
         calls.append(list(args))
         return subprocess.CompletedProcess(args=args, returncode=0)
 
@@ -137,6 +153,7 @@ def test_copy_runs_cp_without_shell_and_reports_done(monkeypatch) -> None:
 
 
 def test_copy_refuses_existing_target(monkeypatch) -> None:
+    """目标已存在时拒绝复制。"""
     monkeypatch.setattr(desktop_api, "home", lambda distro: "/home/agent")
     monkeypatch.setattr(
         desktop_api,
@@ -151,6 +168,7 @@ def test_copy_refuses_existing_target(monkeypatch) -> None:
 
 
 def test_bridge_rejects_untrusted_or_unknown_origin() -> None:
+    """非可信/无法证明的 origin 一律 fail closed。"""
     evil = _bridge("https://evil.example.com")
     assert evil.copy_to_wsl("/mnt/d/proj", "proj")["ok"] is False
     assert "来源" in evil.open_url("https://example.com")["error"]
@@ -165,6 +183,7 @@ def test_bridge_rejects_untrusted_or_unknown_origin() -> None:
 
 
 def test_bridge_denial_is_logged(caplog) -> None:
+    """拒绝访问时记录告警日志。"""
     evil = _bridge("https://evil.example.com")
     with caplog.at_level(logging.WARNING):
         evil.open_url("https://example.com")
@@ -173,6 +192,7 @@ def test_bridge_denial_is_logged(caplog) -> None:
 
 
 def test_bridge_rejects_non_loopback_allowed_origin() -> None:
+    """allowed_origin 非 loopback 时拒绝。"""
     remote = desktop_api.DesktopApi(
         _config(),
         allowed_origin="https://app.example.com",
@@ -182,6 +202,7 @@ def test_bridge_rejects_non_loopback_allowed_origin() -> None:
 
 
 def test_origin_helpers_normalize_and_validate() -> None:
+    """origin 解析归一化并识别 loopback。"""
     assert (
         desktop_api.origin_of("http://127.0.0.1:8780/#token=x")
         == "http://127.0.0.1:8780"
@@ -193,19 +214,24 @@ def test_origin_helpers_normalize_and_validate() -> None:
 
 
 def test_pick_folder_marshals_dialog_to_ui_thread(monkeypatch) -> None:
+    """选目录对话框被调度到 UI 线程并转为 /mnt 路径。"""
     called: list[str] = []
 
     class _Native:
+        """模拟需要 Invoke 转到 UI 线程的 native 对象。"""
         InvokeRequired = True
 
         def Invoke(self, action) -> None:
+            """记录并立即执行被调度的动作。"""
             called.append("invoke")
             action()
 
     class _Window:
+        """模拟 webview 窗口，返回固定的目录选择结果。"""
         native = _Native()
 
         def create_file_dialog(self, dialog_type):
+            """返回预置的 Windows 目录路径。"""
             assert dialog_type == 10
             return ("C:\\work",)
 
@@ -225,28 +251,36 @@ def test_pick_folder_marshals_dialog_to_ui_thread(monkeypatch) -> None:
 
 @pytest.mark.skipif(os.name != "nt", reason="原生拖动仅 Windows")
 def test_window_start_drag_uses_native_caption(monkeypatch) -> None:
+    """窗口拖动通过原生 caption 消息实现。"""
     import ctypes
 
     events: list[object] = []
 
     class _User32:
+        """记录原生拖动消息的 user32 桩。"""
         def ReleaseCapture(self) -> None:
+            """记录释放捕获调用。"""
             events.append("release")
 
         def SendMessageW(self, hwnd, message, wparam, lparam) -> None:
+            """记录发送的窗口消息参数。"""
             events.append((hwnd, message, wparam, lparam))
 
     class _Handle:
+        """模拟窗口句柄，返回固定句柄值。"""
         def ToInt64(self) -> int:
+            """返回固定句柄整数。"""
             return 42
 
     invoked: list[str] = []
 
     class _Native:
+        """模拟需转到 UI 线程并携带句柄的 native 对象。"""
         Handle = _Handle()
         InvokeRequired = True
 
         def Invoke(self, action) -> None:
+            """记录并立即执行被调度的动作。"""
             invoked.append("ui")
             action()
 
@@ -267,6 +301,7 @@ def test_window_start_drag_uses_native_caption(monkeypatch) -> None:
 
 
 def test_window_start_drag_without_window(monkeypatch) -> None:
+    """无活动窗口时拖动返回失败。"""
     monkeypatch.setattr(desktop_api, "_active_window", lambda: None)
     if os.name != "nt":
         pytest.skip("该分支只在 Windows 生效")

@@ -18,6 +18,12 @@ from ubismart.sandbox.snapshots import RestoreResult, SnapshotEntry
 
 
 class HostSnapshotStore:
+    """`SnapshotStore` 的 host 实现：快照字节与校验清单都在 A2L 工作区外。
+
+    工具层只依赖方法名，不感知快照实际落在 `/mnt` 还是 NTFS 上；所有
+    读写都经 typed op，`_absent` 缓存用于区分"写前不存在"与"内容为空"。
+    """
+
     root = ""
 
     def __init__(
@@ -28,6 +34,7 @@ class HostSnapshotStore:
         root_handle: str,
         grant_id: str = "",
     ) -> None:
+        """绑定工作区引用；不持有快照绝对路径。"""
         self.caller = caller
         self.workspace = {
             "workspace_id": str(workspace_id),
@@ -38,6 +45,7 @@ class HostSnapshotStore:
         self._absent: dict[str, bool] = {}
 
     def _call(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """统一 typed op 调用，返回防御性拷贝的响应字典。"""
         return dict(
             self.caller.call(
                 kind,
@@ -52,6 +60,7 @@ class HostSnapshotStore:
     # 写入
     # ------------------------------------------------------------------
     def _write(self, path: str, content: str) -> dict[str, Any]:
+        """用 begin/chunk/commit 协议写一份文件；失败时 abort 已开的 upload。"""
         relative = _relative(path)
         data = content.encode("utf-8")
         upload = self._call("host.write_begin", {"path": relative})
@@ -83,6 +92,7 @@ class HostSnapshotStore:
             raise
 
     def save(self, path: str, original: str, *, existed: bool = True) -> str:
+        """对目标留快照并返回快照 id；`original` 不入参，由 A2L 读取磁盘内容。"""
         data = self._call(
             "host.snapshot_save", {"path": _relative(path)}
         )
@@ -96,6 +106,7 @@ class HostSnapshotStore:
         *,
         existed: bool,
     ) -> str:
+        """写前留底并写入新内容，返回本次写入对应的快照 id。"""
         result = self._write(path, content)
         return str(result.get("snapshot_id") or "")
 
@@ -108,6 +119,7 @@ class HostSnapshotStore:
         *,
         dest_existed: bool,
     ) -> tuple[str, str]:
+        """移动文件：源与目标各自留底，返回 `(源快照id, 目标快照id)`。"""
         source_id = self.save(source, content, existed=True)
         dest_id = self.write_with_snapshot(
             destination,
@@ -121,6 +133,11 @@ class HostSnapshotStore:
         self,
         entries: list[tuple[str, str, str, bool]],
     ) -> dict[str, str]:
+        """批量写：先全部 begin/chunk，再用一次 commit 落盘。
+
+        任一环节失败会 abort 所有已开的 upload，保证不会留下半批改动；
+        返回 `{相对路径: 快照id}` 映射。
+        """
         if not entries:
             return {}
         uploads: list[str] = []
@@ -174,6 +191,7 @@ class HostSnapshotStore:
     def save_many(
         self, items: list[tuple[str, str, bool]]
     ) -> list[str]:
+        """逐项留快照，返回与输入同序的快照 id 列表。"""
         return [
             self.save(path, original, existed=existed)
             for path, original, existed in items
@@ -183,6 +201,7 @@ class HostSnapshotStore:
     # 查询
     # ------------------------------------------------------------------
     def _entries(self, *, path: str | None = None) -> list[SnapshotEntry]:
+        """拉取快照清单并顺带刷新 `_absent` 标记；坏条目直接跳过。"""
         payload: dict[str, Any] = {"limit": 1000}
         if path is not None:
             payload["path"] = _relative(path)
@@ -204,16 +223,19 @@ class HostSnapshotStore:
         return entries
 
     def list(self, *, limit: int = 0) -> list[SnapshotEntry]:
+        """列出快照条目；`limit<=0` 表示不额外截断。"""
         entries = self._entries()
         return entries[:limit] if limit and limit > 0 else entries
 
     def latest_for(self, path: str) -> SnapshotEntry | None:
+        """返回某路径最新一条快照；无记录时返回 None。"""
         entries = self._entries(path=path)
         return entries[0] if entries else None
 
     def find(
         self, snapshot_id: str, path: str | None = None
     ) -> SnapshotEntry | None:
+        """按 id（可加路径过滤）查找快照条目；未命中返回 None。"""
         wanted = _relative(path) if path else None
         for entry in self._entries(path=wanted):
             if entry.snapshot_id != snapshot_id:
@@ -224,6 +246,7 @@ class HostSnapshotStore:
         return None
 
     def was_absent(self, entry: SnapshotEntry) -> bool:
+        """判断留底时文件是否原本不存在；用于恢复时决定删除还是写回。"""
         return bool(self._absent.get(entry.snapshot_id, False))
 
     # ------------------------------------------------------------------
@@ -232,6 +255,7 @@ class HostSnapshotStore:
     def restore(
         self, entry: SnapshotEntry, path: str | None = None
     ) -> RestoreResult:
+        """按快照恢复；A2L 会在恢复前再留一份 undo 快照并返回其 id。"""
         data = self._call(
             "host.restore",
             {

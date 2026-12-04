@@ -13,22 +13,28 @@ IS_WINDOWS = os.name == "nt"
 
 
 class IsolationError(RuntimeError):
-    pass
+    """Windows 隔离原语调用失败；调用方应降级为不可用，而不是静默放行。"""
 
 
 def _kernel32():
+    """加载 kernel32（带 last_error）；非 Windows 抛 `IsolationError`。"""
+
     if not IS_WINDOWS:
         raise IsolationError("仅支持 Windows")
     return ctypes.WinDLL("kernel32", use_last_error=True)
 
 
 def _userenv():
+    """加载 userenv（AppContainer profile API）；非 Windows 抛错。"""
+
     if not IS_WINDOWS:
         raise IsolationError("仅支持 Windows")
     return ctypes.WinDLL("userenv", use_last_error=True)
 
 
 class _IO_COUNTERS(ctypes.Structure):
+    """Win32 `IO_COUNTERS`：Job 内的 I/O 累计计数（此处仅用于内存布局）。"""
+
     _fields_ = [
         ("ReadOperationCount", ctypes.c_uint64),
         ("WriteOperationCount", ctypes.c_uint64),
@@ -40,6 +46,8 @@ class _IO_COUNTERS(ctypes.Structure):
 
 
 class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    """Win32 `JOBOBJECT_BASIC_LIMIT_INFORMATION`：进程数/内存/优先级等基础限额。"""
+
     _fields_ = [
         ("PerProcessUserTimeLimit", ctypes.c_int64),
         ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -54,6 +62,8 @@ class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
 
 
 class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    """Win32 扩展 Job 限额结构，组合基础限额与进程/Job 内存上限。"""
+
     _fields_ = [
         ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
         ("IoInfo", _IO_COUNTERS),
@@ -65,9 +75,12 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 
 
 class _JOBOBJECT_BASIC_UI_RESTRICTIONS(ctypes.Structure):
+    """Job 的 UI 限制位（剪贴板/桌面/系统参数等）。"""
+
     _fields_ = [("UIRestrictionsClass", ctypes.c_uint32)]
 
 
+# JOB_OBJECT_LIMIT_* 与信息类常量：与 Win32 头文件取值一致，不可改动。
 JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
 JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
@@ -78,6 +91,8 @@ JOB_OBJECT_BASIC_UI_RESTRICTIONS = 4
 
 
 class _SECURITY_CAPABILITIES(ctypes.Structure):
+    """`SECURITY_CAPABILITIES`：AppContainer SID + 能力数组（此处不授予能力）。"""
+
     _fields_ = [
         ("AppContainerSid", ctypes.c_void_p),
         ("Capabilities", ctypes.c_void_p),
@@ -87,6 +102,8 @@ class _SECURITY_CAPABILITIES(ctypes.Structure):
 
 
 class _STARTUPINFOW(ctypes.Structure):
+    """Win32 `STARTUPINFOW`：CreateProcess 的启动信息。"""
+
     _fields_ = [
         ("cb", ctypes.c_uint32),
         ("lpReserved", ctypes.c_wchar_p),
@@ -110,6 +127,8 @@ class _STARTUPINFOW(ctypes.Structure):
 
 
 class _STARTUPINFOEXW(ctypes.Structure):
+    """`STARTUPINFOEXW`：带属性列表，用于把 AppContainer 能力传给子进程。"""
+
     _fields_ = [
         ("StartupInfo", _STARTUPINFOW),
         ("lpAttributeList", ctypes.c_void_p),
@@ -117,6 +136,8 @@ class _STARTUPINFOEXW(ctypes.Structure):
 
 
 class _PROCESS_INFORMATION(ctypes.Structure):
+    """CreateProcess 输出：进程/主线程句柄与 ID。"""
+
     _fields_ = [
         ("hProcess", ctypes.c_void_p),
         ("hThread", ctypes.c_void_p),
@@ -132,6 +153,12 @@ def create_job(
     job_memory_mb: int,
     ui_restrictions: bool,
 ) -> int:
+    """创建 Job Object 并设置进程数/内存/关闭即杀与可选 UI 限制。
+
+    返回 Job 句柄；设置失败会先关句柄再抛错，避免句柄泄漏。
+    这是资源约束而不是安全沙箱：不限制可执行集合或系统调用。
+    """
+
     kernel32 = _kernel32()
     kernel32.CreateJobObjectW.restype = ctypes.c_void_p
     kernel32.SetInformationJobObject.argtypes = [
@@ -149,6 +176,7 @@ def create_job(
             f"CreateJobObject 失败：{ctypes.get_last_error()}"
         )
     info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    # KILL_ON_JOB_CLOSE：句柄一关就杀整棵进程树，防孤儿进程逃逸。
     info.BasicLimitInformation.LimitFlags = (
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_PROCESS_MEMORY
@@ -186,6 +214,8 @@ def create_job(
 
 
 def assign_job(handle: int, process_handle: int | None = None) -> None:
+    """把进程加入 Job；`process_handle=None` 表示当前进程（自绑定）。"""
+
     kernel32 = _kernel32()
     kernel32.AssignProcessToJobObject.argtypes = [
         ctypes.c_void_p,
@@ -205,6 +235,12 @@ def assign_job(handle: int, process_handle: int | None = None) -> None:
 def close_job(
     handle: int, *, terminate: bool, self_assigned: bool
 ) -> None:
+    """关闭 Job 句柄；需要时先 `TerminateJobObject` 杀掉整棵进程树。
+
+    `self_assigned` 为真表示当前进程就在 Job 内，此时不能先 Terminate，
+    否则会误杀自身。
+    """
+
     if not handle:
         return
     kernel32 = _kernel32()
@@ -221,6 +257,8 @@ def close_job(
 
 
 def low_integrity_supported() -> bool:
+    """探测当前进程能否把自身令牌设为低完整性；任何失败都按不支持处理。"""
+
     if not IS_WINDOWS:
         return False
     try:
@@ -266,6 +304,8 @@ def low_integrity_supported() -> bool:
 
 
 def set_low_integrity() -> bool:
+    """把当前进程令牌的完整性级别降到 Low（写权限收缩）；失败返回 False。"""
+
     if not IS_WINDOWS:
         raise IsolationError("仅支持 Windows")
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -311,12 +351,14 @@ def set_low_integrity() -> bool:
             return False
 
         class SID_AND_ATTRIBUTES(ctypes.Structure):
+            """Win32 结构：SID 指针 + 属性位。"""
             _fields_ = [
                 ("Sid", ctypes.c_void_p),
                 ("Attributes", ctypes.c_uint32),
             ]
 
         class TOKEN_MANDATORY_LABEL(ctypes.Structure):
+            """Win32 结构：包含一个 SID_AND_ATTRIBUTES 标签。"""
             _fields_ = [("Label", SID_AND_ATTRIBUTES)]
 
         label = TOKEN_MANDATORY_LABEL()
@@ -339,6 +381,11 @@ def set_low_integrity() -> bool:
 
 
 def create_appcontainer_profile(name: str) -> tuple[int, str]:
+    """创建（或取回）AppContainer profile，返回 `(SID 指针值, SID 字符串)`。
+
+    该 SID 是后续 icacls 授权的对象；创建失败抛 `IsolationError`。
+    """
+
     userenv = _userenv()
     userenv.CreateAppContainerProfile.argtypes = [
         ctypes.c_wchar_p,
@@ -375,6 +422,8 @@ def create_appcontainer_profile(name: str) -> tuple[int, str]:
 
 
 def delete_appcontainer_profile(name: str) -> None:
+    """删除 AppContainer profile；返回值被忽略，失败由调用方酌情记录。"""
+
     userenv = _userenv()
     userenv.DeleteAppContainerProfile.argtypes = [ctypes.c_wchar_p]
     userenv.DeleteAppContainerProfile.restype = ctypes.c_long
@@ -388,6 +437,12 @@ def spawn_in_appcontainer(
     sid: int,
     timeout: float,
 ) -> None:
+    """在指定 AppContainer SID 下启动 PowerShell helper 并等待结束。
+
+    只传 SID、不授予任何能力；超时或非 0 退出码都抛 `IsolationError`。
+    注意：超时对 helper 的孙进程是 best-effort，不构成内核级隔离。
+    """
+
     kernel32 = _kernel32()
     kernel32.InitializeProcThreadAttributeList.argtypes = [
         ctypes.c_void_p,
@@ -464,6 +519,7 @@ def spawn_in_appcontainer(
     startup.lpAttributeList = ctypes.cast(buffer, ctypes.c_void_p)
     info = _PROCESS_INFORMATION()
     command = ctypes.create_unicode_buffer(command_line)
+    # EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW：使用属性列表且不弹窗。
     flags = 0x00080000 | 0x08000000
     if not kernel32.CreateProcessW(
         exe,

@@ -31,14 +31,19 @@ KIND_TPM = "tpm2-ecdsa-p256"
 
 
 class AttestationError(RuntimeError):
-    pass
+    """设备证明校验失败（签名无效、公钥非法、类型未知）。
+
+    这是“可以拒绝连接”的失败：acceptor/client 收到后应 fail closed，
+    而不是降级为无证明。
+    """
 
 
 class AttestationUnavailable(AttestationError):
-    pass
+    """设备证明不可用（缺 TPM、缺 PowerShell、密钥文件损坏等）。"""
 
 
 def default_key_path() -> Path:
+    """返回软件 Ed25519 设备密钥的默认路径（用户本地目录）。"""
     base = (
         os.environ.get("LOCALAPPDATA")
         or os.environ.get("TMPDIR")
@@ -49,11 +54,18 @@ def default_key_path() -> Path:
 
 @dataclass(frozen=True, slots=True)
 class AttestationEvidence:
+    """一次设备证明的产物：证明类型、公钥（base64）与对 nonce 的签名。
+
+    `kind` 明确标注是 TPM（`tpm2-ecdsa-p256`）还是软件回退
+    （`software-ed25519`），不把软件证明伪装成硬件证明。
+    """
+
     kind: str
     public_key: str
     signature: str
 
     def to_meta(self) -> dict[str, str]:
+        """展开成 hello meta 的键值，供服务端读取并验签。"""
         return {
             "attestation_kind": self.kind,
             "device_public_key": self.public_key,
@@ -62,24 +74,40 @@ class AttestationEvidence:
 
 
 class DeviceIdentity:
+    """设备证明身份的抽象：暴露公钥并对挑战消息签名。"""
+
     kind = ""
 
     def public_key(self) -> str:
+        """返回 base64 编码的公钥（便于台账预登记）。"""
         raise NotImplementedError
 
     def attest(self, message: str) -> AttestationEvidence:
+        """对消息签名并返回证明证据；子类决定用 TPM 还是软件密钥。"""
         raise NotImplementedError
 
 
 class SoftwareKeyIdentity(DeviceIdentity):
+    """持久软件 Ed25519 设备密钥：TPM 不可用时的回退证明。
+
+    只能证明“持有该私钥”，不提供硬件背书或启动度量；`kind` 如实标注为
+    软件，避免服务端把它当成 TPM 级证明。
+    """
+
     kind = KIND_SOFTWARE
 
     def __init__(self, key_path: str | Path | None = None) -> None:
+        """加载或生成软件密钥并准备锁。"""
         self.key_path = Path(key_path or default_key_path())
         self._lock = threading.Lock()
         self._private = self._load_or_create()
 
     def _load_or_create(self):
+        """读取已有密钥，不存在则生成并原子落盘；损坏时抛不可用。
+
+        写入走“临时文件 + `os.replace`”保证原子性，避免崩溃留下半截密钥。
+        非 Windows 上尽力 `chmod 0600` 收紧权限（Windows 依赖目录 ACL）。
+        """
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.ed25519 import (
             Ed25519PrivateKey,
@@ -128,6 +156,7 @@ class SoftwareKeyIdentity(DeviceIdentity):
         return private
 
     def public_key(self) -> str:
+        """返回原始 32 字节 Ed25519 公钥的 base64。"""
         from cryptography.hazmat.primitives import serialization
 
         raw = self._private.public_key().public_bytes(
@@ -137,6 +166,7 @@ class SoftwareKeyIdentity(DeviceIdentity):
         return base64.b64encode(raw).decode("ascii")
 
     def attest(self, message: str) -> AttestationEvidence:
+        """对 UTF-8 消息签名；加锁避免并发签名共享私钥对象。"""
         with self._lock:
             signature = self._private.sign(message.encode("utf-8"))
         return AttestationEvidence(
@@ -147,6 +177,7 @@ class SoftwareKeyIdentity(DeviceIdentity):
 
 
 def _powershell_exe() -> str:
+    """定位系统自带的 Windows PowerShell 可执行文件路径。"""
     return str(
         Path(os.environ.get("SystemRoot", r"C:\Windows"))
         / "System32"
@@ -157,6 +188,12 @@ def _powershell_exe() -> str:
 
 
 def _run_powershell(script: str, *, timeout: float = 30.0) -> dict[str, Any]:
+    """以 `-EncodedCommand` 运行 PowerShell 脚本并解析其 JSON 输出。
+
+    使用编码命令而非拼接参数，避免引号/转义注入；`-NoProfile -NonInteractive`
+    保证可复现且不卡在交互提示。失败统一抛 `AttestationUnavailable`（fail
+    closed），不吞掉错误。
+    """
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:
         result = subprocess.run(
@@ -188,9 +225,16 @@ def _run_powershell(script: str, *, timeout: float = 30.0) -> dict[str, Any]:
 
 
 class TpmKeyIdentity(DeviceIdentity):
+    """基于 Windows TPM（CNG Platform Crypto Provider）的 ECDSA P-256 身份。
+
+    密钥不可导出（ExportPolicy=None），签名在 TPM 内完成；这比软件密钥更难
+    复制，但仍只证明“密钥驻留且可签名”，不是 PCR quote / 远程启动度量。
+    """
+
     kind = KIND_TPM
 
     def __init__(self, a2l_id: str) -> None:
+        """校验平台、按 a2l_id 派生密钥名并确保 TPM 密钥存在。"""
         if os.name != "nt":
             raise AttestationUnavailable("TPM 仅支持 Windows")
         digest = hashlib.sha256(
@@ -201,6 +245,11 @@ class TpmKeyIdentity(DeviceIdentity):
         self._public = self._ensure_key()
 
     def _ensure_key(self) -> str:
+        """打开或创建 TPM 命名密钥，返回未压缩点编码的 P-256 公钥。
+
+        密钥名由 `a2l_id` 派生，保证同一设备身份复用同一密钥；导出策略设为
+        None，私钥永不出 TPM。
+        """
         name = json.dumps(self.key_name)
         script = f"""$ErrorActionPreference='Stop'
 $name={name}
@@ -234,9 +283,11 @@ $pub=$ecdsa.ExportParameters($false)
         return base64.b64encode(b"\x04" + x + y).decode("ascii")
 
     def public_key(self) -> str:
+        """返回缓存的公钥（创建时已读取，无需再次访问 TPM）。"""
         return self._public
 
     def attest(self, message: str) -> AttestationEvidence:
+        """在 TPM 内对消息签名；加锁串行化对同一密钥的签名调用。"""
         name = json.dumps(self.key_name)
         payload = base64.b64encode(
             message.encode("utf-8")
@@ -307,6 +358,12 @@ def build_device_identity(
     a2l_id: str,
     key_path: str | Path | None = None,
 ) -> DeviceIdentity | None:
+    """按模式构造设备身份；`off` 返回 None，表示不提供证明。
+
+    `auto` 优先 TPM、失败回退软件密钥；`tpm` 要求 TPM 不可回退；
+    `require` 语义等同 auto（存在设备身份即需通过验收）。未知模式抛出，
+    避免静默降级为“无证明”。
+    """
     mode = str(mode or ATTESTATION_OFF).strip().lower()
     if mode == ATTESTATION_OFF or not mode:
         return None
@@ -328,6 +385,12 @@ def verify_evidence(
     message: str,
     signature_b64: str,
 ) -> None:
+    """校验设备证明证据；成功静默返回，失败抛 `AttestationError`。
+
+    按 `kind` 选择 Ed25519 或 ECDSA P-256 校验；ECDSA 签名可能是原始
+    r||s（64 字节）或标准 DER，二者都接受。无法识别的类型一律拒绝
+    （fail closed），不猜测算法。
+    """
     try:
         public = base64.b64decode(public_key_b64, validate=True)
         signature = base64.b64decode(signature_b64, validate=True)

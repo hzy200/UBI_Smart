@@ -13,10 +13,12 @@ class TracingMiddleware:
     """为每个 HTTP 请求创建 span；tracer 为空时完全跳过。"""
 
     def __init__(self, app: ASGIApp, *, tracer: object | None = None) -> None:
+        """`tracer=None` 时中间件透明转发，不产生任何 span。"""
         self.app = app
         self.tracer = tracer
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """包裹单个 HTTP 请求，记录 method/route/status 并标注 5xx 为错误。"""
         if scope["type"] != "http" or self.tracer is None:
             await self.app(scope, receive, send)
             return
@@ -35,6 +37,8 @@ class TracingMiddleware:
                 span.set_attribute("request.id", request_id)
 
             async def send_with_status(message: Message) -> None:
+                # 从首个 response.start 消息里截获状态码，span 结束时才能标注。
+                """记录首个 response.start 的状态码后原样转发消息。"""
                 nonlocal status
                 if message["type"] == "http.response.start":
                     status = int(message["status"])

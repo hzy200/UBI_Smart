@@ -17,6 +17,17 @@ CLI 侧用 stream_mode="messages" 实现逐字流式输出。
 同步的 `invoke` 会被 LangGraph 丢进线程池执行：既占满一个线程，又让 Ctrl-C
 在模型生成期间完全失效（取消信号传不进线程池里的阻塞 HTTP 调用）。
 改用 `ainvoke` 之后取消与超时都能顺着事件循环传下去。
+
+读写状态
+--------
+- 读：`messages`、`plan`/`plan_kinds`/`step_idx`、`tool_rounds`、`retry`、
+  `verification`/`review`、`stale_paths`、`memories`/`project_instructions`、
+  `recovery_notice`、`worker_context` 等。
+- 写：向 `messages` 追加一条 AIMessage，递增 `tool_rounds`，写 `context_trim`
+  与 `transient_retries`，预算耗尽时置 `budget_exhausted=True`。
+
+被路由到：planner 之后、repair/nudge 之后，以及 tools 执行完一轮工具后回到
+本节点继续推理。它不直接执行工具，只产出工具意图，由 `tools` 统一执行。
 """
 
 from __future__ import annotations
@@ -61,6 +72,12 @@ BUDGET_EXHAUSTED_TEMPLATE = "（本步骤已达到工具调用上限 {limit} 轮
 
 @dataclass
 class _ActDeps:
+    """构造时冻结的依赖，避免每个节点调用都重新读配置。
+
+    `forced_llm` 是带强制 `tool_choice` 的模型副本，仅在 nudge 后的 implement
+    首轮使用；`trim_budget` 只影响发给模型的上下文，不改动写回 state 的历史。
+    """
+
     llm: BaseChatModel
     max_tool_rounds: int
     allow_write: bool
@@ -68,6 +85,7 @@ class _ActDeps:
     trim_budget: ContextBudget
     delegate_enabled: bool
     forced_llm: BaseChatModel | None
+    qa_llm: BaseChatModel | None
     rich_text: bool
     retry_attempts: int
     retry_base_delay: float
@@ -75,7 +93,27 @@ class _ActDeps:
     retry_max_total_wait: float
 
 
+def _select_model(
+    state: AgentState, deps: _ActDeps, force_tool: bool
+) -> BaseChatModel:
+    """按步骤类型选模型：强制工具 > 单步问答专用 > 常规主模型。
+
+    单步问答（`is_qa_step`）通常只需 chat，不需要长推理；独立 `qa_llm`
+    可以把这类请求挡在 thinking 模型之外。
+    """
+    if force_tool and deps.forced_llm is not None:
+        return deps.forced_llm
+    if deps.qa_llm is not None and is_qa_step(state):
+        return deps.qa_llm
+    return deps.llm
+
+
 def _feedback(state: AgentState, max_repair_rounds: int) -> str:
+    """把上一步质量关的结构化结论转成系统提示片段。
+
+    审查优先于验证：审查只会在验证通过后运行，因此它的结论更新。两者不会
+    同时成立，这里只是把优先级写明。返回空串表示没有需要注入的反馈。
+    """
     # 上一步被质量关拦下时，把结构化问题合成进系统提示 ——
     # 不写回消息历史，否则每轮重试都在往上下文里塞一条伪造口吻的消息。
     #
@@ -99,6 +137,10 @@ def _feedback(state: AgentState, max_repair_rounds: int) -> str:
 
 
 def _delegation_note(state: AgentState, delegate_enabled: bool) -> str:
+    """生成委派提示：只有工具已绑定、处于探索步且有预算时才鼓励委派。
+
+    返回空串表示完全不给提示，避免教模型调用一个不存在的工具。
+    """
     if not delegate_enabled:
         return ""
     if not state.get("delegation_allowed", True):
@@ -110,7 +152,10 @@ def _delegation_note(state: AgentState, delegate_enabled: bool) -> str:
 
 
 def _working_set(state: AgentState) -> str:
-    """每步刷新的工作集：已改文件、未决问题、本步完成标准。"""
+    """每步刷新的工作集：已改文件、未决问题、本步完成标准。
+
+    这些信息容易在执行中被遗忘，显式重述能降低模型基于过期读取继续操作的概率。
+    """
     lines: list[str] = []
     changed = [str(path) for path in (state.get("stale_paths") or []) if str(path)]
     if changed:
@@ -154,6 +199,12 @@ def _system_prompt(
     context_summary: str = "",
     include_memories: bool = True,
 ) -> str:
+    """组装本轮系统提示词。
+
+    `feedback` / `delegation_note` 由调用方按当前状态算出；指令按路径与步骤
+    类型分块检索，避免把整份 `AGENTS.md` 都塞进上下文。只有历史真的被裁剪时
+    才附加 `context_summary`，否则会与完整历史重复并破坏稳定前缀。
+    """
     plan = state.get("plan") or []
     step_idx = int(state.get("step_idx", 0) or 0)
     current_step = (
@@ -175,6 +226,8 @@ def _system_prompt(
         allow_write=deps.allow_write,
         memories=state.get("memories") if include_memories else None,
         project_instructions=project_instructions,
+        scenario_prompt=str(state.get("scenario_prompt") or ""),
+        skills_index=str(state.get("skills_index") or ""),
         stale_paths=None,
         working_set=_working_set(state),
         feedback=feedback,
@@ -199,6 +252,11 @@ def _system_prompt(
 
 
 def _should_force_tool(state: AgentState, deps: _ActDeps) -> bool:
+    """是否在本轮强制 `tool_choice="required"`。
+
+    只在「implement 步 + 被 nudge 过 + 尚无改动 + 本步第一轮」成立，
+    用一次强制动作打破模型的空转；后续轮次恢复自动选择。
+    """
     # 实测 deepseek-chat 在 implement 步偶尔会连续返回「无 tool_calls」的
     # 空动作（读完文件但不动手）。被 nudge 之后的第一次调用强制 required，
     # 至少让它先读目标文件；后续调用恢复自动选择，留出编辑机会。
@@ -218,6 +276,11 @@ async def _invoke_model(
     deps: _ActDeps,
     retry_events: list[dict[str, Any]],
 ) -> Any:
+    """对瞬时错误做有界重试地调用模型，并把用量与重试事件记回调用方。
+
+    只重试可恢复错误（见 `retry_async`）；致命错误原样抛出，由上层决定是否
+    降级或恢复。`retry_events` 会被追加，最终计入 `transient_retries`。
+    """
     response = await retry_async(
         lambda: model.ainvoke(messages, config),
         attempts=deps.retry_attempts,
@@ -239,6 +302,11 @@ async def _retry_tighter(
     delegation_note: str,
     retry_events: list[dict[str, Any]],
 ) -> tuple[Any, Any]:
+    """上下文超长时的降级重试：用更紧的预算重新裁剪后再调用一次。
+
+    返回模型响应与本次裁剪报告；历史写回 state 的内容不受影响，只改变
+    这一次发给模型的消息。
+    """
     tighter = tighter_budget(deps.trim_budget)
     tighter_history, tighter_report = trim_messages(
         state["messages"], tighter
@@ -283,6 +351,10 @@ async def _recover_invoke(
     force_tool: bool,
     trim_report: Any,
 ) -> tuple[Any, Any]:
+    """模型调用异常后的恢复：强制 tool_choice 被拒时回退，超长时收紧预算。
+
+    其它异常继续上抛，避免把致命错误吞成一次“成功但空”的调用。
+    """
     if force_tool:
         # 强制 tool_choice 在个别 provider/模式下可能被拒；退回普通调用，
         # 不要让一次强制失败把整个运行打断。
@@ -307,6 +379,11 @@ async def _recover_invoke(
 async def _act_impl(
     state: AgentState, config: RunnableConfig, deps: _ActDeps
 ) -> dict[str, Any]:
+    """act 的主体：预算检查 → 组装提示 → 调模型 → 返回状态增量。
+
+    轮次达到上限时不再调用模型，而是产出一条无 tool_calls 的收尾消息并置
+    `budget_exhausted`；这是路由可以无条件信任“有 tool_calls 就去执行”的前提。
+    """
     rounds = state.get("tool_rounds", 0)
     if rounds >= deps.max_tool_rounds:
         return {
@@ -327,6 +404,7 @@ async def _act_impl(
     context_summary = (
         summarize_messages(history) if trim_report.changed else ""
     )
+    # 长期记忆只在「第一步、第一轮」注入：它不该在后续轮次反复占用上下文。
     include_memories = (
         int(state.get("step_idx", 0) or 0) == 0
         and int(state.get("tool_rounds", 0) or 0) == 0
@@ -342,7 +420,7 @@ async def _act_impl(
     messages = [SystemMessage(content=system), *history]
 
     force_tool = _should_force_tool(state, deps)
-    model = deps.forced_llm if force_tool else deps.llm
+    model = _select_model(state, deps, force_tool)
     try:
         response = await _invoke_model(
             model, messages, config, deps, retry_events
@@ -382,12 +460,19 @@ def make_act_node(
     budget: ContextBudget | None = None,
     delegate_enabled: bool = False,
     forced_llm: BaseChatModel | None = None,
+    qa_llm: BaseChatModel | None = None,
     rich_text: bool = False,
     retry_attempts: int = 3,
     retry_base_delay: float = 1.0,
     retry_max_delay: float = 30.0,
     retry_max_total_wait: float = 60.0,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """构造 act 节点。
+
+    参数：`llm` 为普通模型；`max_tool_rounds` 是本步工具轮次上限；
+    `forced_llm` 为可选的强制 tool_choice 副本；`budget` 是上下文裁剪预算；
+    `retry_*` 控制模型调用的瞬时错误重试。返回一个 async 节点函数。
+    """
     # 裁剪只影响发给模型的内容，不改动写回 state 的历史
     deps = _ActDeps(
         llm=llm,
@@ -397,6 +482,7 @@ def make_act_node(
         trim_budget=budget or ContextBudget(),
         delegate_enabled=delegate_enabled,
         forced_llm=forced_llm,
+        qa_llm=qa_llm,
         rich_text=rich_text,
         retry_attempts=retry_attempts,
         retry_base_delay=retry_base_delay,
@@ -405,6 +491,7 @@ def make_act_node(
     )
 
     async def act(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """图节点入口：把调用委托给 `_act_impl`。"""
         return await _act_impl(state, config, deps)
 
     return act

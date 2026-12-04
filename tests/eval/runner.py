@@ -62,6 +62,8 @@ from tasks_real import (  # noqa: E402
     TASKS_REAL,
     TASKS_REAL_ADVANCED,
 )
+from tasks_reasoning import TASKS_REASONING  # noqa: E402
+from tasks_scenario import SCENARIO_TASKS  # noqa: E402
 
 from ubismart.config import get_settings  # noqa: E402
 from ubismart.sandbox.fs import SandboxFs  # noqa: E402
@@ -88,16 +90,22 @@ SUITES: dict[str, tuple[EvalTask, ...]] = {
     "blind": tuple(TASKS_BLIND),
     # 架构变更：跨模块接口传播，隐藏测试判定。
     "arch": tuple(TASKS_ARCH),
+    # 场景画像：企业/遗留/工业/脚本/测试/网络解析。
+    "scenario": tuple(SCENARIO_TASKS),
+    # 思维护栏：按需检索、低质证据、矛盾证据、错误前提。
+    "reasoning": tuple(TASKS_REASONING),
 }
 
 
 def _suite_tasks(suite: str) -> tuple[EvalTask, ...]:
+    """按套件名取任务元组；未知套件直接 `SystemExit` 并列出可用套件。"""
     if suite not in SUITES:
         raise SystemExit(f"未知套件：{suite}（可用：{sorted(SUITES)}）")
     return SUITES[suite]
 
 
 def _select(only: str | None, suite: str = "default") -> list[EvalTask]:
+    """按类别、档位、完整 id 或 id 子串筛选任务；无匹配时 `SystemExit`。"""
     tasks = _suite_tasks(suite)
     if not only:
         return list(tasks)
@@ -111,6 +119,7 @@ def _select(only: str | None, suite: str = "default") -> list[EvalTask]:
 
 
 def _list(suite: str = "default") -> None:
+    """按类别分组打印指定套件的任务清单。"""
     tasks = _suite_tasks(suite)
     print(f"[{suite}] 共 {len(tasks)} 个任务\n")
     for category in CATEGORIES:
@@ -173,6 +182,11 @@ def _verify_seeds(tasks: list[EvalTask], sandbox: WslSandbox, fs: SandboxFs, set
 async def _run_all(
     tasks: list[EvalTask], sandbox: WslSandbox, fs: SandboxFs, settings
 ) -> dict:
+    """顺序跑完一批任务，打印进度与机制摘要，返回汇总 dict。
+
+    副作用：真实调用模型并在沙箱写入工作区；汇总里补上 `recorded_at`、
+    模型名与 git 状态，这是 baseline 可比性的元信息来源。
+    """
     results = []
     for task in tasks:
         print(f"→ {task.id} ...", flush=True)
@@ -198,6 +212,7 @@ async def _run_all(
 
 
 def _short_mechanism(result) -> str:  # noqa: ANN001 - TaskResult，避免循环导入注解
+    """把一次结果的验证/子智能体/worker 计数压成一行短摘要。"""
     parts = []
     if result.verifications:
         parts.append("+".join(f"{k}×{v}" for k, v in sorted(result.verifications.items())))
@@ -209,6 +224,7 @@ def _short_mechanism(result) -> str:  # noqa: ANN001 - TaskResult，避免循环
 
 
 def _print_summary(summary: dict) -> None:
+    """打印通过率、按类别/档位分布与机制计数（token、worker、修复等）。"""
     print(f"\n通过率：{summary['passed']}/{summary['total']} = {summary['pass_rate']:.0%}")
     print("  按类别：")
     for category, stats in summary["by_category"].items():
@@ -335,6 +351,11 @@ def _ab(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """评测主入口：解析参数、做判定自检与可比性守卫，再跑任务并写 baseline。
+
+    返回 0 表示全部通过，1 表示存在未通过任务，2 表示环境不可用、拒绝运行
+    或输入非法（WSL 缺失、未配 Key、不可比且未 `--force` 等）。
+    """
     parser = argparse.ArgumentParser(description="端到端能力评测")
     parser.add_argument("--list", action="store_true", help="列出任务")
     parser.add_argument(

@@ -47,6 +47,7 @@ _LOG = logging.getLogger("ubismart.desktop")
 
 
 def _logging() -> None:
+    """初始化文件日志：写入 `<logs_dir>/launcher.log`，UTF-8 编码。"""
     logs_dir().mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         filename=str(logs_dir() / "launcher.log"),
@@ -57,6 +58,7 @@ def _logging() -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
+    """命令行参数：--setup / --host-mode / --workspace / --host-workspace / --write。"""
     parser = argparse.ArgumentParser(description="UBISmart desktop launcher")
     parser.add_argument("--setup", action="store_true", help="重新运行配置向导")
     parser.add_argument(
@@ -248,6 +250,7 @@ def _start_services(
     guard = threading.Lock()
 
     def run(name: str, step: Callable[[], object]) -> None:
+        """在独立线程中执行一个启动步骤，收集结果或异常。"""
         try:
             service = step()
         except Exception as exc:  # noqa: BLE001 - 汇总后统一抛出
@@ -286,6 +289,12 @@ def _open_window(
     config: LauncherConfig,
     host_broker: HostBrokerProc | None = None,
 ) -> None:
+    """创建 pywebview 窗口，启动看门狗与关闭清理，最后阻塞在 `_start_gui`。
+
+    窗口只加载 loopback 页面。关闭时并行停止 A2L/控制面/Agent，超时则强制
+    结束进程，避免 WebView2 卡死阻塞退出；设置 `AGENT_DESKTOP_SMOKE_CLOSE`
+    可在指定秒数后自动关窗，用于自动化冒烟。
+    """
     try:
         import webview
     except ImportError as exc:  # pragma: no cover
@@ -315,6 +324,7 @@ def _open_window(
     )
 
     def on_shown() -> None:
+        """窗口显示后修正边框、按工作区最大化并置前。"""
         _LOG.info("桌面窗口已显示")
         _restore_resize_border(window)
         apply_work_area_maximize(window)
@@ -335,12 +345,14 @@ def _open_window(
     lock = threading.Lock()
 
     def _stop_one(name: str, current: object) -> None:
+        """尝试优雅停止单个服务，失败只记录不抛出。"""
         try:
             current.stop(timeout=3)  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 - 关窗不能被清理失败卡死
             _LOG.exception("停止%s失败", name)
 
     def _force_kill(items: list[tuple[str, object]]) -> None:
+        """对仍未退出的服务子进程执行 kill。"""
         for name, current in items:
             proc = getattr(current, "proc", None)
             if proc is None or proc.poll() is not None:
@@ -351,6 +363,7 @@ def _open_window(
                 _LOG.exception("强制结束%s失败", name)
 
     def stop_all() -> None:
+        """并行停止 A2L/控制面/Agent，超时后强制结束残留进程。"""
         with lock:
             items = [
                 ("A2L", holder["host_broker"]),
@@ -376,6 +389,7 @@ def _open_window(
     shutdown_thread: threading.Thread | None = None
 
     def on_closing() -> bool:
+        """确认后异步清理并放行关窗；返回 False 表示用户取消退出。"""
         nonlocal shutdown_thread
         smoke = float(
             os.environ.get("AGENT_DESKTOP_SMOKE_CLOSE", "0") or 0
@@ -400,6 +414,7 @@ def _open_window(
 
         def force_exit() -> None:
             # WebView2 偶尔卡在退出流程；超过阈值直接结束，释放单实例锁。
+            """等待清理线程后强制结束进程，释放单实例锁。"""
             shutdown_thread.join(timeout=20)
             _LOG.warning("桌面清理完成或超时，退出进程")
             os._exit(0)
@@ -410,6 +425,7 @@ def _open_window(
         return True
 
     def restart_agent() -> AgentServer:
+        """重启 A3 并复用端口/token，使 A2 的 AGENT_INTERNAL_URL 不变。"""
         # 端口与 token 复用，A2 的 AGENT_INTERNAL_URL 无需变化。
         current = holder["agent"]
         fresh = start_agent(
@@ -427,6 +443,7 @@ def _open_window(
         return fresh
 
     def restart_host_broker() -> HostBrokerProc | None:
+        """重启 A2L 并复用端口；未配置 host 工作区时返回 None。"""
         current = holder["host_broker"]
         root = str(config.host_workspace_root or "").strip()
         if not root:
@@ -465,6 +482,7 @@ def _open_window(
         return fresh
 
     def restart_control() -> ControlServer:
+        """重启 A2 并复用端口/token。"""
         current = holder["control"]
         current_agent = holder["agent"]
         fresh = start_control(
@@ -499,6 +517,7 @@ def _open_window(
         )
 
     def watchdog() -> None:
+        """后台守护各子进程；自动恢复失败只记录日志。"""
         result = supervise_many(targets, stop_event)
         if result.startswith("failed"):
             _LOG.error("桌面服务自动恢复失败：%s", result)
@@ -511,6 +530,7 @@ def _open_window(
     smoke_s = float(os.environ.get("AGENT_DESKTOP_SMOKE_CLOSE", "0") or 0)
     if smoke_s > 0:
         def closer() -> None:
+            """冒烟用：等待指定秒数后销毁窗口。"""
             time.sleep(smoke_s)
             for candidate in list(webview.windows):
                 try:
@@ -535,6 +555,14 @@ def _open_window(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """桌面启动器入口：解析参数 → 准备配置 → 启服务 → 打开窗口。
+
+    Returns:
+        0 正常；1 向导被取消；2 已有实例占用锁；3 启动失败（已弹错误窗口）。
+
+    Side effects:
+        写 `launcher.json`、占用启动器单实例锁、拉起 A2/A3/A2L 子进程。
+    """
     args = _parser().parse_args(argv)
     _logging()
     if args.host_mode:

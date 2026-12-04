@@ -207,6 +207,11 @@ class SessionsMixin:
         checkpoint_id: str = "",
         steps: int = 1,
     ) -> Any:
+        """在状态历史中定位回退/分叉目标快照。
+
+        `checkpoint_id` 为空时按 `steps` 向前数（0 表示当前最新）；否则按 id
+        精确匹配。找不到目标时抛 `ValueError`。只读取图的状态历史，不推进执行。
+        """
         config = {"configurable": {"thread_id": thread_id}}
         if not checkpoint_id:
             if steps <= 0:
@@ -321,6 +326,8 @@ class SessionsMixin:
             "dirty": False,
             "run_dirty": False,
             "file_dirty": False,
+            "code_dirty": False,
+            "require_code_write": False,
             "write_expected": False,
             "write_gate_nudged": False,
             "pending_verification": False,
@@ -340,6 +347,7 @@ class SessionsMixin:
             "session_brief": "",
             "recovery_notice": "",
             "project_instructions": "",
+            "skills_index": "",
             "memories": [],
             # 编排/委派/steering 都是 run 级状态，不能从原 thread 带过来。
             "transient_retries": 0,

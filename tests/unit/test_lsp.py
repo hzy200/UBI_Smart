@@ -106,6 +106,7 @@ while True:
 
 
 def test_workspace_symbol_roundtrip(tmp_path) -> None:
+    """initialize 后 workspace/symbol 能解析出符号名、kind 与位置。"""
     script = tmp_path / "fake_lsp.py"
     script.write_text(FAKE_SERVER, encoding="utf-8")
     client = LspClient(
@@ -125,6 +126,7 @@ def test_workspace_symbol_roundtrip(tmp_path) -> None:
 
 
 def test_definition_references_and_diagnostics(tmp_path) -> None:
+    """definition/references 返回 1-based 行列，诊断走拉取模式。"""
     script = tmp_path / "fake_lsp.py"
     script.write_text(FAKE_SERVER, encoding="utf-8")
     client = LspClient(
@@ -149,6 +151,7 @@ def test_definition_references_and_diagnostics(tmp_path) -> None:
 
 
 def test_diagnostics_falls_back_to_publish(tmp_path) -> None:
+    """服务器不支持拉取诊断时，回退到 didOpen 的 publishDiagnostics。"""
     script = tmp_path / "fake_lsp.py"
     script.write_text(FAKE_SERVER, encoding="utf-8")
     client = LspClient(
@@ -168,16 +171,19 @@ def test_diagnostics_falls_back_to_publish(tmp_path) -> None:
 
 
 def test_uri_helpers() -> None:
+    """路径与 file:// URI 的双向转换。"""
     assert path_to_uri("/home/u/app.py") == "file:///home/u/app.py"
     assert uri_to_path("file:///home/u/app.py") == "/home/u/app.py"
 
 
 def test_command_from_settings() -> None:
+    """配置字符串按空白拆成命令列表；空串得到空列表。"""
     assert command_from_settings("pylsp --check") == ["pylsp", "--check"]
     assert command_from_settings("") == []
 
 
 def test_code_intel_without_lsp_is_skipped_not_failed() -> None:
+    """未配置 LSP 时工具返回 skipped，而不是 ok=False 的硬失败。"""
     settings = Settings(
         _env_file=None, deepseek_api_key="x", wsl_workspace="/ws"
     )

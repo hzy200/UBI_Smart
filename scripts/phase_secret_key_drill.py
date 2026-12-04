@@ -20,11 +20,13 @@ from ubismart.control.credentials import (
 from ubismart.control.store import ControlStore
 from ubismart.control.write_guard import confirmed_writes
 
+# 演练用固定主密钥（非生产密钥），仅用于临时 SQLite 上的加解密验证。
 OLD = b"a" * 32
 NEW = b"b" * 32
 
 
 def main() -> int:
+    """跑完密钥轮换与备份隔离检查；任一断言失败抛 AssertionError，成功返回 0。"""
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw)
         url = f"sqlite:///{root / 'control.db'}"

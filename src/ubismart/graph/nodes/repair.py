@@ -23,6 +23,13 @@ from ubismart.graph.state import AgentState
 
 
 def repair(state: AgentState) -> dict[str, Any]:
+    """进入一轮修复：递增 retry、重置工具预算，并保持 dirty。
+
+    读 `retry`；写 `retry+1`、`tool_rounds=0`、`budget_exhausted=False`、
+    `dirty=True`。**刻意不清 `verification` / `review`**：act 需要它们知道
+    到底哪里不合格。清空旧结论是 planner/advance 的职责。
+    路由在 verify 失败或 review 阻断且仍有预算时进入本节点。
+    """
     return {
         "retry": state.get("retry", 0) + 1,
         "tool_rounds": 0,

@@ -35,25 +35,34 @@ _SOURCES = [
 
 
 class _FakeStructured:
+    """模拟 `with_structured_output` 返回体，`ainvoke` 直接吐预置结果。"""
+
     def __init__(self, result: Any) -> None:
+        """保存 ainvoke 要返回的预置结果。"""
         self.result = result
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """直接返回预置结果，忽略输入。"""
         return self.result
 
 
 class _FakeLLM:
+    """按请求的 schema 名分别返回创新点集与 novelty 复核集。"""
+
     def __init__(self, innovation: InnovationSet, reviews: NoveltyReviewSet):
+        """保存创新点集与 novelty 复核集。"""
         self.innovation = innovation
         self.reviews = reviews
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+        """按 schema 名返回对应预置结果的 structured 桩。"""
         if schema.__name__ == "InnovationSet":
             return _FakeStructured(self.innovation)
         return _FakeStructured(self.reviews)
 
 
 def _candidate(title: str, path: str, anchor: str) -> InnovationCandidate:
+    """构造一份带单条证据的创新候选样例。"""
     return InnovationCandidate(
         title=title,
         gap="后段证据不足",
@@ -73,6 +82,7 @@ def _candidate(title: str, path: str, anchor: str) -> InnovationCandidate:
 
 
 def test_extract_innovations_keeps_only_evidence_backed_candidates() -> None:
+    """没有可归属证据的候选被剔除，并记入 issues；保留项带证据与复核结论。"""
     llm = _FakeLLM(
         InnovationSet(
             candidates=[
@@ -105,6 +115,7 @@ def test_extract_innovations_keeps_only_evidence_backed_candidates() -> None:
 
 
 def test_extract_innovations_resolves_basename_evidence_path() -> None:
+    """候选只给文件名时，能按 basename 归一到矩阵里的完整路径。"""
     llm = _FakeLLM(
         InnovationSet(candidates=[_candidate("相对路径", "a.pdf", "page=3")]),
         NoveltyReviewSet(
@@ -123,6 +134,7 @@ def test_extract_innovations_resolves_basename_evidence_path() -> None:
 
 
 def test_extract_innovations_requires_matrix_and_sources() -> None:
+    """缺少矩阵或证据源时不调用模型，返回空候选并说明原因。"""
     result = asyncio.run(
         extract_innovations(_FakeLLM(InnovationSet(), NoveltyReviewSet()), [], [])
     )

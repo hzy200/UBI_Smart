@@ -20,10 +20,17 @@ from ubismart.control.schema import (
 
 
 class NotificationsMixin:
-    """`ControlStore` 的站内通知与 Web Push 订阅。"""
+    """`ControlStore` 的站内通知与 Web Push 订阅。
+
+    `tenant` 字段实际存的是用户名（与会话/用量作用域一致）。通知按
+    `(tenant, dedupe_key)` 去重；Push 订阅按 `(tenant, endpoint_hash)` 去重，
+    endpoint 只存哈希做唯一键、原文另存一列用于投递。保留期清理必须人工
+    确认，本层不自动裁剪。
+    """
 
     @staticmethod
     def _notification_row(row: ControlNotification) -> dict[str, Any]:
+        """把通知行投影成前端可消费的 dict（与持久层字段解耦）。"""
         return {
             "id": row.id,
             "kind": row.kind,
@@ -47,7 +54,13 @@ class NotificationsMixin:
         dedupe_key: str = "",
         created_at: str = "",
     ) -> dict[str, Any] | None:
-        """写入一条站内通知；同一 dedupe_key 只保留第一次。"""
+        """写入一条站内通知；同一 dedupe_key 只保留第一次。
+
+        幂等：若 `(tenant, dedupe_key)` 已存在，直接返回既有行而不插入；
+        无 `dedupe_key` 时每次调用都新建。缺 tenant 或 title 返回 None。
+        事务：单事务内“查重 + 插入”，`session.flush()` 后返回带 id 的行。
+        不在此处裁剪历史通知——保留期清理需人工确认。
+        """
         scope = str(tenant or "")
         title = str(title or "").strip()[:160]
         if not scope or not title:
@@ -84,6 +97,11 @@ class NotificationsMixin:
     def list_notifications(
         self, tenant: str, *, limit: int = 100
     ) -> dict[str, Any]:
+        """列出最近通知并统计未读数。
+
+        `limit` 夹到 1..200；返回 `{"notifications", "unread", "enabled"}`。
+        只读查询，不开写事务。`enabled` 恒为 True（通知能力始终可用）。
+        """
         scope = str(tenant or "")
         if not scope:
             return {"notifications": [], "unread": 0, "enabled": True}
@@ -121,6 +139,11 @@ class NotificationsMixin:
         ids: list[str] | None = None,
         all_: bool = False,
     ) -> int:
+        """把指定 id（或全部）未读通知标为已读，返回实际更新行数。
+
+        `all_=True` 标记该租户全部未读；否则只更新 `ids`（最多 500 个）。
+        条件里带 `read=False`，重复标记不会重复计数。单事务 UPDATE。
+        """
         scope = str(tenant or "")
         if not scope:
             return 0
@@ -139,6 +162,11 @@ class NotificationsMixin:
             )
 
     def clear_notifications(self, tenant: str) -> int:
+        """物理删除该租户的全部通知，返回删除行数。
+
+        与“保留期清理需人工确认”的策略**不冲突**：这是用户主动清空自己
+        通知列表的显式操作，不是自动化裁剪路径。单事务 DELETE。
+        """
         scope = str(tenant or "")
         if not scope:
             return 0
@@ -154,6 +182,7 @@ class NotificationsMixin:
 
     @staticmethod
     def _push_row(row: ControlPushSubscription) -> dict[str, Any]:
+        """把 Push 订阅行投影成 dict；供内部返回，不直接出站给前端。"""
         return {
             "id": row.id,
             "tenant": row.tenant,
@@ -174,6 +203,12 @@ class NotificationsMixin:
         auth: str,
         user_agent: str = "",
     ) -> dict[str, Any] | None:
+        """新增或更新一条 Web Push 订阅（按 endpoint 去重）。
+
+        endpoint 原文做 SHA-256 得到 `endpoint_hash` 作为唯一键；已存在则覆盖
+        `p256dh/auth/user_agent` 并刷新 `updated_at`。缺 tenant 或 endpoint
+        返回 None。单事务内“查后写”。
+        """
         scope = str(tenant or "")
         target = str(endpoint or "").strip()
         if not scope or not target:
@@ -210,6 +245,7 @@ class NotificationsMixin:
     def list_push_subscriptions(
         self, tenant: str
     ) -> list[dict[str, Any]]:
+        """列出该租户全部 Push 订阅，按 `updated_at` 倒序；只读查询。"""
         scope = str(tenant or "")
         if not scope:
             return []
@@ -228,6 +264,11 @@ class NotificationsMixin:
         endpoint: str = "",
         endpoint_hash: str = "",
     ) -> bool:
+        """取消一条 Push 订阅，返回是否真的删到行。
+
+        可用原文 `endpoint`（内部折算哈希）或直接给 `endpoint_hash`；两者都
+        缺则返回 False。单事务 DELETE，`rowcount` 反映是否命中。
+        """
         scope = str(tenant or "")
         target = str(endpoint or "").strip()
         digest = str(endpoint_hash or "").strip()

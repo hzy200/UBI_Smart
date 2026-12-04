@@ -32,6 +32,7 @@ pytestmark = [
 
 
 def _setup(tmp_path: Path):
+    """装配一套 AppContainer 执行环境：工作区只读、build/ 可写、cmd 为唯一工具链。"""
     ws = tmp_path / "project"
     ws.mkdir()
     build = ws / "build"
@@ -75,6 +76,7 @@ def _setup(tmp_path: Path):
 
 
 def _frame(grant_id: str, payload: dict, op_id: str = "op-exec"):
+    """构造一个 host.exec 请求帧，附带工作区信息与授权 id。"""
     return make_request(
         "host.exec",
         op_id=op_id,
@@ -85,6 +87,7 @@ def _frame(grant_id: str, payload: dict, op_id: str = "op-exec"):
 
 
 def test_appcontainer_exec_echo_and_output_root(tmp_path: Path) -> None:
+    """已注册命令能执行并回传输出；把产物写进 output_root（build/）被允许。"""
     ops, grant, ws, build, runner = _setup(tmp_path)
     try:
         result = asyncio.run(
@@ -121,6 +124,7 @@ def test_appcontainer_exec_echo_and_output_root(tmp_path: Path) -> None:
 
 
 def test_workspace_root_is_read_only_for_exec(tmp_path: Path) -> None:
+    """exec 不能往工作区根写文件：命令非零退出且文件不落地。"""
     ops, grant, ws, _build, runner = _setup(tmp_path)
     try:
         result = asyncio.run(
@@ -141,6 +145,7 @@ def test_workspace_root_is_read_only_for_exec(tmp_path: Path) -> None:
 
 
 def test_timeout_kills_child(tmp_path: Path) -> None:
+    """超时的长命令被终止，结果标记 timed_out。"""
     ops, grant, _ws, _build, runner = _setup(tmp_path)
     try:
         result = asyncio.run(
@@ -165,6 +170,7 @@ def test_timeout_kills_child(tmp_path: Path) -> None:
 
 
 def test_unregistered_command_and_missing_runner_denied(tmp_path: Path) -> None:
+    """未注册的可执行文件被拒（TOOLCHAIN_UNAVAILABLE）；无 runner 时返回 EXEC_UNAVAILABLE。"""
     ops, grant, ws, _build, runner = _setup(tmp_path)
     try:
         with pytest.raises(BrokerOpError) as exc:

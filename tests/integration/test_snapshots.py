@@ -26,6 +26,7 @@ pytestmark = pytest.mark.wsl
 
 @pytest.fixture
 def workspace(require_wsl: WslSandbox) -> str:
+    """在沙箱内建一个临时工作区，用例结束后删除。"""
     root = f"{resolve_workspace(require_wsl.settings, require_wsl)}-snap-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {shlex.quote(root)}")
     yield root
@@ -34,6 +35,7 @@ def workspace(require_wsl: WslSandbox) -> str:
 
 @pytest.fixture
 def ctx(require_wsl, workspace, settings):
+    """组装沙箱、SandboxFs、SnapshotStore 与文件工具供快照用例共用。"""
     scoped = settings.model_copy(update={"wsl_workspace": workspace})
     fs = SandboxFs(require_wsl, workspace)
     store = SnapshotStore(require_wsl, fs, workspace)
@@ -42,6 +44,7 @@ def ctx(require_wsl, workspace, settings):
 
 
 def _call(ctx, tool_name: str, **args):
+    """调用指定文件工具并解包文本与 FileArtifact。"""
     from ubismart.tools.artifacts import FileArtifact, unpack
 
     text, artifact = unpack(ctx["tools"][tool_name].invoke(args))
@@ -50,12 +53,14 @@ def _call(ctx, tool_name: str, **args):
 
 
 def _content(sandbox, ws, name) -> str:
+    """读取工作区里某个文件的当前内容。"""
     return sandbox.run(f"cat -- {shlex.quote(f'{ws}/{name}')}").stdout
 
 
 # ---------------- 保存与查询 ----------------
 
 def test_save_writes_backup_under_agent_dir(ctx) -> None:
+    """save 把原文写到 .agent/backups/<快照id>/ 下。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1\n", reason="建")
     sid = ctx["store"].save(f"{ctx['ws']}/a.py", "v1\n")
 
@@ -66,6 +71,7 @@ def test_save_writes_backup_under_agent_dir(ctx) -> None:
 
 
 def test_list_returns_newest_first(ctx) -> None:
+    """列表按时间倒序；新建也会留一份「当时不存在」的底。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1", reason="建")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v1", new_string="v2", reason="改1")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v2", new_string="v3", reason="改2")
@@ -79,6 +85,7 @@ def test_list_returns_newest_first(ctx) -> None:
 
 
 def test_latest_for_picks_most_recent(ctx) -> None:
+    """latest_for 返回该文件最近的一次快照。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1", reason="建")
     _, first = _call(
         ctx, EDIT_TOOL_NAME, path="a.py", old_string="v1", new_string="v2", reason="改"
@@ -94,17 +101,20 @@ def test_latest_for_picks_most_recent(ctx) -> None:
 
 
 def test_latest_for_unknown_file(ctx) -> None:
+    """对没有留底的文件，latest_for 返回 None。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1", reason="建")
     assert ctx["store"].latest_for(f"{ctx['ws']}/nope.py") is None
 
 
 def test_list_is_empty_on_fresh_workspace(ctx) -> None:
+    """全新工作区没有任何快照。"""
     assert ctx["store"].list() == []
 
 
 # ---------------- 回滚 ----------------
 
 def test_restore_brings_back_previous_content(ctx) -> None:
+    """恢复把文件内容还原到快照时的原文，并给出差异。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1\n", reason="建")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v1", new_string="v2", reason="改")
     assert _content(ctx["sandbox"], ctx["ws"], "a.py") == "v2\n"
@@ -134,6 +144,7 @@ def test_restore_is_itself_undoable(ctx) -> None:
 
 
 def test_restore_when_already_matching_is_noop(ctx) -> None:
+    """内容已与快照一致时不产生多余的撤销快照。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1\n", reason="建")
     sid = ctx["store"].save(f"{ctx['ws']}/a.py", "v1\n")
     entry = ctx["store"].find(sid)
@@ -148,6 +159,7 @@ def test_restore_when_already_matching_is_noop(ctx) -> None:
 
 
 def test_restore_across_multiple_edits(ctx) -> None:
+    """多次改动后仍能回滚到第一次改动前的版本。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1\n", reason="建")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v1", new_string="v2", reason="改1")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v2", new_string="v3", reason="改2")
@@ -161,6 +173,7 @@ def test_restore_across_multiple_edits(ctx) -> None:
 
 
 def test_snapshots_are_per_file(ctx) -> None:
+    """快照按文件区分，回滚 a.py 不影响 b.py。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="a1", reason="建 a")
     _call(ctx, WRITE_TOOL_NAME, path="b.py", content="b1", reason="建 b")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="a1", new_string="a2", reason="改 a")
@@ -188,6 +201,7 @@ def test_newly_created_file_has_a_snapshot(ctx) -> None:
 # ---------------- file_restore 工具 ----------------
 
 def test_restore_tool_by_path(ctx) -> None:
+    """file_restore 按路径回滚，产物记录增删行与动作。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1\n", reason="建")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v1", new_string="v2", reason="改")
 
@@ -199,6 +213,7 @@ def test_restore_tool_by_path(ctx) -> None:
 
 
 def test_restore_tool_with_no_args_undoes_last_change(ctx) -> None:
+    """file_restore 不带参数时撤销最近一次改动。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1\n", reason="建")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v1", new_string="v2", reason="改")
 
@@ -208,6 +223,7 @@ def test_restore_tool_with_no_args_undoes_last_change(ctx) -> None:
 
 
 def test_restore_tool_by_snapshot_id(ctx) -> None:
+    """file_restore 按快照 id 回滚到指定版本。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1\n", reason="建")
     _, edit = _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v1", new_string="v2", reason="改")
     _call(ctx, EDIT_TOOL_NAME, path="a.py", old_string="v2", new_string="v3", reason="再改")
@@ -241,6 +257,7 @@ def test_deleting_rollback_can_be_undone(ctx) -> None:
 
 
 def test_restore_tool_reports_unknown_snapshot(ctx) -> None:
+    """file_restore 对不存在的快照 id 返回失败。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1", reason="建")
     text, artifact = _call(ctx, RESTORE_TOOL_NAME, snapshot_id="20200101T000000-abcdef", reason="x")
     assert artifact.ok is False
@@ -248,6 +265,7 @@ def test_restore_tool_reports_unknown_snapshot(ctx) -> None:
 
 
 def test_restore_tool_reports_missing_backup(ctx) -> None:
+    """file_restore 对没有留底的文件返回失败。"""
     _call(ctx, WRITE_TOOL_NAME, path="a.py", content="v1", reason="建")
     text, artifact = _call(ctx, RESTORE_TOOL_NAME, path="never.py", reason="x")
     assert artifact.ok is False
@@ -255,11 +273,13 @@ def test_restore_tool_reports_missing_backup(ctx) -> None:
 
 
 def test_restore_tool_without_any_snapshots(ctx) -> None:
+    """完全没有任何快照时 file_restore 返回失败。"""
     text, artifact = _call(ctx, RESTORE_TOOL_NAME, reason="撤销")
     assert artifact.ok is False
     assert "还没有任何快照" in text
 
 
 def test_restore_tool_rejects_path_escape(ctx) -> None:
+    """file_restore 的越界路径被路径守卫拒绝。"""
     _, artifact = _call(ctx, RESTORE_TOOL_NAME, path="/etc/passwd", reason="越界")
     assert artifact.rejected is True

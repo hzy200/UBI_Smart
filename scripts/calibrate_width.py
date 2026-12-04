@@ -35,6 +35,7 @@ from ubismart.agents.width_prior import (
 
 
 def _load_eval_tasks(path: str) -> dict[str, dict[str, Any]]:
+    """把一份评测 JSON 的 ``tasks`` 数组按 id 索引；结构不符时返回空字典。"""
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     tasks = payload.get("tasks") if isinstance(payload, dict) else None
     if not isinstance(tasks, list):
@@ -53,6 +54,10 @@ def _load_eval_tasks(path: str) -> dict[str, dict[str, Any]]:
 def _pairs_from_evals(
     direct_path: str, orchestrated_path: str
 ) -> list[dict[str, Any]]:
+    """按任务 id 取两臂交集，整理成成对样本（墙钟、token、是否通过）。
+
+    只比较两臂都跑过的任务，避免把不同任务的成功率混在一起。
+    """
     direct = _load_eval_tasks(direct_path)
     orch = _load_eval_tasks(orchestrated_path)
     pairs: list[dict[str, Any]] = []
@@ -80,6 +85,10 @@ def _pairs_from_evals(
 
 
 def _pairs_from_samples(path: str) -> dict[str, list[dict[str, Any]]]:
+    """读取已成对的 JSONL 样本，按 ``bucket``（仓库规模桶）分组。
+
+    跳过空行、非法 JSON 与缺 bucket 的行；这些行不应污染校准。
+    """
     grouped: dict[str, list[dict[str, Any]]] = {}
     for line in Path(path).read_text(encoding="utf-8").splitlines():
         text = line.strip()
@@ -99,6 +108,7 @@ def _pairs_from_samples(path: str) -> dict[str, list[dict[str, Any]]]:
 
 
 def _print_result(bucket: str, result: dict[str, Any]) -> None:
+    """打印单个桶的校准结论（样本数、耗时/token 比、成功率变化、阈值）。"""
     print(
         f"[{bucket}] samples={result['samples']} "
         f"wall_ratio={result['wall_ratio']} "
@@ -115,6 +125,10 @@ def _merge_and_write(
     *,
     dry_run: bool,
 ) -> bool:
+    """合并已有先验与新校准结果并写回；``dry_run`` 只打印不落盘。
+
+    返回是否成功（写失败返回 False，由 ``main`` 转成非零退出码）。
+    """
     existing = load_prior(out) if Path(out).exists() else None
     thresholds = dict(existing.thresholds) if existing else {}
     samples = dict(existing.samples) if existing else {}
@@ -133,6 +147,11 @@ def _merge_and_write(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：从成对样本或两臂评测校准编排宽度先验。
+
+    样本不足或效果不显著时保持规则默认、不写文件；``--out`` 写入失败返回 1，
+    写成功或仅打印返回 0。
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--direct", help="direct 臂的评测 JSON")
     parser.add_argument("--orchestrated", help="orchestrated 臂的评测 JSON")

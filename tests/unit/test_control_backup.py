@@ -23,10 +23,12 @@ pytestmark = pytest.mark.regression
 
 
 def _url(tmp_path: Path) -> str:
+    """返回指向临时目录控制库的 SQLite URL。"""
     return f"sqlite:///{tmp_path / 'control.db'}"
 
 
 def test_sqlite_backup_and_restore(tmp_path) -> None:
+    """SQLite 备份产出文件；改动数据库后恢复能还原到备份时的会话内容。"""
     url = _url(tmp_path)
     store = ControlStore(url)
     store.save_sessions(
@@ -55,6 +57,7 @@ def test_sqlite_backup_and_restore(tmp_path) -> None:
 
 
 def test_restore_missing_backup_fails(tmp_path) -> None:
+    """备份文件不存在时恢复抛 RuntimeError，提示信息含「不存在」。"""
     url = _url(tmp_path)
     ControlStore(url).close()
     try:
@@ -66,6 +69,7 @@ def test_restore_missing_backup_fails(tmp_path) -> None:
 
 
 def test_default_backup_dir_prefers_env(tmp_path, monkeypatch) -> None:
+    """默认备份目录优先读环境变量；未设时回落到 cwd/backups。"""
     monkeypatch.setenv("AGENT_CONTROL_BACKUP_DIR", str(tmp_path / "bk"))
     assert default_backup_dir() == tmp_path / "bk"
 
@@ -75,6 +79,7 @@ def test_default_backup_dir_prefers_env(tmp_path, monkeypatch) -> None:
 
 
 def test_prune_keeps_newest_and_ignores_nonpositive_keep(tmp_path) -> None:
+    """只保留最新 keep 份（按 mtime）；keep<=0 时不删除任何文件。"""
     for index in range(3):
         path = tmp_path / f"control-{index}.db"
         path.write_text(str(index), encoding="utf-8")
@@ -91,11 +96,13 @@ def test_prune_keeps_newest_and_ignores_nonpositive_keep(tmp_path) -> None:
 
 
 def test_sqlite_backup_missing_source_fails(tmp_path) -> None:
+    """源数据库文件缺失时备份报「不存在」，不产出空备份。"""
     with pytest.raises(RuntimeError, match="不存在"):
         backup(f"sqlite:///{tmp_path / 'missing.db'}", tmp_path)
 
 
 def test_unsupported_backend_fails(tmp_path) -> None:
+    """非 sqlite/mysql 的后端在备份与恢复两侧都明确报「不支持」。"""
     with pytest.raises(RuntimeError, match="不支持"):
         backup("postgresql://u@h/db", tmp_path)
 
@@ -111,9 +118,11 @@ def test_unsupported_backend_fails(tmp_path) -> None:
 
 
 def test_mysql_dump_passes_password_via_env(tmp_path, monkeypatch) -> None:
+    """MySQL 导出把密码经 MYSQL_PWD 环境变量传入，不出现在命令行参数里。"""
     calls: dict[str, object] = {}
 
     def fake_run(command, **kwargs):
+        """捕获命令与环境变量，模拟导出成功。"""
         calls["command"] = command
         calls["env"] = kwargs["env"]
         kwargs["stdout"].write(b"SQL")
@@ -143,9 +152,11 @@ def test_mysql_dump_passes_password_via_env(tmp_path, monkeypatch) -> None:
 def test_mysql_dump_failure_removes_partial_file(
     tmp_path, monkeypatch
 ) -> None:
+    """导出失败时报错并删除写了一半的文件，避免留下损坏的备份。"""
     seen: list[Path] = []
 
     def fake_run(command, **kwargs):
+        """模拟导出失败并记录半成品文件路径。"""
         seen.append(Path(kwargs["stdout"].name))
         return SimpleNamespace(returncode=2, stderr=b"denied")
 
@@ -160,6 +171,7 @@ def test_mysql_dump_failure_removes_partial_file(
 
 
 def test_mysql_requires_client_and_database(tmp_path, monkeypatch) -> None:
+    """缺 mysqldump 客户端或缺数据库名时直接报错，不生硬拼命令。"""
     monkeypatch.setattr(backup_module.shutil, "which", lambda name: None)
     with pytest.raises(RuntimeError, match="mysqldump"):
         backup("mysql+pymysql://u:p@h/app", tmp_path)
@@ -174,11 +186,13 @@ def test_mysql_requires_client_and_database(tmp_path, monkeypatch) -> None:
 def test_mysql_restore_success_and_missing_client(
     tmp_path, monkeypatch
 ) -> None:
+    """恢复把 dump 内容经 stdin 灌入；缺 mysql 客户端时报错。"""
     source = tmp_path / "dump.sql"
     source.write_text("SQL", encoding="utf-8")
     calls: dict[str, object] = {}
 
     def fake_run(command, **kwargs):
+        """捕获恢复命令、输入数据与环境变量。"""
         calls["command"] = command
         calls["data"] = kwargs["stdin"].read()
         calls["env"] = kwargs["env"]
@@ -201,6 +215,7 @@ def test_mysql_restore_success_and_missing_client(
 
 
 def test_mysql_restore_requires_database(tmp_path, monkeypatch) -> None:
+    """恢复目标 URL 缺数据库名时报「数据库名」错误。"""
     source = tmp_path / "dump.sql"
     source.write_text("SQL", encoding="utf-8")
     monkeypatch.setattr(
@@ -211,6 +226,7 @@ def test_mysql_restore_requires_database(tmp_path, monkeypatch) -> None:
 
 
 def test_mysqldump_requires_database(monkeypatch, tmp_path) -> None:
+    """导出目标 URL 缺数据库名时同样拒绝执行。"""
     monkeypatch.setattr(
         backup_module.shutil, "which", lambda name: f"/usr/bin/{name}"
     )
@@ -222,6 +238,7 @@ def test_mysqldump_requires_database(monkeypatch, tmp_path) -> None:
 
 
 def test_mysql_restore_failure_raises(tmp_path, monkeypatch) -> None:
+    """mysql 客户端返回非 0 时抛「mysql 恢复失败」并带上 stderr。"""
     source = tmp_path / "dump.sql"
     source.write_text("SQL", encoding="utf-8")
     monkeypatch.setattr(
@@ -243,11 +260,13 @@ def test_mysql_restore_failure_raises(tmp_path, monkeypatch) -> None:
 def test_restore_mysql_flow_with_current_backup(
     tmp_path, monkeypatch
 ) -> None:
+    """backup_current=True 时先备份当前库再恢复；两次恢复都消费同一 dump。"""
     source = tmp_path / "dump.sql"
     source.write_text("SQL", encoding="utf-8")
     restored: list[bytes] = []
 
     def fake_run(command, **kwargs):
+        """按 stdout/stdin 模拟导出或恢复并记录恢复数据。"""
         if kwargs.get("stdout") is not None:
             kwargs["stdout"].write(b"current")
         if kwargs.get("stdin") is not None:
@@ -278,6 +297,7 @@ def test_restore_mysql_flow_with_current_backup(
 
 
 def test_restore_backs_up_current_database(tmp_path) -> None:
+    """SQLite 恢复在覆盖前会先给当前库生成一份 control-*.db 备份。"""
     url = _url(tmp_path)
     ControlStore(url).close()
     source = backup(url, tmp_path / "backups")

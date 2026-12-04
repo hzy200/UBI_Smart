@@ -1,4 +1,4 @@
-<!-- owner: 项目作者 · last_reviewed: 2026-10-22 · review_cadence: 命令或边界变动时 -->
+<!-- owner: 项目作者 · last_reviewed: 2026-12-01 · review_cadence: 命令或边界变动时 -->
 <!-- 用 HTML 注释而不是 front-matter：本文件会被注入 LLM 上下文，元数据要尽量不占 token -->
 
 # AGENTS.md
@@ -24,7 +24,7 @@ conda activate agent                 # Python 3.11；不要用 uv run / uvx 建�
 | 做什么 | 命令 |
 |---|---|
 | lint | `ruff check src tests` |
-| 快反馈测试（单元+TUI+Web，无 WSL/无 Key） | `pytest -m "not wsl and not llm"` |
+| 快反馈测试（单元+TUI+Web，无 WSL/无 Key） | `pytest -m "not wsl and not wsl_env and not llm"` |
 | 全量测试（**含真实 WSL**） | `pytest -m "not llm"` |
 | 只跑沙箱层 | `pytest -m wsl` |
 | 冒烟 / 回归 / 增量 | `make smoke` · `make regression` · `python scripts/select_tests.py --exec` |
@@ -33,10 +33,12 @@ conda activate agent                 # Python 3.11；不要用 uv run / uvx 建�
 | 系统级 E2E（A2/A3/A4 全链路，需专用发行版与密钥） | `make system-e2e` |
 | 执行后端契约 | `pytest -m execution -q` |
 | MySQL 控制面契约（独立 test 库） | `AGENT_TEST_MYSQL_URL=... pytest -m mysql` |
-| 覆盖率（与 CI 同口径） | `pytest -m "not wsl and not llm" --cov --cov-report=term-missing --cov-report=json:coverage.json` |
+| 覆盖率（与 CI 同口径） | `pytest -m "not wsl and not wsl_env and not llm" --cov --cov-report=term-missing --cov-report=json:coverage.json` |
 | 承重模块覆盖率棘轮 | `python scripts/check_module_coverage.py --json coverage.json`（`--update` 只升不降） |
 | 生成指标快照 | `python scripts/snapshot_metrics.py --coverage coverage.json --collect --write` |
+| 分析 long 评测 trace | `python scripts/analyze_long_trace.py tests/eval/baseline_long.json` |
 | 安全 lint 存量预算（棘轮） | `python scripts/check_lint_budget.py`（修完后加 `--update` 下调） |
+| 宽泛异常捕获预算（棘轮） | `python scripts/check_broad_except_budget.py`（修完后加 `--update` 下调） |
 | 沙箱层覆盖率门槛（需 WSL） | `python scripts/check_layer_coverage.py --json coverage.json` |
 | Phase D 故障演练 | `python scripts/phase_d_smoke.py` |
 | Phase F 迁移/回滚演练 | `python scripts/phase_f_drill.py` |
@@ -47,7 +49,7 @@ conda activate agent                 # Python 3.11；不要用 uv run / uvx 建�
 | 前端构建 / 类型检查 | `python scripts/build_frontend.py` |
 | 生成前端发布包 | `python scripts/build_frontend_release.py --out dist/frontend` |
 | 校验发布包 | `python scripts/check_frontend_release.py --dir dist/frontend/<version>` |
-| 提交前一把梭 | `make check`（= lint + 快反馈） |
+| 提交前一把梭 | `make check`（= lint + typecheck + version + 快反馈） |
 | 环境自检（不需要 API Key） | `agent doctor` |
 | 重生成 L0 契约 | `python scripts/gen_contracts.py` |
 | 文档一致性检查 | `python scripts/check_docs.py` |
@@ -56,8 +58,8 @@ conda activate agent                 # Python 3.11；不要用 uv run / uvx 建�
 
 三条硬规矩：
 
-1. **永远带 `-m`**。裸 `pytest` 会把 3 条 `llm` 标记用例也跑掉，
-   真的调用模型、真的计费。它们本意是"需要时手动跑"。
+1. **永远带 `-m`**。裸 `pytest` 会把 `llm` 标记用例（4 个文件 / 7 个用例）
+   也跑掉，真的调用模型、真的计费。它们本意是"需要时手动跑"。
 2. **改了 `events.py` / `config.py` / `approve.py` / `audit/models.py`
    必须重跑 `gen_contracts.py`**，否则 CI 的契约漂移检查会红。
 3. 集成测试慢是 `wsl.exe` 进程启动开销，`pyproject.toml` 的 `addopts`
@@ -94,7 +96,12 @@ src/ubismart/
   llm/              DeepSeek 客户端 · 提示词 · 上下文裁剪 · provider 路由
   memory/           checkpoint · 会话索引 · 长期记忆
   knowledge/        架构索引/简报/影响分析（RFC-0009，默认关闭）
+  codeintel/        LSP 客户端 / Python 索引 / 符号检索
+  host_broker/      A2L 宿主侧 broker：acceptor / attestation / consent / availability / lifecycle
+  security/         网络出站与读取策略：netguard / read_policy
   library/          每用户跨工作区资料库：解析/切块/catalog/词法检索（RFC-0010）
+  skills/           技能包消费端：索引注入 + skill_read（RFC-0012；默认关闭）
+  control/skills.py 技能包控制面：上传/四眼审批/激活/软删（RFC-0012 P1，已落地）
   audit/            JSONL 审计 ★
   cli/ tui/ web/ desktop/  四种前端
 ```
@@ -130,7 +137,7 @@ runtime -> execution -> sandbox；tools -> sandbox
 A3 已不再依赖 `web/` 或 `control.agent_client`：`servers/agent_server.py` 使用
 `agent_protocol`、`protocol.event_transport` 与 `workspace.browse`。
 
-按子目录分层注入的模块级指令：`src/ubismart/{graph,orchestrator,sandbox,tools}/AGENTS.md`。
+按子目录分层注入的模块级指令：`src/ubismart/{agents,audit,graph,llm,memory,orchestrator,sandbox,security,tools}/AGENTS.md`。
 
 ## 3. 禁区清单
 
@@ -238,9 +245,10 @@ A3 已不再依赖 `web/` 或 `control.agent_client`：`servers/agent_server.py`
 | 改某个子系统 | 该目录下的 `AGENTS.md`，再看 `docs/ARCHITECTURE.md` |
 | 改前端 / 桌面 GUI | `docs/FRONTEND.md` |
 | 改 A2L / host 工作区 | `docs/HOST_BROKER.md` + `docs/THREAT_MODEL.md` |
-| 改长文档/多文档阅读 | `docs/archive/plans/DOCUMENT_PIPELINE_PLAN.md` §12 + `docs/adr/0038-structured-document-matrix-and-attribution.md` |
+| 改长文档/多文档阅读 | `docs/adr/0038-structured-document-matrix-and-attribution.md`；`docs/archive/plans/DOCUMENT_PIPELINE_PLAN.md` §12 是 2026-10-30 历史快照，行号需复核 |
 | 提炼创新点 / novelty critic | `src/ubismart/knowledge/innovation.py` + `docs/adr/0040-innovation-extraction-and-novelty-critic.md` |
 | 改资料库 / 向量检索 | `docs/LIBRARY.md` + `docs/rfc/0010-per-user-library.md` |
+| 改技能包 / 管理员上传 | `docs/SKILLS.md` + `docs/rfc/0012-admin-managed-skill-packages.md` + `docs/adr/0043-admin-managed-skill-packages.md` |
 | 跑论文评测 | `tests/eval/README.md` 的“论文联合阅读标尺” |
 | 出问题了 | `docs/runbook.yaml` |
 | 验收某条需求 | `docs/acceptance/acceptance-criteria.yaml` |

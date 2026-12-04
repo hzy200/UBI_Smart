@@ -38,6 +38,7 @@ MULTI_PART_REQUEST = "有三个测试失败了：test_a、test_b、test_c。这�
 
 @pytest.fixture
 def settings() -> Settings:
+    """复用真实 `.env` 配置；缺 API Key 时跳过。"""
     resolved = get_settings()
     if not resolved.deepseek_api_key:
         pytest.skip("未配置 DEEPSEEK_API_KEY")
@@ -45,6 +46,7 @@ def settings() -> Settings:
 
 
 def test_planner_structured_output_returns_steps(settings: Settings) -> None:
+    """真实 provider 上 planner 的结构化输出必须返回至少一个步骤。"""
     llm = build_llm(settings, streaming=False)
     structured = with_json_output(llm, TaskPlan)
     prompt = PLANNER_PROMPT.format(
@@ -89,6 +91,7 @@ def test_planner_splits_a_multi_part_request(settings: Settings) -> None:
 
 
 def test_replan_structured_output_round_trips(settings: Settings) -> None:
+    """replan 的结构化输出能正常序列化：revise 为布尔、steps 为列表。"""
     llm = build_llm(settings, streaming=False)
     structured = with_json_output(llm, ReplanDecision)
     prompt = REPLAN_PROMPT.format(max_steps=3)

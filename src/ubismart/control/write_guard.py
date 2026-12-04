@@ -54,6 +54,13 @@ class WriteNotConfirmed(RuntimeError):
 
 @dataclass(frozen=True)
 class WriteConfirmation:
+    """一次人工动作的写入凭证；用于把每条 DML/DDL 追溯到人。
+
+    字段：`actor` 操作人、`action` 动作名、`source` 来源（http/cli/...）、
+    `tenant` 作用域、`action_id` 关联 id；`allowed_tables` 非空时把可写表
+    限制在白名单内（安全 token 回收这类系统任务只允许碰 token 表）。
+    """
+
     actor: str
     action: str
     source: str
@@ -62,6 +69,7 @@ class WriteConfirmation:
     allowed_tables: frozenset[str] = field(default_factory=frozenset)
 
     def allows(self, table: str) -> bool:
+        """表是否在本次确认的允许范围内；空集合表示不禁表。"""
         if not self.allowed_tables:
             return True
         return str(table or "").lower() in self.allowed_tables
@@ -76,6 +84,7 @@ _BYPASS: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 def guard_mode() -> str:
+    """读取 `AGENT_CONTROL_WRITE_GUARD`；非法值回退到最严格的 `enforce`。"""
     mode = os.environ.get(
         "AGENT_CONTROL_WRITE_GUARD", "enforce"
     ).strip().lower()
@@ -83,6 +92,7 @@ def guard_mode() -> str:
 
 
 def current_confirmation() -> WriteConfirmation | None:
+    """当前 contextvar 中的确认；后台任务通过它继承发起请求的确认。"""
     return _CONFIRMATION.get()
 
 
@@ -96,6 +106,10 @@ def confirmed_writes(
     action_id: str = "",
     allowed_tables: set[str] | frozenset[str] | None = None,
 ) -> Iterator[WriteConfirmation]:
+    """在 with 体内把写入关联到一次人工动作；退出时恢复上一层上下文。
+
+    `allowed_tables` 可把本次确认限制到指定表，越界写入会再次被守卫拦截。
+    """
     confirmation = WriteConfirmation(
         actor=str(actor or ""),
         action=str(action or ""),
@@ -134,6 +148,7 @@ def bypass_write_guard() -> Iterator[None]:
 
 
 def _first_keyword(statement: str) -> str:
+    """取 SQL 首个关键字（大写，去除结尾分号），用于无 compiled 时兜底判断。"""
     text = str(statement or "").lstrip()
     if not text:
         return ""
@@ -141,6 +156,7 @@ def _first_keyword(statement: str) -> str:
 
 
 def _is_write(statement: str, context: Any) -> bool:
+    """判断是否为写操作：优先用 SQLAlchemy 编译标记，回退到关键字匹配。"""
     compiled = getattr(context, "compiled", None)
     if compiled is not None:
         if getattr(compiled, "isinsert", False):
@@ -155,6 +171,7 @@ def _is_write(statement: str, context: Any) -> bool:
 
 
 def _table_of(statement: str, context: Any) -> str:
+    """尽力提取目标表名（小写）；提取失败返回空串，由白名单判定为越界。"""
     compiled = getattr(context, "compiled", None)
     target = getattr(compiled, "statement", None) if compiled else None
     name = getattr(target, "name", "")
@@ -172,6 +189,11 @@ def _before_cursor_execute(
     context: Any,
     executemany: bool,
 ) -> None:
+    """SQLAlchemy 钩子：在写语句真正执行前校验人工确认上下文。
+
+    `off` 不拦截、`audit` 只告警、`enforce`（默认）直接抛
+    `WriteNotConfirmed`。确认存在且表在允许集合内才放行。
+    """
     if _BYPASS.get() or not _is_write(statement, context):
         return
     confirmation = _CONFIRMATION.get()

@@ -21,14 +21,19 @@ def _emit_path(command: str) -> str:
 
 
 class _FakeSandbox:
+    """假沙箱：回应 `realpath -m` 与 mkdir 脚本回显，不真正执行 shell。"""
+
     def __init__(self, home: str = "/home/tester") -> None:
+        """保存 home 并初始化命令记录。"""
         self._home = home
         self.commands: list[str] = []
 
     def home(self) -> str:
+        """返回预置的家目录。"""
         return self._home
 
     def run(self, command, *, cwd=None, timeout=None, capture_limit=None):  # noqa: ANN001
+        """记录命令并回放 realpath/mkdir 脚本的预期输出。"""
         self.commands.append(command)
         # `SandboxFs` 构造时解析根目录、`mkdir` 结束时回显 REAL=，两者都要有输出。
         stdout = ""
@@ -47,6 +52,7 @@ class _FakeSandbox:
 
 
 def _settings(tmp_path) -> Settings:
+    """构造多用户模式且带各根目录的 Settings。"""
     return Settings(
         _env_file=None,
         web_auth_tokens='{"tok": "alice"}',
@@ -59,6 +65,7 @@ def _settings(tmp_path) -> Settings:
 
 
 def test_per_user_paths_are_isolated(tmp_path) -> None:
+    """每个用户的工作区/审计/checkpoint/记忆/资料库路径互相隔离且带前缀。"""
     manager = TenantManager(_settings(tmp_path), sandbox=_FakeSandbox())
 
     tenant = manager.for_user("alice")
@@ -100,6 +107,7 @@ def test_tenant_dirs_are_created_without_shell(tmp_path) -> None:
 
 
 def test_invalid_user_is_rejected(tmp_path) -> None:
+    """用户名含路径分隔、为空或超长时拒绝，防止借用户名穿越目录。"""
     manager = TenantManager(_settings(tmp_path), sandbox=_FakeSandbox())
 
     for name in ("../escape", "a/b", "", "x" * 65):
@@ -108,6 +116,7 @@ def test_invalid_user_is_rejected(tmp_path) -> None:
 
 
 def test_local_mode_keeps_existing_paths(tmp_path) -> None:
+    """单用户本地模式不改写配置、不重命名 thread，保持既有路径。"""
     settings = Settings(
         _env_file=None,
         wsl_workspace="/tmp/ws",
@@ -123,6 +132,7 @@ def test_local_mode_keeps_existing_paths(tmp_path) -> None:
 
 
 def test_local_mode_still_accepts_any_absolute_path(tmp_path) -> None:
+    """本地模式没有租户边界，任意绝对路径都应原样接受。"""
     settings = Settings(
         _env_file=None,
         wsl_workspace="/tmp/ws",
@@ -134,6 +144,7 @@ def test_local_mode_still_accepts_any_absolute_path(tmp_path) -> None:
 
 
 def test_multi_user_request_is_scoped_to_own_workspace(tmp_path) -> None:
+    """多用户模式：空请求落到本人工作区，本人子目录放行。"""
     manager = TenantManager(_settings(tmp_path), sandbox=_FakeSandbox())
 
     assert manager.resolve_workspace("alice", "") == "/srv/workspaces/alice"

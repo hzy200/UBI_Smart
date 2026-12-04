@@ -89,14 +89,26 @@ window.addEventListener('pywebviewready', refresh);
 
 @dataclass
 class _State:
+    """向导结果的暂存位；保存成功后由 `finish` 写入。"""
+
     result: LauncherConfig | None = None
 
 
 class SetupApi:
+    """首次启动向导暴露给内嵌页面的 `js_api`。"""
+
     def __init__(self) -> None:
+        """初始化空的向导状态。"""
         self.state = _State()
 
     def detect(self) -> dict:
+        """探测发行版、默认工作区与可用的 WSL Python。
+
+        Returns:
+            页面 `refresh()` 直接消费的 dict：发行版列表、默认工作区、候选
+            解释器与依赖检查结果、配置文件路径。探测失败只会体现在
+            `python_message` 中，不抛异常。
+        """
         distros = list_distros()
         distro = distros[0] if distros else ""
         workspace = ""
@@ -136,6 +148,7 @@ class SetupApi:
         }
 
     def pick_folder(self) -> str:
+        """弹出原生文件夹选择器，返回转换后的 WSL 路径（取消返回空串）。"""
         try:
             import webview
 
@@ -148,6 +161,16 @@ class SetupApi:
         return ""
 
     def finish(self, payload: dict) -> dict:
+        """校验页面提交的配置，通过后暂存并关闭向导窗口。
+
+        Args:
+            payload: `distro`/`workspace`/`python`/`allow_write` 的 dict 或
+                JSON 字符串。
+
+        Returns:
+            `{"ok": True}` 或 `{"ok": False, "errors": [...]}`；出错时窗口保持
+            打开，用户可修正后重试。
+        """
         try:
             data = payload if isinstance(payload, dict) else json.loads(payload)
         except (TypeError, ValueError):
@@ -182,6 +205,14 @@ class SetupApi:
 
 
 def run_setup() -> LauncherConfig | None:
+    """打开配置向导窗口，阻塞直到关闭。
+
+    Returns:
+        保存成功时的 `LauncherConfig`；用户未保存直接关窗时为 None。
+
+    Raises:
+        RuntimeError: 未安装 pywebview（需 `desktop` extra）。
+    """
     try:
         import webview
     except ImportError as exc:  # pragma: no cover

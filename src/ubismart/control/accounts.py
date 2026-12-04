@@ -46,6 +46,7 @@ _DUMMY_HASH = ""
 
 
 def _dummy_hash() -> str:
+    """惰性生成并缓存一个假哈希，供账号不存在时消耗等量 scrypt 时间。"""
     global _DUMMY_HASH
     if not _DUMMY_HASH:
         _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
@@ -53,10 +54,13 @@ def _dummy_hash() -> str:
 
 
 class AccountError(ValueError):
+    """账号业务错误（校验失败、重名、非法角色等）；调用方按普通 `ValueError` 处理。"""
+
     pass
 
 
 def _now() -> str:
+    """当前 UTC 秒级 ISO 时间戳，作为全库统一的写入时间格式。"""
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
@@ -77,12 +81,19 @@ def _now_us() -> str:
 
 
 def _future(seconds: int) -> str:
+    """返回 `now + seconds` 的 UTC 秒级 ISO 时间戳（用于过期时间）。"""
     return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat(
         timespec="seconds"
     )
 
 
 def hash_password(password: str) -> str:
+    """用 scrypt 计算口令哈希，返回自描述的 `scrypt$N$r$p$salt$digest` 编码串。
+
+    每次调用生成新的 16 字节随机盐，因此同一口令的哈希各不相同。参数为
+    明文口令：短于 8 位或长于 200 位抛 `AccountError`。选择 scrypt 是为
+    抬高离线爆破成本，且不依赖外部服务或密钥环。
+    """
     raw = str(password or "")
     if len(raw) < 8:
         raise AccountError("密码至少 8 位")
@@ -104,6 +115,12 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, encoded: str) -> bool:
+    """校验明文口令与存储的 scrypt 哈希是否匹配。
+
+    任何解析失败、算法名不符或长度异常都返回 `False`（fail closed）。
+    最终用 `hmac.compare_digest` 做常量时间比较，避免按字节提前返回
+    泄漏哈希内容。参数为明文口令与 `hash_password` 产出的编码串。
+    """
     try:
         scheme, n, r, p, salt_hex, digest_hex = str(encoded or "").split("$")
         if scheme != "scrypt":
@@ -123,6 +140,7 @@ def verify_password(password: str, encoded: str) -> bool:
 
 
 def _public(row: ControlUser) -> dict[str, Any]:
+    """把 ORM 行投影成对外字典；刻意不含 `password_hash` 等敏感列。"""
     return {
         "id": row.id,
         "tenant": row.tenant,
@@ -139,11 +157,16 @@ def _public(row: ControlUser) -> dict[str, Any]:
 class UserStore:
     """账号 CRUD；所有写操作显式提交，读操作返回普通 dict。"""
 
+    # 多租户隔离：所有查询以 tenant 为前缀，同名用户跨租户互不可见；
+    # 对外字典一律经 `_public` 投影，口令哈希永不外泄。
+
     def __init__(self, engine: Any, *, tenant: str = "default") -> None:
+        """绑定数据库引擎与默认租户；无参方法默认在该租户作用域内工作。"""
         self.engine = engine
         self.tenant = str(tenant or "default")
 
     def _validate_username(self, username: str) -> str:
+        """规范化并校验用户名；拒绝空串、`.`、`..` 与非法字符。"""
         text = str(username or "").strip()
         if not _USERNAME_RE.match(text) or text in {".", ".."}:
             raise AccountError("用户名只允许字母、数字、下划线、点、连字符（1–64）")
@@ -159,6 +182,12 @@ class UserStore:
         max_access_mode: str = ACCESS_WRITE_AUTO,
         tenant: str | None = None,
     ) -> dict[str, Any]:
+        """创建账号并返回对外字典。
+
+        `password` 只以 scrypt 哈希落库；`role` 与 `max_access_mode` 在写入前
+        校验，非法值抛 `AccountError`。`(tenant, username)` 唯一，冲突抛错。
+        角色只影响控制面权限，不改变沙箱可执行能力上限。
+        """
         name = self._validate_username(username)
         if role not in ACCOUNT_ROLES:
             raise AccountError("非法角色")
@@ -193,6 +222,7 @@ class UserStore:
         return result
 
     def list(self, tenant: str | None = None) -> list[dict[str, Any]]:
+        """按创建时间列出指定租户下的全部账号（含 disabled，供管理端展示）。"""
         scope = str(tenant or self.tenant)
         with Session(self.engine) as session:
             rows = session.scalars(
@@ -203,11 +233,16 @@ class UserStore:
             return [_public(row) for row in rows]
 
     def get(self, user_id: str) -> dict[str, Any] | None:
+        """按主键取账号；不存在返回 `None`。
+
+        注意：这里**不**校验租户（主键全局唯一），跨租户读取的约束需由调用方承担。
+        """
         with Session(self.engine) as session:
             row = session.get(ControlUser, str(user_id))
             return _public(row) if row is not None else None
 
     def get_by_username(self, username: str) -> dict[str, Any] | None:
+        """在当前租户内按用户名精确查找；不存在返回 `None`。"""
         with Session(self.engine) as session:
             row = session.scalar(
                 select(ControlUser).where(
@@ -218,6 +253,10 @@ class UserStore:
             return _public(row) if row is not None else None
 
     def get_by_email(self, email: str) -> dict[str, Any] | None:
+        """在当前租户内按邮箱（大小写不敏感）查找；空邮箱返回 `None`。
+
+        邮箱不保证唯一，命中多条时只返回其一；调用方不应假设唯一。
+        """
         target = str(email or "").strip().lower()
         if not target:
             return None
@@ -231,6 +270,12 @@ class UserStore:
             return _public(row) if row is not None else None
 
     def authenticate(self, username: str, password: str) -> dict[str, Any] | None:
+        """校验用户名/口令；成功更新 `last_login_at` 并返回账号，否则返回 `None`。
+
+        账号不存在、被禁用、无口令哈希或口令不符都返回 `None`。前三种也会
+        跑一次 scrypt（dummy hash），使响应时间不泄露账号是否存在，防止
+        用户名枚举。登录成功/失败事件与限流由调用方负责记录。
+        """
         with Session(self.engine) as session, session.begin():
             row = session.scalar(
                 select(ControlUser).where(
@@ -333,6 +378,11 @@ class UserStore:
         email: str,
         role: str,
     ) -> ControlUser:
+        """为 OIDC 用户派生唯一用户名并建本地账号（无口令哈希）。
+
+        从 IdP 提供的用户名清洗出合法字符，重名时追加数字后缀；仍无法
+        分配则抛 `AccountError`。账号本身不走口令登录，只经身份绑定进入。
+        """
         base = re.sub(r"[^A-Za-z0-9_.-]", "-", str(username or ""))[:48]
         base = base.strip(".-") or f"user-{secrets.token_hex(4)}"
         if len(base) < 1:
@@ -373,6 +423,10 @@ class UserStore:
         email: str | None = None,
         max_access_mode: str | None = None,
     ) -> dict[str, Any]:
+        """按字段增量更新账号，`None` 表示该字段不改；非法值抛 `AccountError`。
+
+        只允许改状态/角色/邮箱/访问上限；口令改动走 `reset_password`。
+        """
         with Session(self.engine) as session, session.begin():
             row = session.get(ControlUser, str(user_id))
             if row is None:
@@ -396,6 +450,10 @@ class UserStore:
             return _public(row)
 
     def reset_password(self, user_id: str, password: str) -> None:
+        """重置口令：只写入新的 scrypt 哈希，不在此吊销现有会话。
+
+        调用方（如密码重置流程）应负责随后吊销该用户的其他会话。
+        """
         encoded = hash_password(password)
         with Session(self.engine) as session, session.begin():
             row = session.get(ControlUser, str(user_id))
@@ -405,9 +463,11 @@ class UserStore:
             row.updated_at = _now()
 
     def user_from_id(self, user_id: str) -> dict[str, Any] | None:
+        """`get` 的别名，表达"从会话反查账号"的语义。"""
         return self.get(user_id)
 
     def count_active_owners(self, tenant: str | None = None) -> int:
+        """统计某租户下 active 状态的 owner 数量，用于防止删掉最后一个管理员。"""
         scope = str(tenant or self.tenant)
         with Session(self.engine) as session:
             return int(
@@ -428,6 +488,7 @@ class AuthEventStore:
     """登录安全事件；只记录身份与来源，不记录密码/token。"""
 
     def __init__(self, engine: Any, *, tenant: str = "default") -> None:
+        """保存引擎与默认租户。"""
         self.engine = engine
         self.tenant = str(tenant or "default")
 
@@ -440,6 +501,7 @@ class AuthEventStore:
         request_id: str = "",
         tenant: str | None = None,
     ) -> None:
+        """追加一条认证事件；用户名/IP/request_id 截断后存储，绝不写口令或 token。"""
         with Session(self.engine) as session, session.begin():
             session.add(
                 ControlAuthEvent(
@@ -460,6 +522,7 @@ class AuthEventStore:
         tenant: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
+        """按时间倒序列出最近认证事件；`limit` 夹到 1–200。"""
         scope = str(tenant or self.tenant)
         query = select(ControlAuthEvent).where(
             ControlAuthEvent.tenant == scope
@@ -501,17 +564,19 @@ class AuthEventStore:
             datetime.now(UTC) - timedelta(seconds=max(1, int(window_s)))
         ).isoformat(timespec="seconds")
         with Session(self.engine) as session:
+            # MFA 成功同样是一次成功登录；MFA 失败与密码失败一样计入锁定，
+            # 否则恢复码/TOTP 可以绕过“10 次失败锁账号”。
             last_ok = session.scalar(
                 select(func.max(ControlAuthEvent.ts)).where(
                     ControlAuthEvent.tenant == scope,
                     ControlAuthEvent.username == name,
-                    ControlAuthEvent.event == "login_ok",
+                    ControlAuthEvent.event.in_(("login_ok", "mfa_ok")),
                 )
             )
             query = select(func.count()).select_from(ControlAuthEvent).where(
                 ControlAuthEvent.tenant == scope,
                 ControlAuthEvent.username == name,
-                ControlAuthEvent.event == "login_failed",
+                ControlAuthEvent.event.in_(("login_failed", "mfa_failed")),
                 ControlAuthEvent.ts >= cutoff,
             )
             if last_ok:
@@ -523,10 +588,16 @@ class PasswordResetStore:
     """一次性密码重置 token；只存哈希，消费后标记 used。"""
 
     def __init__(self, engine: Any, *, ttl_s: int = 1800) -> None:
+        """保存引擎与 token 有效期（至少 60 秒）。"""
         self.engine = engine
         self.ttl_s = max(60, int(ttl_s))
 
     def create(self, user_id: str) -> str:
+        """为账号生成一次性重置 token（库中只存 sha256），返回明文 token。
+
+        生成前会删除该用户所有未使用的旧 token，确保同一时刻只有一封邮件
+        有效；默认 30 分钟过期（由 `ttl_s` 决定）。
+        """
         token = secrets.token_urlsafe(32)
         now = _now()
         with Session(self.engine) as session, session.begin():
@@ -574,6 +645,7 @@ class PasswordResetStore:
             return str(row.user_id)
 
     def purge_expired(self) -> int:
+        """删除已过期的重置 token，返回删除行数。"""
         now = _now()
         with Session(self.engine) as session, session.begin():
             result = session.execute(
@@ -585,6 +657,7 @@ class PasswordResetStore:
 
 
 def _token_hash(token: str) -> str:
+    """对 token 明文做 sha256；会话/重置 token 只以该摘要落库，明文不持久化。"""
     return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
 
 
@@ -600,6 +673,7 @@ class SessionStore:
         cookie_name: str = "ca_session",
         csrf_cookie: str = "ca_csrf",
     ) -> None:
+        """`ttl_s` 是绝对有效期；`idle_ttl_s>0` 时再加空闲超时，两者取较小者。"""
         self.engine = engine
         self.ttl_s = max(300, int(ttl_s))
         self.idle_ttl_s = max(0, int(idle_ttl_s))
@@ -619,6 +693,11 @@ class SessionStore:
         return min(target, absolute).isoformat(timespec="seconds")
 
     def create(self, user_id: str) -> dict[str, str]:
+        """新建登录会话，返回 `{token, csrf, expires_at}`。
+
+        明文 token 与 CSRF secret 只在此返回一次；库中只存 token 的 sha256。
+        客户端应把 token 放 HttpOnly Cookie，CSRF 另置于可读 Cookie/头。
+        """
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
         now_dt = datetime.now(UTC)
@@ -638,6 +717,11 @@ class SessionStore:
         return {"token": token, "csrf": csrf, "expires_at": expires}
 
     def resolve(self, token: str) -> tuple[dict[str, Any], str] | None:
+        """按 token 解析为 `(账号字典, csrf_secret)`；无效/过期/吊销返回 `None`。
+
+        同时拒绝已禁用账号。命中时顺延空闲截止（`_touch`）。这是每次带
+        Cookie 请求的热路径，故用单次 join 一并取回会话与账号。
+        """
         if not token:
             return None
         with Session(self.engine) as session:
@@ -730,6 +814,7 @@ class SessionStore:
             return len(rows)
 
     def revoke(self, token: str) -> None:
+        """按 token 吊销单个会话；不存在或已吊销时静默返回（幂等）。"""
         if not token:
             return
         with Session(self.engine) as session, session.begin():
@@ -749,6 +834,7 @@ class SessionStore:
             return int(result.rowcount or 0)
 
     def revoke_user(self, user_id: str) -> None:
+        """吊销该账号的全部活动会话（改密/禁用时的收口动作）。"""
         with Session(self.engine) as session, session.begin():
             rows = session.scalars(
                 select(ControlAuthSession).where(

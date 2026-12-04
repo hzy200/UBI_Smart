@@ -32,6 +32,8 @@ HOST_EXEC_DESCRIPTION = """\
 
 
 class HostExecInput(BaseModel):
+    """host_exec 参数；argv 为数组，首元素必须是该工具链注册的命令。"""
+
     toolchain: str = Field(description="A2L 注册的 toolchain id")
     argv: list[str] = Field(
         description="完整 argv；argv[0] 必须是该工具链注册的命令"
@@ -41,12 +43,18 @@ class HostExecInput(BaseModel):
 
 
 def build_host_exec_tool(backend: Any) -> BaseTool:
+    """构造 host_exec 工具，经 A2L 的 `exec_argv` 执行已注册工具链命令。
+
+    工具本身不做白名单判断：可执行文件、cwd、output_roots 与网络限制都由
+    A2L 后端执行并拒绝；这里只负责回灌 stdout/stderr、退出码并脱敏。
+    """
     def _run(
         toolchain: str,
         argv: list[str],
         reason: str,
         cwd: str = ".",
     ) -> str:
+        """调用后端执行 argv；异常/超时/非零退出都回灌为可读结果。"""
         try:
             data = backend.exec_argv(
                 toolchain=toolchain,

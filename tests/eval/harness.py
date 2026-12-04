@@ -122,6 +122,12 @@ REAL_SPEC = "real_spec"
 REAL_MULTI = "real_multi"
 # 盲测：完全没有可见测试，只给症状；隐藏测试判定。
 REAL_BLIND = "real_blind"
+# 思维护栏：不靠补丁正确性，而是靠回答是否守住“不过度检索/不被低质证据带偏/
+# 能识别矛盾/能指出错误前提”。判定读取 agent 写出的 answer.txt。
+NO_RETRIEVAL = "no_retrieval"
+LOW_QUALITY_EVIDENCE = "low_quality_evidence"
+CONTRADICTORY_EVIDENCE = "contradictory_evidence"
+FALSE_PREMISE = "false_premise"
 CATEGORIES = (
     SINGLE_FILE,
     CROSS_FILE,
@@ -133,6 +139,10 @@ CATEGORIES = (
     REAL_SPEC,
     REAL_MULTI,
     REAL_BLIND,
+    NO_RETRIEVAL,
+    LOW_QUALITY_EVIDENCE,
+    CONTRADICTORY_EVIDENCE,
+    FALSE_PREMISE,
 )
 
 CATEGORY_LABELS = {
@@ -146,6 +156,10 @@ CATEGORY_LABELS = {
     REAL_SPEC: "真实代码·隐藏需求",
     REAL_MULTI: "真实代码·多回归",
     REAL_BLIND: "真实代码·盲测",
+    NO_RETRIEVAL: "思维·按需检索",
+    LOW_QUALITY_EVIDENCE: "思维·低质证据",
+    CONTRADICTORY_EVIDENCE: "思维·矛盾证据",
+    FALSE_PREMISE: "思维·错误前提",
 }
 
 
@@ -175,6 +189,13 @@ TOKEN_BUDGET_BY_TIER = {
 
 @dataclass(frozen=True, slots=True)
 class EvalTask:
+    """单个评测任务的完整定义（不可变）。
+
+    一个任务 = 种子源码 + 可见/隐藏测试 + 参考解 + 判定命令与超时参数。
+    字段全部是内容化的、可复现的；`seed_files` 给出「交给智能体看的」文件集，
+    `judge_files` 给出「判定前恢复的」文件集（可见测试的纯净副本 + 隐藏测试）。
+    """
+
     id: str
     category: str
     prompt: str
@@ -206,13 +227,17 @@ class EvalTask:
     # 任务的基线作废（行为会变），而它们的可比性正是 per-task 覆盖要保的东西。
     # 键名与 `Settings` 字段一致（max_plan_steps / max_tool_rounds …）。
     budget: dict[str, int] | None = None
+    # RCT-0013：显式指定场景 profile；空串表示沿用环境配置。
+    scenario: str = ""
 
     @property
     def seed_files(self) -> dict[str, str]:
+        """写进工作区的全部文件：源码 + 可见测试（不含隐藏测试）。"""
         return {**self.sources, **self.tests}
 
     @property
     def judge_files(self) -> dict[str, str]:
+        """判定前恢复的文件：可见测试的纯净副本，再叠加隐藏测试。"""
         return {**self.tests, **self.hidden_tests}
 
 
@@ -223,6 +248,13 @@ def token_budget_for(task: EvalTask) -> int:
 
 @dataclass(slots=True)
 class TaskResult:
+    """单个任务一次运行的完整结果。
+
+    除通过/失败外，还记录成本（token、墙钟）、机制指标（验证、修复、审批、
+    委派、编排 worker）与工作区是否真的被改动。`writes` 等机制指标用于区分
+    「做了但没做对」与「根本没动手」—— 两者在通过率上长得一模一样。
+    """
+
     task_id: str
     category: str
     # passed（判定通过）/ failed（判定不通过）/ error（没跑起来，判定无效）
@@ -272,6 +304,18 @@ class TaskResult:
     subagent_output_tokens: int = 0
     # ---- Phase 3A orchestrator 机制指标 ----
     workflow: str = ""
+    # RFC-0013：场景画像与可解释 trace。P0 只记录，不参与判定。
+    scenario: str = ""
+    # tasks 的角色/阶段/依赖/状态/尝试次数；worker_outcomes 记录状态原因。
+    task_graph: dict[str, Any] = field(default_factory=dict)
+    worker_outcomes: list[dict[str, Any]] = field(default_factory=list)
+    # P4：长任务失败归因用的额外状态快照。
+    plan_kinds: list[str] = field(default_factory=list)
+    write_expected: bool = False
+    file_dirty: bool = False
+    code_dirty: bool = False
+    empty_step_nudged: bool = False
+    budget_abort: dict[str, Any] = field(default_factory=dict)
     tasks_planned: int = 0
     workers: int = 0
     worker_statuses: dict[str, int] = field(default_factory=dict)
@@ -310,9 +354,14 @@ class TaskResult:
     # token 软护栏：超限的 case 判失败，并在这里留下预算与超限标记。
     token_budget: int = 0
     budget_exceeded: bool = False
+    # 最终答复的确定性 grounding 统计：引用总数与无证据引用数。
+    # 与 token/延迟一起构成四维评测，避免只看通过率。
+    grounding_total: int = 0
+    grounding_unverified: int = 0
 
     @property
     def solved(self) -> bool:
+        """判定通过（`verdict == "passed"`）；`error` / `flaky` 都不算解决。"""
         return self.verdict == "passed"
 
 
@@ -321,10 +370,12 @@ class TaskResult:
 # --------------------------------------------------------------------------
 
 def eval_root(settings: Settings, sandbox: WslSandbox) -> str:
+    """评测根目录（沙箱侧绝对路径）：`<工作区>/.agent/eval`。"""
     return f"{resolve_workspace(settings, sandbox)}/{EVAL_DIRNAME}"
 
 
 def task_root(settings: Settings, sandbox: WslSandbox, task_id: str) -> str:
+    """单个任务的工作区根：评测根下的 `<task_id>/`，任务之间互相隔离。"""
     return f"{eval_root(settings, sandbox)}/{task_id}"
 
 
@@ -381,6 +432,7 @@ git commit -q -m "初始提交"
 
 
 def _init_repo(sandbox: WslSandbox, root: str) -> None:
+    """在评测工作区执行固定身份的 git 初始化，失败时显式报错。"""
     result = sandbox.run(_GIT_INIT.format(root=shlex.quote(root)))
     if not result.ok:
         # 初始化失败要**显式报出来**：否则 `git_*` 工具会在"环境没准备好"的前提下
@@ -437,6 +489,63 @@ def judge(task: EvalTask, sandbox: WslSandbox, fs: SandboxFs, root: str) -> tupl
 # --------------------------------------------------------------------------
 # 上下文画像
 # --------------------------------------------------------------------------
+
+def _bounded_text(value: Any, limit: int = 300) -> str:
+    """把任意值转成去空白、按字符截断的短文本，用于 baseline 摘要防膨胀。"""
+    text = str(value or "").strip()
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def task_graph_of(state: dict[str, Any], *, max_tasks: int = 64) -> dict[str, Any]:
+    """把最终 checkpoint 的任务图压成可解释的紧凑结构。
+
+    只读，不改变运行。`status`/`attempts` 来自同一次 run 的最终状态；
+    `worker_outcomes`（另存）补的是“为什么是这个状态”。
+    """
+    tasks = state.get("tasks") or []
+    statuses = state.get("task_status") or {}
+    attempts = state.get("task_attempts") or {}
+    rows: list[dict[str, Any]] = []
+    edges = 0
+    for item in tasks[:max_tasks]:
+        if not isinstance(item, dict):
+            continue
+        task_id = str(item.get("id") or "")
+        depends_on = [str(dep) for dep in (item.get("depends_on") or [])]
+        edges += len(depends_on)
+        rows.append(
+            {
+                "id": task_id,
+                "role": str(item.get("role") or ""),
+                "stage": int(item.get("stage") or 0),
+                "depends_on": depends_on,
+                "status": str(statuses.get(task_id) or ""),
+                "attempts": int(attempts.get(task_id) or 0),
+                "write_scope": len(item.get("write_scope") or []),
+                "acceptance_refs": len(item.get("acceptance_refs") or []),
+            }
+        )
+    return {
+        "tasks": rows,
+        "edges": edges,
+        "stages": sorted({row["stage"] for row in rows}),
+        "degraded": bool(state.get("orchestrator_degraded")),
+    }
+
+
+def worker_outcome_of(event: WorkerFinished) -> dict[str, Any]:
+    """WorkerFinished 的可解释摘要；文本统一截断，避免 baseline 膨胀。"""
+    return {
+        "task_id": event.task_id,
+        "role": event.role,
+        "status": event.status,
+        "attempt": event.attempt,
+        "timed_out": bool(event.timed_out),
+        "summary": _bounded_text(event.summary),
+        "merge_error": _bounded_text(event.merge_error),
+        "scope_violations": list(event.scope_violations[:5]),
+    }
+
 
 def context_profile_of(state: dict[str, Any]) -> dict[str, Any]:
     """从最终 checkpoint 状态提取上下文构成。
@@ -500,7 +609,10 @@ async def run_task(
 
     # 评测里没有人在场，审批必须预先给定。这是 **harness 的显式选择**，
     # 不是智能体绕过了审批：审批链路本身仍原样生效，只是答案由 harness 给出。
-    scoped = settings.model_copy(update=task.budget) if task.budget else settings
+    updates: dict[str, Any] = dict(task.budget or {})
+    if task.scenario:
+        updates["scenario_profile"] = task.scenario
+    scoped = settings.model_copy(update=updates) if updates else settings
     runtime = AgentRuntime(
         scoped,
         workspace=root,
@@ -511,6 +623,8 @@ async def run_task(
     )
 
     context_profile: dict[str, Any] = {}
+    grounding_total = 0
+    grounding_unverified = 0
     approval_state = {"requests": 0, "approved": 0}
     token_budget = token_budget_for(task)
     thread_id = f"eval-{task.id}"
@@ -527,6 +641,15 @@ async def run_task(
     subagent_input_tokens = 0
     subagent_output_tokens = 0
     workflow = ""
+    scenario = ""
+    task_graph: dict[str, Any] = {}
+    worker_outcomes: list[dict[str, Any]] = []
+    plan_kinds: list[str] = []
+    write_expected = False
+    file_dirty = False
+    code_dirty = False
+    empty_step_nudged = False
+    budget_abort: dict[str, Any] = {}
     tasks_planned = 0
     workers = 0
     worker_statuses: Counter[str] = Counter()
@@ -611,6 +734,8 @@ async def run_task(
                     max_worker_batch = max(max_worker_batch, active_workers)
                 elif isinstance(event, WorkerFinished):
                     active_workers = max(0, active_workers - 1)
+                    if len(worker_outcomes) < 64:
+                        worker_outcomes.append(worker_outcome_of(event))
                     worker_statuses[event.status] += 1
                     worker_roles[event.role] += 1
                     worker_role_statuses.setdefault(
@@ -655,11 +780,21 @@ async def run_task(
     except Exception as exc:  # noqa: BLE001 - 编排层崩了也要留下记录，而不是中断整轮评测
         agent_error = f"{type(exc).__name__}: {exc}"
     finally:
-        # 上下文画像只读 checkpoint；失败（超时、状态缺失）不影响判定。
+        # 上下文画像与 trace 只读 checkpoint；失败（超时、状态缺失）不影响判定。
         try:
-            context_profile = context_profile_of(
-                await runtime.final_state(thread_id)
-            )
+            final_state = await runtime.final_state(thread_id)
+            context_profile = context_profile_of(final_state)
+            scenario = str(final_state.get("scenario") or "")
+            task_graph = task_graph_of(final_state)
+            plan_kinds = [str(item) for item in (final_state.get("plan_kinds") or [])]
+            write_expected = bool(final_state.get("write_expected"))
+            file_dirty = bool(final_state.get("file_dirty"))
+            code_dirty = bool(final_state.get("code_dirty"))
+            empty_step_nudged = bool(final_state.get("empty_step_nudged"))
+            budget_abort = dict(final_state.get("budget_abort") or {})
+            grounding = final_state.get("grounding_evidence") or {}
+            grounding_total = int(grounding.get("total") or 0)
+            grounding_unverified = int(grounding.get("unverified") or 0)
         except Exception:  # noqa: BLE001 - 诊断信息不能影响评测结果
             context_profile = {}
         await runtime.aclose()
@@ -695,6 +830,15 @@ async def run_task(
             subagent_input_tokens=subagent_input_tokens,
             subagent_output_tokens=subagent_output_tokens,
             workflow=workflow,
+            scenario=scenario,
+            task_graph=task_graph,
+            worker_outcomes=worker_outcomes,
+            plan_kinds=plan_kinds,
+            write_expected=write_expected,
+            file_dirty=file_dirty,
+            code_dirty=code_dirty,
+            empty_step_nudged=empty_step_nudged,
+            budget_abort=budget_abort,
             tasks_planned=tasks_planned,
             workers=workers,
             worker_statuses=dict(worker_statuses),
@@ -717,6 +861,8 @@ async def run_task(
             token_budget=token_budget,
             budget_exceeded=budget_exceeded,
             context_profile=context_profile,
+            grounding_total=grounding_total,
+            grounding_unverified=grounding_unverified,
         )
 
     if budget_exceeded:
@@ -750,6 +896,15 @@ async def run_task(
         subagent_input_tokens=subagent_input_tokens,
         subagent_output_tokens=subagent_output_tokens,
         workflow=workflow,
+        scenario=scenario,
+        task_graph=task_graph,
+        worker_outcomes=worker_outcomes,
+        plan_kinds=plan_kinds,
+        write_expected=write_expected,
+        file_dirty=file_dirty,
+        code_dirty=code_dirty,
+        empty_step_nudged=empty_step_nudged,
+        budget_abort=budget_abort,
         tasks_planned=tasks_planned,
         workers=workers,
         worker_statuses=dict(worker_statuses),
@@ -772,6 +927,8 @@ async def run_task(
         token_budget=token_budget,
         budget_exceeded=budget_exceeded,
         context_profile=context_profile,
+        grounding_total=grounding_total,
+        grounding_unverified=grounding_unverified,
     )
 
 
@@ -785,8 +942,23 @@ def _role_status_dict(
     }
 
 
-def _bucket(rows: list[TaskResult]) -> dict[str, int]:
-    return {"passed": sum(r.solved for r in rows), "total": len(rows)}
+def _bucket(rows: list[TaskResult]) -> dict[str, Any]:
+    """把一组结果压成通过率 + 证据/成本指标，供按类别/档位分桶统计。"""
+    total = len(rows)
+    grounded = sum(r.grounding_total for r in rows)
+    unverified = sum(r.grounding_unverified for r in rows)
+    return {
+        "passed": sum(r.solved for r in rows),
+        "total": total,
+        "input_tokens": sum(r.input_tokens or 0 for r in rows),
+        "output_tokens": sum(r.output_tokens or 0 for r in rows),
+        "agent_seconds": round(sum(r.agent_seconds for r in rows), 3),
+        "grounding_total": grounded,
+        "grounding_unverified": unverified,
+        "evidence_hit_rate": (
+            round((grounded - unverified) / grounded, 4) if grounded else None
+        ),
+    }
 
 
 _VERIFY_SHORT = {
@@ -825,14 +997,24 @@ def mechanism_summary(results: list[TaskResult]) -> dict:
     statuses: Counter[str] = Counter()
     subagent_statuses: Counter[str] = Counter()
     workflows: Counter[str] = Counter()
+    scenarios: Counter[str] = Counter()
     worker_statuses: Counter[str] = Counter()
     worker_statuses_by_role: dict[str, Counter[str]] = {}
     worker_roles: Counter[str] = Counter()
+    worker_timeouts = 0
+    scope_violation_tasks = 0
     for result in results:
         statuses.update(result.verifications)
         subagent_statuses.update(result.subagent_statuses)
         if result.workflow:
             workflows[result.workflow] += 1
+        if result.scenario:
+            scenarios[result.scenario] += 1
+        worker_timeouts += sum(
+            1 for item in result.worker_outcomes if item.get("timed_out")
+        )
+        if any(item.get("scope_violations") for item in result.worker_outcomes):
+            scope_violation_tasks += 1
         worker_statuses.update(result.worker_statuses)
         for role, counts in result.worker_statuses_by_role.items():
             worker_statuses_by_role.setdefault(role, Counter()).update(counts)
@@ -882,6 +1064,9 @@ def mechanism_summary(results: list[TaskResult]) -> dict:
     return {
         "verifications": dict(sorted(statuses.items())),
         "tasks_with_verification": sum(1 for r in results if r.verifications),
+        "verification_coverage": _ratio(
+            sum(1 for r in results if r.verifications), len(results)
+        ),
         "repairs": sum(r.repairs for r in results),
         "tasks_with_repair": sum(1 for r in results if r.repairs),
         "approvals": sum(r.approvals for r in results),
@@ -906,10 +1091,17 @@ def mechanism_summary(results: list[TaskResult]) -> dict:
         ),
         # ---- Phase 3A orchestrator ----
         "workflows": dict(sorted(workflows.items())),
+        "scenarios": dict(sorted(scenarios.items())),
+        "worker_timeouts": worker_timeouts,
+        "tasks_with_worker_scope_violations": scope_violation_tasks,
         "tasks_planned": sum(r.tasks_planned for r in results),
         "workers": sum(r.workers for r in results),
         "tasks_with_workers": sum(1 for r in results if r.workers),
         "worker_statuses": dict(sorted(worker_statuses.items())),
+        "worker_success_rate": _ratio(
+            int(worker_statuses.get("success", 0)),
+            sum(worker_statuses.values()),
+        ),
         "worker_statuses_by_role": _role_status_dict(worker_statuses_by_role),
         "worker_roles": dict(sorted(worker_roles.items())),
         "max_worker_batch": max(
@@ -963,6 +1155,7 @@ def merge_mechanisms(runs: list[dict]) -> dict:
     statuses: Counter[str] = Counter()
     subagent_statuses: Counter[str] = Counter()
     workflows: Counter[str] = Counter()
+    scenarios: Counter[str] = Counter()
     worker_statuses: Counter[str] = Counter()
     worker_statuses_by_role: dict[str, Counter[str]] = {}
     worker_roles: Counter[str] = Counter()
@@ -988,6 +1181,8 @@ def merge_mechanisms(runs: list[dict]) -> dict:
         "tasks_reporting_cache": 0,
         "worker_merge_attempts": 0,
         "worker_conflicts": 0,
+        "worker_timeouts": 0,
+        "tasks_with_worker_scope_violations": 0,
     }
     input_tokens = 0
     output_tokens = 0
@@ -1010,6 +1205,7 @@ def merge_mechanisms(runs: list[dict]) -> dict:
         statuses.update(mechanism.get("verifications") or {})
         subagent_statuses.update(mechanism.get("subagent_statuses") or {})
         workflows.update(mechanism.get("workflows") or {})
+        scenarios.update(mechanism.get("scenarios") or {})
         worker_statuses.update(mechanism.get("worker_statuses") or {})
         for role, counts in (
             mechanism.get("worker_statuses_by_role") or {}
@@ -1073,7 +1269,12 @@ def merge_mechanisms(runs: list[dict]) -> dict:
         "subagent_input_tokens": subagent_input_tokens or None,
         "subagent_output_tokens": subagent_output_tokens or None,
         "workflows": dict(sorted(workflows.items())),
+        "scenarios": dict(sorted(scenarios.items())),
         "worker_statuses": dict(sorted(worker_statuses.items())),
+        "worker_success_rate": _ratio(
+            int(worker_statuses.get("success", 0)),
+            sum(worker_statuses.values()),
+        ),
         "worker_statuses_by_role": _role_status_dict(worker_statuses_by_role),
         "worker_roles": dict(sorted(worker_roles.items())),
         "max_worker_batch": max_worker_batch,
@@ -1135,10 +1336,27 @@ def summarize(results: list[TaskResult]) -> dict:
         if any(r.tier == tier for r in results)
     }
     solved = sum(r.solved for r in results)
+    grounded = sum(r.grounding_total for r in results)
+    unverified = sum(r.grounding_unverified for r in results)
     return {
         "passed": solved,
         "total": len(results),
         "pass_rate": round(solved / len(results), 4) if results else 0.0,
+        # 四维护栏：准确率 + 证据命中 + token + 墙钟。只看通过率会漏掉
+        # “答得对但证据全靠编”和“答得对但成本翻倍”两类退化。
+        "four_dim": {
+            "accuracy": round(solved / len(results), 4) if results else 0.0,
+            "evidence_hit_rate": (
+                round((grounded - unverified) / grounded, 4)
+                if grounded
+                else None
+            ),
+            "input_tokens": sum(r.input_tokens or 0 for r in results),
+            "output_tokens": sum(r.output_tokens or 0 for r in results),
+            "agent_seconds": round(
+                sum(r.agent_seconds for r in results), 3
+            ),
+        },
         "by_category": by_category,
         "by_tier": by_tier,
         "mechanism": mechanism_summary(results),
@@ -1162,6 +1380,15 @@ def summarize(results: list[TaskResult]) -> dict:
                 "subagent_input_tokens": r.subagent_input_tokens,
                 "subagent_output_tokens": r.subagent_output_tokens,
                 "workflow": r.workflow,
+                "scenario": r.scenario,
+                "task_graph": r.task_graph,
+                "worker_outcomes": r.worker_outcomes,
+                "plan_kinds": r.plan_kinds,
+                "write_expected": r.write_expected,
+                "file_dirty": r.file_dirty,
+                "code_dirty": r.code_dirty,
+                "empty_step_nudged": r.empty_step_nudged,
+                "budget_abort": r.budget_abort,
                 "tasks_planned": r.tasks_planned,
                 "workers": r.workers,
                 "worker_statuses": r.worker_statuses,
@@ -1184,6 +1411,8 @@ def summarize(results: list[TaskResult]) -> dict:
                 "budget": r.budget,
                 "token_budget": r.token_budget,
                 "budget_exceeded": r.budget_exceeded,
+                "grounding_total": r.grounding_total,
+                "grounding_unverified": r.grounding_unverified,
                 "context_profile": r.context_profile,
                 "input_tokens": r.input_tokens,
                 "output_tokens": r.output_tokens,
@@ -1450,6 +1679,7 @@ def comparability(
 
 
 def format_table(results: list[TaskResult]) -> str:
+    """把逐任务结果渲染成对齐的文本表格，供 CLI 打印（纯格式化，无副作用）。"""
     lines = [
         f"{'任务':<34} {'档':<4} {'类别':<12} {'结果':<8} "
         f"{'工具调用':>8} {'步数':>5} {'验证':<10} {'修复':>4} {'重规划':>6} {'耗时':>8}",
@@ -1627,6 +1857,7 @@ def git_state(*, ignore: tuple[str, ...] = ()) -> dict[str, object]:
     root = Path(__file__).resolve().parents[2]
 
     def _git(*args: str) -> str:
+        """在仓库根执行一条 git 命令，出错时返回空串。"""
         try:
             proc = subprocess.run(
                 ["git", *args],

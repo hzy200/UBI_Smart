@@ -9,6 +9,7 @@ from ubismart.config import Settings
 
 
 def _settings(tmp_path) -> Settings:
+    """构造带本地控制库的配置。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -22,9 +23,11 @@ def _settings(tmp_path) -> Settings:
 def test_app_starts_degraded_when_store_unavailable(
     tmp_path, monkeypatch
 ) -> None:
+    """控制库初始化失败时应用仍启动：写返回 503、读回退本地文件。"""
     from ubismart.control import store as store_module
 
     def boom(*args, **kwargs):
+        """构造 ControlStore 时抛错，模拟数据库不可用。"""
         raise RuntimeError("db down")
 
     monkeypatch.setattr(store_module, "ControlStore", boom)
@@ -47,6 +50,7 @@ def test_app_starts_degraded_when_store_unavailable(
 
 
 def test_write_failure_switches_to_degraded(tmp_path) -> None:
+    """写库失败后切降级：首次内存写仍成功，之后写返回 503。"""
     settings = _settings(tmp_path)
     app = web.create_app(settings)
     client = TestClient(app)
@@ -55,6 +59,7 @@ def test_write_failure_switches_to_degraded(tmp_path) -> None:
     assert created.status_code == 200
 
     def boom(*args, **kwargs):
+        """让 save_sessions 抛错，模拟持久化失败。"""
         raise RuntimeError("write failed")
 
     app.state.control_store.save_sessions = boom  # type: ignore[union-attr]

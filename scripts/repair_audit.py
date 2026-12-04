@@ -29,6 +29,7 @@ from ubismart.config import Settings  # noqa: E402
 
 
 def _bad_reason(line: bytes) -> str:
+    """判断一行是否不可解析：返回原因串，合法行返回空串。"""
     try:
         text = line.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -41,6 +42,11 @@ def _bad_reason(line: bytes) -> str:
 
 
 def repair_file(path: Path, *, write: bool) -> dict:
+    """扫描单个 JSONL 文件，返回好/坏行统计。
+
+    `write=True` 时把坏行追加到 `<file>.corrupt` 并原子重写原文件；
+    默认只报告，不改动任何字节。
+    """
     raw = path.read_bytes()
     lines = raw.split(b"\n")
     good: list[bytes] = []
@@ -62,6 +68,7 @@ def repair_file(path: Path, *, write: bool) -> dict:
 
     written = False
     if bad and write:
+        # 坏行先落隔离文件，保留原始字节以便人工复核，绝不静默丢弃。
         quarantine = path.with_suffix(path.suffix + ".corrupt")
         with quarantine.open("a", encoding="utf-8") as handle:
             for item in bad:
@@ -75,6 +82,7 @@ def repair_file(path: Path, *, write: bool) -> dict:
         data = b"\n".join(good)
         if data:
             data += b"\n"
+        # 同目录临时文件 + fsync + os.replace，保证重写原子性。
         fd, temporary = tempfile.mkstemp(
             dir=path.parent, prefix=path.name + ".repair-"
         )
@@ -98,6 +106,7 @@ def repair_file(path: Path, *, write: bool) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：目录不存在返回 2；校验失败或有坏行未修复返回 1；否则 0。"""
     parser = argparse.ArgumentParser(
         description="审计日志修复：隔离无法解析的行（默认 dry-run）"
     )

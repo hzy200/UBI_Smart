@@ -17,7 +17,13 @@ _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def sanitize_excerpt(text: str, *, max_chars: int = 1_200) -> str:
-    """去掉控制序列、压缩连续空行并截断；不剥离正常代码/标点。"""
+    """清洗一段资料片段后返回，供模型/前端展示。
+
+    处理顺序：去掉终端控制序列与 SGR 颜色 → 把 3 行以上空行压成 3 行 →
+    截断到 `max_chars` 并补省略号。只做数据层清洗，不剥离正常代码/标点，
+    也不改写资料语义；提示注入的最终拦截仍靠工具等级与审批。
+    `max_chars <= 0` 表示不截断。
+    """
     cleaned = _SGR_RE.sub("", sanitize_terminal_text(str(text or "")))
     cleaned = _MAX_BLANK_LINES.sub("\n\n\n", cleaned).strip()
     if max_chars > 0 and len(cleaned) > max_chars:

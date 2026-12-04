@@ -89,10 +89,12 @@ _REINDEXABLE_STATUSES = {STATUS_READY, STATUS_FAILED, STATUS_NEEDS_OCR}
 
 
 def _now_iso() -> str:
+    """返回带微秒精度的 UTC ISO 时间戳。"""
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 def _safe_suffix(name: str) -> str:
+    """返回小写文件扩展名。"""
     return Path(str(name or "")).suffix.lower()
 
 
@@ -108,6 +110,7 @@ def _is_missing_error(exc: Exception) -> bool:
 
 
 def _safe_item_id(value: str) -> str:
+    """校验条目 id 格式，非法时抛 LibraryNotFound。"""
     text = str(value or "").strip()
     if not _ITEM_ID_RE.fullmatch(text):
         raise LibraryNotFound("资料条目不存在")
@@ -115,6 +118,7 @@ def _safe_item_id(value: str) -> str:
 
 
 def _safe_job_id(value: str) -> str:
+    """校验任务 id 格式，非法时抛 LibraryNotFound。"""
     text = str(value or "").strip()
     if not _JOB_ID_RE.fullmatch(text):
         raise LibraryNotFound("资料任务不存在")
@@ -122,6 +126,7 @@ def _safe_job_id(value: str) -> str:
 
 
 def _is_stale(updated_at: str, stale_seconds: float) -> bool:
+    """判断时间戳是否早于给定秒数；无效时间视为未过期。"""
     if stale_seconds <= 0:
         return False
     try:
@@ -135,6 +140,17 @@ def _is_stale(updated_at: str, stale_seconds: float) -> bool:
 
 
 class LibraryStore:
+    """单个用户资料库的读写、异步摄取任务与检索入口。
+
+    一个实例只绑定一个 `root`（该用户的资料库根目录），所有路径都由
+    `root` 拼接；调用方负责保证不会把不同用户的 item_id 混用。`fs` 是
+    `SandboxFs` 兼容对象，负责路径词法/realpath 校验与原子替换，本类不
+    自行拼绝对路径越出根目录。
+
+    并发模型：catalog/jobs 用根目录下的 `mkdir_exclusive` 锁保护短写；
+    解析、切块与 embedding 在锁外执行，只有阶段进度和最终落账短暂持锁。
+    """
+
     def __init__(
         self,
         fs: Any,
@@ -153,7 +169,14 @@ class LibraryStore:
         rerank_boost: float = 0.25,
         vector_backend: str = "linear",
         vector_candidates: int = 50,
+        min_score: float = 0.0,
+        min_relative: float = 0.0,
     ) -> None:
+        """初始化配置；数值参数统一做下限/区间夹取，防止非法配置。
+
+        `embedder` 为 None 或模式为 lexical 时不生成向量，检索退回词法。
+        向量索引与 chunk 缓存是进程内的，构造实例时不预加载。
+        """
         self._fs = fs
         self.root = root
         self.max_items = max(1, int(max_items))
@@ -169,6 +192,8 @@ class LibraryStore:
         self.rerank_boost = max(0.0, min(2.0, float(rerank_boost)))
         self.vector_backend = str(vector_backend or "linear").strip().lower()
         self.vector_candidates = max(1, int(vector_candidates))
+        self.min_score = max(0.0, float(min_score))
+        self.min_relative = max(0.0, min(1.0, float(min_relative)))
         self._index_key: tuple[Any, ...] | None = None
         self._index: list[dict[str, Any]] = []
         self._ann_key: tuple[Any, ...] | None = None
@@ -180,35 +205,45 @@ class LibraryStore:
 
     @property
     def catalog_path(self) -> str:
+        """条目元数据事实源 `catalog.json` 的路径。"""
         return posixpath.join(self.root, "catalog.json")
 
     @property
     def jobs_path(self) -> str:
+        """摄取/重建任务状态 `jobs.json` 的路径。"""
         return posixpath.join(self.root, "jobs.json")
 
     @property
     def items_dir(self) -> str:
+        """所有条目目录的父目录 `<root>/items`。"""
         return posixpath.join(self.root, "items")
 
     def _item_dir(self, item_id: str) -> str:
+        """单个条目的目录；`item_id` 必须是已校验的安全 id。"""
         return posixpath.join(self.items_dir, item_id)
 
     def _source_path(self, item_id: str) -> str:
+        """返回条目源文件 `source.bin` 的路径。"""
         return posixpath.join(self._item_dir(item_id), "source.bin")
 
     def _chunks_path(self, item_id: str) -> str:
+        """返回条目切块文件 `chunks.jsonl` 的路径。"""
         return posixpath.join(self._item_dir(item_id), "chunks.jsonl")
 
     def _outline_path(self, item_id: str) -> str:
+        """返回条目大纲文件 `outline.json` 的路径。"""
         return posixpath.join(self._item_dir(item_id), "outline.json")
 
     def _vectors_path(self, item_id: str) -> str:
+        """返回条目向量文件 `vectors.json` 的路径。"""
         return posixpath.join(self._item_dir(item_id), "vectors.json")
 
     def _lock_path(self) -> str:
+        """返回资料库锁目录 `.library.lock.d` 的路径。"""
         return posixpath.join(self.root, ".library.lock.d")
 
     def _clear_stale_lock(self) -> None:
+        """清理超过 `LOCK_STALE_SECONDS` 的锁目录，处理进程崩溃遗留。"""
         try:
             info = self._fs.stat(self._lock_path())
         except Exception:  # noqa: BLE001 - 锁探测失败按未过期处理
@@ -225,6 +260,12 @@ class LibraryStore:
 
     @contextmanager
     def _locked(self, timeout_s: float = 5.0) -> Iterator[None]:
+        """获取根目录级互斥锁，超时抛 `LibraryError`。
+
+        用 `mkdir_exclusive` 实现跨进程锁（目录已存在即失败），轮询间隔
+        50ms，期间尝试清理过期锁。锁只保护 catalog/jobs 等短写，解析与
+        embedding 必须放在锁外，否则会长时间阻塞列表与检索。
+        """
         # 根目录通常由 resolve/ensure 创建；这里只做兜底。
         try:
             self._fs.mkdir(self.root)
@@ -258,6 +299,12 @@ class LibraryStore:
     # ------------------------------------------------------------------
 
     def _load_catalog(self) -> dict[str, Any]:
+        """读取并校验 catalog；缺失视为空库，损坏则拒绝写入以免覆盖。
+
+        返回的 `items` 在存在时是原 dict（调用方可就地修改再保存）。只有
+        “文件不存在”才构造空 catalog；读取失败或 JSON 损坏会抛错，避免后续
+        写入把原有条目整体抹掉。
+        """
         try:
             raw = self._fs.read_text(
                 self.catalog_path, max_bytes=CATALOG_MAX_BYTES
@@ -301,6 +348,7 @@ class LibraryStore:
         }
 
     def _save_catalog(self, catalog: dict[str, Any]) -> None:
+        """全量重写 catalog，刷新 `updated_at`（检索缓存键依赖它）。"""
         payload = {
             "version": CATALOG_VERSION,
             "updated_at": _now_iso(),
@@ -316,6 +364,7 @@ class LibraryStore:
 
     @staticmethod
     def _active_items(catalog: dict[str, Any]) -> list[dict[str, Any]]:
+        """返回未软删除的条目；用于配额统计与检索候选。"""
         items = catalog.get("items") or {}
         return [
             value
@@ -329,6 +378,7 @@ class LibraryStore:
     # ------------------------------------------------------------------
 
     def _load_jobs(self) -> dict[str, Any]:
+        """读取 jobs；缺失返回空表，损坏则抛错以免覆盖现有任务。"""
         try:
             raw = self._fs.read_text(
                 self.jobs_path, max_bytes=JOBS_MAX_BYTES
@@ -354,6 +404,7 @@ class LibraryStore:
         return {"version": JOB_VERSION, "jobs": jobs}
 
     def _save_jobs(self, jobs: dict[str, Any]) -> None:
+        """全量重写 jobs，并刷新待处理任务数指标。"""
         payload = {
             "version": JOB_VERSION,
             "updated_at": _now_iso(),
@@ -376,6 +427,7 @@ class LibraryStore:
         )
 
     def _update_job(self, job_id: str, **fields: Any) -> dict[str, Any]:
+        """在锁内合并字段并落盘；终态任务直接返回，不被迟到写回改写。"""
         with self._locked():
             jobs = self._load_jobs()
             job = (jobs.get("jobs") or {}).get(job_id)
@@ -392,6 +444,7 @@ class LibraryStore:
             return dict(job)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
+        """按 id 读取任务；id 非法或不存在返回 None（不抛错）。"""
         try:
             safe = _safe_job_id(job_id)
         except LibraryNotFound:
@@ -400,6 +453,7 @@ class LibraryStore:
         return dict(job) if isinstance(job, dict) else None
 
     def list_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """按 `updated_at` 倒序返回任务，最多 `limit` 条。"""
         jobs = [
             dict(job)
             for job in (self._load_jobs().get("jobs") or {}).values()
@@ -412,7 +466,13 @@ class LibraryStore:
         return jobs[: max(1, int(limit))]
 
     def recover_jobs(self, *, stale_seconds: int | None = None) -> int:
-        """把崩溃/重启后遗留的 queued/processing 任务标成 interrupted。"""
+        """把崩溃/重启后遗留的 queued/processing 任务标成 interrupted。
+
+        两轮修复：超时未更新的任务置 failed；条目仍是 queued/processing 但
+        其 job 已不在活跃集合（孤儿），同样置 failed。锁内完成元数据修复，
+        锁外补做被推迟的物理删除（stale 任务不会再有 worker 收尾）。
+        返回变更的 job/item 计数；`stale_seconds <= 0` 时禁用恢复。
+        """
         stale = self.job_stale_s if stale_seconds is None else stale_seconds
         if stale <= 0:
             return 0
@@ -483,6 +543,7 @@ class LibraryStore:
         return changed
 
     def _cancel_job(self, job_id: str) -> dict[str, Any]:
+        """在锁内把任务与条目置为 cancelled；终态任务保持不变。"""
         with self._locked():
             jobs = self._load_jobs()
             catalog = self._load_catalog()
@@ -517,11 +578,16 @@ class LibraryStore:
             return dict(job)
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
+        """公开取消入口：校验 id 后标记取消；取消只在阶段边界生效。"""
         safe = _safe_job_id(job_id)
         return self._cancel_job(safe)
 
     def fail_job(self, job_id: str, error: str) -> dict[str, Any]:
-        """任务在外层异常退出时显式落成 failed，避免永远停在 processing。"""
+        """任务在外层异常退出时显式落成 failed，避免永远停在 processing。
+
+        `error` 截断到 1000 字符；若条目仍在 queued/processing 则同步置
+        failed。终态任务直接返回，不覆盖取消等既有结论。
+        """
         safe = _safe_job_id(job_id)
         with self._locked():
             jobs = self._load_jobs()
@@ -557,6 +623,7 @@ class LibraryStore:
             return dict(job)
 
     def _cancel_requested(self, job_id: str) -> bool:
+        """查询任务是否被请求取消；用于 worker 的阶段边界检查。"""
         if not job_id:
             return False
         job = self.get_job(job_id)
@@ -569,11 +636,13 @@ class LibraryStore:
     def _attach_job(
         self, item: dict[str, Any], jobs: dict[str, Any]
     ) -> dict[str, Any]:
+        """给条目副本附加 `job` 字段；不修改传入的 item。"""
         job_id = str(item.get("job_id") or "")
         job = (jobs.get("jobs") or {}).get(job_id) if job_id else None
         return {**item, "job": dict(job)} if isinstance(job, dict) else dict(item)
 
     def list_items(self, *, include_deleted: bool = False) -> list[dict[str, Any]]:
+        """返回全部条目（不分页），供内部统计与脚本使用。"""
         return self.list_page(
             include_deleted=include_deleted, limit=None
         )["items"]
@@ -588,6 +657,13 @@ class LibraryStore:
         tag: str = "",
         query: str = "",
     ) -> dict[str, Any]:
+        """分页列出条目，支持状态、标签、关键字过滤。
+
+        `status` 精确匹配并覆盖默认的隐藏软删行为；`tag` 只做单标签精确匹配
+        （转小写）；`query` 在文件名/标题/标签里做子串匹配。除显式 `status`
+        外默认隐藏 `deleted`。返回 `{items,total,limit,offset}`，`limit`
+        上限 200。列表是读路径，恢复失败不会让页面整体失败。
+        """
         try:
             self.recover_jobs()
         except LibraryError:
@@ -654,6 +730,7 @@ class LibraryStore:
             }
 
     def stats(self) -> dict[str, Any]:
+        """返回条目数、已用字节与各配额上限，用于列表页 usage。"""
         items = self.list_items()
         return {
             "items": len(items),
@@ -666,6 +743,7 @@ class LibraryStore:
     def get(
         self, item_id: str, *, include_deleted: bool = True
     ) -> dict[str, Any] | None:
+        """按 id 读取条目（含 `job`）；非法 id/不存在/被过滤返回 None。"""
         try:
             safe = _safe_item_id(item_id)
         except LibraryNotFound:
@@ -680,6 +758,11 @@ class LibraryStore:
     def get_detail(
         self, item_id: str, *, chunk_limit: int = 20
     ) -> dict[str, Any] | None:
+        """返回条目详情：outline、前若干 chunk 与 chunk 总数。
+
+        chunk 单条正文截断到 2000 字符，防止详情页/接口被超长片段撑爆；
+        outline/chunks 读取失败按空处理（条目本身仍返回）。
+        """
         item = self.get(item_id)
         if item is None:
             return None
@@ -732,6 +815,10 @@ class LibraryStore:
         }
 
     def set_tags(self, item_id: str, tags: list[str]) -> dict[str, Any]:
+        """替换条目标签：去重、压缩空白、单标签 ≤30 字符、最多 20 个。
+
+        已删除条目视为不存在并抛 `LibraryNotFound`。
+        """
         safe = _safe_item_id(item_id)
         cleaned: list[str] = []
         for raw in tags or []:
@@ -762,6 +849,16 @@ class LibraryStore:
         *,
         content_type: str = "",
     ) -> dict[str, Any]:
+        """校验格式/大小/配额，写源文件并创建排队中的摄取任务。
+
+        不在此解析文档，只返回 `{item, job, duplicate}` 供调用方立刻 202。
+        同用户已存在相同 `sha256` 的未删除条目时直接复用（`duplicate=True`，
+        job 为 None）。文件名只取 basename，item 目录用随机 id，避免路径注入。
+
+        异常：格式不支持抛 `SupportedFormatError`；单文件/总量超限抛
+        `LibraryTooLarge`；条目数超限抛 `LibraryQuotaExceeded`；写入失败抛
+        `LibraryError`。job 写失败会把刚建的条目回滚为 failed。
+        """
         suffix = _safe_suffix(name)
         if suffix not in LIBRARY_SUFFIXES:
             raise SupportedFormatError(
@@ -866,6 +963,10 @@ class LibraryStore:
             return {"item": dict(item), "job": dict(job), "duplicate": False}
 
     def start_reindex(self, item_id: str) -> dict[str, Any]:
+        """为单个条目创建重建任务；已有运行中任务时拒绝。
+
+        保留 `source.bin`，失败时可由 `preserve_on_failure` 保留旧索引。
+        """
         safe = _safe_item_id(item_id)
         with self._locked():
             catalog = self._load_catalog()
@@ -911,6 +1012,11 @@ class LibraryStore:
             return {"item": dict(item), "job": dict(job)}
 
     def start_reindex_all(self) -> dict[str, Any]:
+        """为所有 ready/failed/needs_ocr 且无活跃任务的条目创建批量重建任务。
+
+        无可重建条目时抛 `LibraryError`。批量 job 记录 `item_ids`，逐个处理，
+        单个失败只记入 `errors` 不影响其余条目。
+        """
         with self._locked():
             catalog = self._load_catalog()
             jobs = self._load_jobs()
@@ -960,6 +1066,12 @@ class LibraryStore:
     # ------------------------------------------------------------------
 
     def process_job(self, job_id: str) -> dict[str, Any]:
+        """执行一个任务并返回其最终状态；同时上报耗时与结果指标。
+
+        执行前后分别维护活跃任务 gauge；无论成功/失败/取消，finally 里都会
+        尝试执行被推迟的物理删除（删除请求可能是在任务运行中提交的）。
+        任务不存在抛 `LibraryNotFound`；其他异常原样抛出并记失败指标。
+        """
         started = time.perf_counter()
         metrics.start_job()
         try:
@@ -991,6 +1103,7 @@ class LibraryStore:
         return job
 
     def _process_job_inner(self, job_id: str) -> dict[str, Any]:
+        """按任务类型分派；终态/已请求取消的任务直接落定，不重复执行。"""
         job = self.get_job(job_id)
         if job is None:
             raise LibraryNotFound("资料任务不存在")
@@ -1015,6 +1128,7 @@ class LibraryStore:
         )
 
     def _run_ingest_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        """首次摄取：进入 parsing 阶段，失败不保留旧产物（本来就没有）。"""
         job_id = str(job["job_id"])
         item_id = str(job.get("item_id", ""))
         self._update_job(
@@ -1027,6 +1141,7 @@ class LibraryStore:
         return self._finish_job(job_id, status, error)
 
     def _run_reindex_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        """单条重建：`preserve_on_failure=True`，失败时保留旧索引与 ready。"""
         job_id = str(job["job_id"])
         item_id = str(job.get("item_id", ""))
         self._update_job(
@@ -1040,6 +1155,10 @@ class LibraryStore:
         return self._finish_job(job_id, status, error)
 
     def _run_reindex_all_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        """批量重建：逐条处理，单条失败记入 errors 不中断其余条目。
+
+        在每个条目开始前检查取消；整体结束时任一失败则 job 置 failed。
+        """
         job_id = str(job["job_id"])
         item_ids = [str(value) for value in job.get("item_ids") or []]
         total = max(1, len(item_ids))
@@ -1095,6 +1214,7 @@ class LibraryStore:
     def _finish_job(
         self, job_id: str, status: str, error: str
     ) -> dict[str, Any]:
+        """把条目处理结果落成 job 终态；needs_ocr 视为任务成功。"""
         # needs_ocr 是任务的正常终态；条目自身状态会告诉用户不可检索。
         job_ok = status in {STATUS_READY, STATUS_NEEDS_OCR}
         return self._update_job(
@@ -1108,6 +1228,7 @@ class LibraryStore:
     def _set_item_status(
         self, item_id: str, status: str, **fields: Any
     ) -> None:
+        """锁内更新条目状态与附加字段；已删除/已取消的条目不再变更。"""
         if not item_id:
             return
         with self._locked():
@@ -1252,6 +1373,7 @@ class LibraryStore:
             return STATUS_FAILED, error
 
     def _item_name(self, item_id: str) -> str:
+        """读取条目文件名，供解析器按扩展名选择解析逻辑。"""
         item = (self._load_catalog().get("items") or {}).get(item_id)
         return str(item.get("name", "")) if isinstance(item, dict) else ""
 
@@ -1265,6 +1387,10 @@ class LibraryStore:
         warnings: list[str] | None = None,
         error: str = "",
     ) -> dict[str, Any] | None:
+        """锁内写入条目最终状态/统计；已删除或已取消时保留该结论。
+
+        返回落账后的条目副本；条目不存在返回 None。会清空检索缓存键。
+        """
         with self._locked():
             catalog = self._load_catalog()
             item = (catalog.get("items") or {}).get(item_id)
@@ -1295,6 +1421,11 @@ class LibraryStore:
         *,
         content_type: str = "",
     ) -> dict[str, Any]:
+        """同步摄取入口（测试/脚本用）：创建任务后立即执行，返回最终条目。
+
+        与异步路径共用 `start_ingest` + `process_job`，重复文件直接返回已有
+        条目并标记 `duplicate=True`。
+        """
         started = self.start_ingest(
             name, data, content_type=content_type
         )
@@ -1305,12 +1436,14 @@ class LibraryStore:
         return {**(item or started["item"]), "duplicate": False}
 
     def reindex(self, item_id: str) -> dict[str, Any]:
+        """同步重建单个条目（测试/脚本用），返回条目 + 最终 job。"""
         started = self.start_reindex(item_id)
         job = self.process_job(str(started["job"]["job_id"]))
         item = self.get(item_id)
         return {**(item or started["item"]), "duplicate": False, "job": job}
 
     def reindex_all(self) -> dict[str, Any]:
+        """同步批量重建（测试/脚本用），返回最终批量 job。"""
         started = self.start_reindex_all()
         return self.process_job(str(started["job"]["job_id"]))
 
@@ -1319,18 +1452,21 @@ class LibraryStore:
     # ------------------------------------------------------------------
 
     def _uses_vectors(self) -> bool:
+        """是否需要在摄取时生成向量：有 provider 且模式为 vector/hybrid。"""
         return self._embedder is not None and self.search_mode in {
             "vector",
             "hybrid",
         }
 
     def _remove_vectors(self, item_id: str) -> None:
+        """尽力删除 `vectors.json`；失败不影响文本索引。"""
         try:
             self._fs.remove(self._vectors_path(item_id), known_file=True)
         except Exception:  # noqa: BLE001 - 不存在或不可删都不影响文本索引
             pass
 
     def _vectors_text(self, vectors: dict[str, list[float]]) -> str:
+        """序列化向量与 provider 头；头用于下次加载时校验是否失效。"""
         header = provider_header(self._embedder)
         return json.dumps(
             {"version": VECTOR_VERSION, **header, "chunks": vectors},
@@ -1400,6 +1536,11 @@ class LibraryStore:
             self._cleanup_stage(stage_dir)
 
     def _load_vectors(self, item_id: str) -> dict[str, list[float]]:
+        """加载条目的 chunk→向量映射；版本/provider/维度不匹配返回空。
+
+        任何读取或解析失败都返回空 dict，让检索自动回退词法，而不是报错。
+        只保留维度正确且元素为数字的向量。
+        """
         if self._embedder is None:
             return {}
         try:
@@ -1442,6 +1583,13 @@ class LibraryStore:
     # ------------------------------------------------------------------
 
     def delete(self, item_id: str, *, purge: bool = False) -> dict[str, Any]:
+        """删除条目：默认软删除，`purge=True` 时再做物理清除。
+
+        软删除立即让检索不可见（条目状态 `deleted`）。若条目仍有活跃任务，
+        `purge` 只登记 `purge_requested`，等 worker 收尾后再删，避免与正在
+        写入 chunks/vectors 的任务竞态。物理删除失败会保留删除标记并抛
+        `LibraryError` 供重试。已删除条目再次删除时，只有 `purge` 有意义。
+        """
         safe = _safe_item_id(item_id)
         with self._locked():
             catalog = self._load_catalog()
@@ -1535,6 +1683,11 @@ class LibraryStore:
             return True
 
     def _purge_item(self, item_id: str) -> bool:
+        """物理删除条目目录下的全部文件与子目录，返回是否已不存在。
+
+        先删文件、再按深度倒序删子目录，最后删条目目录；每一步失败都忽略，
+        最终以 `stat` 判断目录是否真的消失。目录本就不存在视为成功。
+        """
         item_dir = self._item_dir(item_id)
         try:
             entries = self._fs.list_dir(
@@ -1577,6 +1730,12 @@ class LibraryStore:
     # ------------------------------------------------------------------
 
     def _load_chunks(self, with_vectors: bool = False) -> list[dict[str, Any]]:
+        """加载所有可检索条目的 chunk，按 catalog 版本做进程内缓存。
+
+        只收 `ready` 状态条目；单个条目读取失败跳过而不影响其余。缓存键包含
+        catalog `updated_at`、活跃条目数、是否带向量以及 provider 头，任一变化
+        都会重建，保证索引更新后检索立即可见。
+        """
         catalog = self._load_catalog()
         header = (
             provider_header(self._embedder)
@@ -1639,6 +1798,18 @@ class LibraryStore:
         mode: str = "",
         tags: list[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """检索资料库，返回按相关度排序的命中列表。
+
+        参数：
+            query: 查询文本；空词法查询直接返回空。
+            top_k: 返回条数上限（至少 1）。
+            mode: 空则用实例默认；仅接受 lexical/vector/hybrid，未知退词法。
+            tags: 标签过滤（任一命中即可，大小写不敏感）。
+
+        每项含 `item_id#anchor`、`name`、`heading`、`text`、`score`、`mode`
+        等字段，已剔除内部 `vector`/`_relevance`。会记录成功/失败指标；
+        `_search_inner` 抛错时计失败并原样抛出。
+        """
         started = time.perf_counter()
         effective_mode = normalize_mode(mode or self.search_mode)
         try:
@@ -1663,6 +1834,12 @@ class LibraryStore:
         mode: str = "",
         tags: list[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """检索主流程：加载 chunk → 词法/向量打分 → RRF → rerank → 排序 → MMR。
+
+        vector/hybrid 在 provider 缺失或全零向量时回退词法；最终结果剔除内部
+        字段并把分数归一到 `score`。`top_k` 会在 MMR 前放大候选池（4 倍）以
+        提升多样性效果。
+        """
         mode = normalize_mode(mode or self.search_mode)
         query_tokens = tokens(query)
         if not query_tokens and mode == "lexical":
@@ -1694,6 +1871,7 @@ class LibraryStore:
                 header = provider_header(self._embedder)
                 dimension = int(header.get("dimension", 0) or 0)
                 if not dimension:
+                    # 部分 provider 不报维度，退回从现有向量长度推断。
                     dimension = next(
                         (
                             len(entry.get("vector") or [])
@@ -1776,6 +1954,19 @@ class LibraryStore:
             hits = rerank_hits(
                 hits, query, boost=self.rerank_boost
             )
+        # 绝对/相对分数下限：相对下限按本次最高分计算，挡掉只沾到常见字的
+        # 低相关片段；两个都为 0 时保持旧行为。
+        best = max(
+            (float(hit.get("_relevance", 0.0) or 0.0) for hit in hits),
+            default=0.0,
+        )
+        floor = max(self.min_score, best * self.min_relative)
+        if floor > 0:
+            hits = [
+                hit
+                for hit in hits
+                if float(hit.get("_relevance", 0.0) or 0.0) >= floor
+            ]
         hits.sort(
             key=lambda hit: (
                 -float(hit.get("_relevance", 0.0)),

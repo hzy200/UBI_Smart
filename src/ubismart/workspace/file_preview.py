@@ -75,6 +75,8 @@ def document_limits(settings: Any) -> Any:
 
 @dataclass(frozen=True)
 class RawFile:
+    """一次原始文件读取的结果：字节、MIME、大小、文件名与展示路径。"""
+
     data: bytes
     mime: str
     size: int
@@ -83,6 +85,7 @@ class RawFile:
 
 
 def _display(access: FileAccess, target: str) -> str:
+    """取相对展示路径；失败时退回原路径（展示失败不应阻断读取）。"""
     try:
         return access.relative_to_root(target)
     except Exception:  # noqa: BLE001 - 展示失败不影响读取
@@ -90,6 +93,11 @@ def _display(access: FileAccess, target: str) -> str:
 
 
 def _protected(access: FileAccess, target: str, info: Any) -> str | None:
+    """判断文件是否受保护；返回拒绝原因，否则 None。
+
+    先按展示路径、再按 real_path（解析符号链接后的真实路径）双重检查，
+    防止通过链接绕过秘密文件保护。
+    """
     display = _display(access, target)
     reason = protected_read_reason(display)
     if reason:
@@ -177,6 +185,10 @@ def read_raw(
     max_bytes: int = RAW_MAX_BYTES,
     allow_mime: frozenset[str] | None = None,
 ) -> RawFile:
+    """读取原始字节并嗅探 MIME；路径越界、受保护、超限或类型不符抛 PreviewError。
+
+    `max_bytes` 是读取上限；`allow_mime` 非空时要求嗅探结果在集合内。
+    """
     try:
         target = access.lexical(path)
     except Exception as exc:  # noqa: BLE001
@@ -212,6 +224,7 @@ def read_raw(
 
 
 def _lexical_target(access: FileAccess, path: str) -> str:
+    """解析路径为绝对路径；越界包装成 PreviewError。"""
     try:
         return access.lexical(path)
     except Exception as exc:  # noqa: BLE001
@@ -219,6 +232,7 @@ def _lexical_target(access: FileAccess, path: str) -> str:
 
 
 def _stat_info(access: FileAccess, path: str) -> Any:
+    """取文件 stat 信息；失败包装成 PreviewError。"""
     try:
         return access.stat(path)
     except Exception as exc:  # noqa: BLE001
@@ -226,12 +240,14 @@ def _stat_info(access: FileAccess, path: str) -> Any:
 
 
 def _info_is_file(info: Any) -> bool:
+    """兼容 dict 与对象两种 stat 结果，判断是否普通文件。"""
     if isinstance(info, dict):
         return bool(info.get("is_file"))
     return bool(getattr(info, "is_file", False))
 
 
 def _embed_document_images(model: Any, display: str, data: bytes) -> None:
+    """把文档内嵌图片（最多 5 张、单张 ≤2MB）作为 image block 追加到模型中。"""
     from ubismart.tools.documents import DocumentBlock
     from ubismart.tools.documents.extract import extract_embedded_images
 
@@ -264,6 +280,11 @@ def read_document(
     limits: Any | None = None,
     include_images: bool = False,
 ) -> Any:
+    """解析文档为 DocumentModel（PDF/Office/Markdown 等）。
+
+    `limits` 控制解析上限；`include_images=True` 时对 pptx/docx 内嵌图片做
+    内联。路径越界、受保护或解析失败抛 PreviewError。
+    """
     from ubismart.tools.documents import DocumentLimits, parse_document
 
     limits = limits or DocumentLimits()

@@ -39,13 +39,18 @@ from ubismart.session.steering import SteeringController
 
 
 class _Structured:
+    """把一次普通调用包装成结构化输出接口，返回固定的 schema 对象。"""
+
     def __init__(self, resolver):  # noqa: ANN001
+        """保存从 messages 计算结构化结果的回调。"""
         self.resolver = resolver
 
     def with_retry(self, **_kwargs: Any) -> _Structured:
+        """结构化输出链的占位重试接口，直接返回自身。"""
         return self
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """调用回调，按输入消息产出结构化结果。"""
         return self.resolver(messages)
 
 
@@ -53,14 +58,17 @@ class _E2ELLM:
     """一个对象同时承担工作流选择、任务规划和 implement worker 循环。"""
 
     def __init__(self, initial_tasks: list[TaskSpec]) -> None:
+        """保存初始任务图，并记录每次调用看到的文本。"""
         self.initial_tasks = initial_tasks
         self.seen: list[str] = []
 
     def bind_tools(self, tools: list[Any]) -> _E2ELLM:
+        """记下 worker 可用工具并返回自身。"""
         self.tools = tools
         return self
 
     def with_structured_output(self, schema: Any, **_kwargs: Any) -> _Structured:
+        """按 schema 类型返回不同的结构化结果（工作流、决策或任务图）。"""
         if schema is WorkflowPlan:
             return _Structured(
                 lambda messages: WorkflowPlan(
@@ -79,6 +87,7 @@ class _E2ELLM:
         return _Structured(self._task_graph)
 
     def _task_graph(self, messages: Any) -> TaskGraph:
+        """看到「自动验证未通过」就产出修复任务，否则返回初始任务图。"""
         text = "\n".join(str(getattr(m, "content", "")) for m in messages)
         if "自动验证未通过" in text:
             return TaskGraph(
@@ -94,6 +103,7 @@ class _E2ELLM:
         return TaskGraph(tasks=self.initial_tasks)
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """按消息里的任务标记返回一次 file_edit 工具调用，或收尾。"""
         text = "\n".join(str(getattr(m, "content", "")) for m in messages)
         self.seen.append(text)
         # 同一 worker 已经发出过一次工具调用：收尾，避免无限循环。
@@ -129,6 +139,7 @@ class _E2ELLM:
 
 
 def _settings(sandbox, root: str) -> Settings:  # noqa: ANN001
+    """把编排、顺序写、增量合并与修复轮全部打开，并指定确定性验证命令。"""
     return sandbox.settings.model_copy(
         update={
             "wsl_workspace": root,
@@ -157,6 +168,7 @@ def _settings(sandbox, root: str) -> Settings:  # noqa: ANN001
 async def _run_subgraph(
     subgraph: Any, state: dict[str, Any]
 ) -> tuple[dict[str, Any], list[Any]]:
+    """流式跑编排子图，聚合 updates 状态并收集 custom 事件。"""
     states: dict[str, Any] = {}
     events: list[Any] = []
     config = {
@@ -181,6 +193,7 @@ async def _run_subgraph(
 
 @pytest.mark.wsl
 def test_incremental_sequential_and_fix_round_end_to_end(require_wsl) -> None:  # noqa: ANN001
+    """真实 WSL 上跑通增量合并、顺序写波次与 verify 失败后的修复轮。"""
     sandbox = require_wsl
     root = sandbox.run(
         "mktemp -d /tmp/agent-orch-e2e-XXXXXX"
@@ -250,6 +263,7 @@ PY
         async def worker_runner(
             task: dict[str, Any], **kwargs: Any
         ) -> WorkerResult:
+            """把 implement 任务转交真实 worker，其他角色一律判失败。"""
             if task.get("role") != "implement":
                 return WorkerResult(
                     task_id=str(task.get("id", "")),

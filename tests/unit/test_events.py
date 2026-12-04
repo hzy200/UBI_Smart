@@ -1,3 +1,10 @@
+"""领域事件与审计契约：事件可序列化/不可变、runtime 翻译与审计三态。
+
+覆盖 `events.py` 的事件模型约束（可 JSON 化、冻结、type 判别），
+`AgentRuntime` 把工具/文件产物翻译成事件的规则，以及中断、验证等
+三态语义在事件与审计两侧如何保持一致。
+"""
+
 from __future__ import annotations
 
 import json
@@ -35,6 +42,7 @@ from ubismart.tools.artifacts import (
 
 
 def _runtime() -> AgentRuntime:
+    """构造固定 workspace 的 runtime，避免构造时探测 WSL。"""
     # 显式给 workspace，避免构造时去探测 WSL
     return AgentRuntime(Settings(_env_file=None), workspace="/tmp/ws")
 
@@ -42,6 +50,7 @@ def _runtime() -> AgentRuntime:
 # ---------------- 事件模型 ----------------
 
 def test_events_are_json_serializable_for_sse() -> None:
+    """所有事件 model_dump 后都能 json 序列化，且 type 字段与模型自带值一致。"""
     for event in (
         PlanCreated(steps=["a"]),
         StepStarted(index=0, total=2, text="a"),
@@ -57,6 +66,7 @@ def test_events_are_json_serializable_for_sse() -> None:
 
 
 def test_event_type_discriminator() -> None:
+    """每种事件自带固定 type，可作为判别字段区分事件类型。"""
     assert PlanCreated().type == "plan_created"
     assert RunStarted().type == "run_started"
     assert RunFinished().type == "run_finished"
@@ -72,6 +82,7 @@ def test_events_are_frozen() -> None:
 # ---------------- runtime 翻译 ----------------
 
 def test_tool_started_classifies_shell_command() -> None:
+    """shell 命令按风险分级着色，summary 取 command 字段。"""
     event = _runtime()._tool_started("shell_exec", {"command": "ls -la", "reason": "r"})
     assert isinstance(event, ToolCallStarted)
     assert event.level == "L0 只读"
@@ -85,12 +96,14 @@ def test_tool_started_flags_dangerous_command_for_ui() -> None:
 
 
 def test_tool_started_without_level_for_non_shell_tools() -> None:
+    """非 shell 工具不参与命令分级，level 为 None，summary 取 path。"""
     event = _runtime()._tool_started("file_read", {"path": "a.py"})
     assert event.level is None
     assert event.summary == "a.py"
 
 
 def test_tool_finished_reads_shell_artifact() -> None:
+    """从 ShellArtifact 读取成功/退出码/耗时/等级，且不误标为拒绝。"""
     artifact = ShellArtifact(
         command="echo hi", ok=True, exit_code=0, duration_ms=42, level=0, level_label="L0 只读"
     )
@@ -108,6 +121,7 @@ def test_tool_finished_reads_shell_artifact() -> None:
 
 
 def test_tool_finished_marks_rejection() -> None:
+    """被安全策略拦截的 shell 调用标记 rejected，且没有退出码。"""
     artifact = ShellArtifact(ok=False, rejected=True, level=3, level_label="L3 危险")
     message = ToolMessage(
         content="命令被安全策略拒绝。", tool_call_id="1", name="shell_exec",
@@ -119,6 +133,7 @@ def test_tool_finished_marks_rejection() -> None:
 
 
 def test_tool_finished_without_artifact_falls_back_to_text() -> None:
+    """无 artifact 时按文本前缀粗判成败：正常输出成功，异常前缀失败。"""
     ok = _runtime()._tool_finished(ToolMessage(content="正常输出", tool_call_id="1", name="t"))
     assert ok.ok is True
 
@@ -145,6 +160,7 @@ def test_interrupted_result_is_not_reported_as_success() -> None:
 
 
 def test_interrupted_tool_audit_is_recorded_as_unknown(tmp_path) -> None:
+    """中断（结果未知）的工具调用在审计里 ok 记 None，而非成功或失败。"""
     runtime = AgentRuntime(
         Settings(_env_file=None),
         workspace="/tmp/ws",
@@ -166,6 +182,7 @@ def test_interrupted_tool_audit_is_recorded_as_unknown(tmp_path) -> None:
 
 
 def test_tool_finished_preview_is_truncated() -> None:
+    """超长输出只保留前缀并加省略号，避免 SSE 单帧过大。"""
     message = ToolMessage(content="x" * 5000, tool_call_id="1", name="t")
     event = _runtime()._tool_finished(message)
     assert len(event.preview) <= 241
@@ -173,6 +190,7 @@ def test_tool_finished_preview_is_truncated() -> None:
 
 
 def test_tool_finished_survives_malformed_artifact() -> None:
+    """artifact 结构非法时不抛异常，仍能构造出完成事件。"""
     message = ToolMessage(content="out", tool_call_id="1", name="t", artifact={"ok": "not-a-bool"})
     event = _runtime()._tool_finished(message)
     assert event.name == "t"
@@ -181,11 +199,13 @@ def test_tool_finished_survives_malformed_artifact() -> None:
 # ---------------- workspace 解析 ----------------
 
 def _file_message(**artifact_fields) -> ToolMessage:
+    """用给定文件产物字段构造 file_edit 工具消息。"""
     artifact = FileArtifact(**artifact_fields).model_dump()
     return ToolMessage(content="…", tool_call_id="1", name="file_edit", artifact=artifact)
 
 
 def test_file_changed_emitted_for_mutating_actions() -> None:
+    """create/overwrite/edit 等变更动作发出 FileChanged，带增删行与快照 id。"""
     for action in ("create", "overwrite", "edit"):
         event = AgentRuntime._file_changed(
             _file_message(path="a.py", action=action, ok=True, added=3, removed=1,
@@ -199,6 +219,7 @@ def test_file_changed_emitted_for_mutating_actions() -> None:
 
 
 def test_report_artifact_emits_file_changed() -> None:
+    """报告导出产物同样按文件变更发出事件。"""
     artifact = ReportArtifact(
         path="reports/report.md",
         action="create",
@@ -221,10 +242,12 @@ def test_report_artifact_emits_file_changed() -> None:
 
 
 def test_file_changed_not_emitted_for_read() -> None:
+    """只读动作不产生文件变更事件。"""
     assert AgentRuntime._file_changed(_file_message(path="a.py", action="read", ok=True)) is None
 
 
 def test_file_changed_not_emitted_when_rejected_or_failed() -> None:
+    """被拒或执行失败的动作都不算文件变更。"""
     assert AgentRuntime._file_changed(
         _file_message(path="a.py", action="edit", ok=False, rejected=True)
     ) is None
@@ -234,6 +257,7 @@ def test_file_changed_not_emitted_when_rejected_or_failed() -> None:
 
 
 def test_batch_edit_emits_one_file_changed_per_file() -> None:
+    """批量编辑为每个文件各发一个 FileChanged，保留各自快照 id 与顺序。"""
     artifact = CallArtifact(
         tool="file_edit_many",
         ok=True,
@@ -260,6 +284,7 @@ def test_batch_edit_emits_one_file_changed_per_file() -> None:
 
 
 def test_file_changed_ignores_shell_artifact() -> None:
+    """非文件产物（如 shell）不产生文件变更事件。"""
     message = ToolMessage(
         content="x",
         tool_call_id="1",
@@ -270,6 +295,7 @@ def test_file_changed_ignores_shell_artifact() -> None:
 
 
 def test_tool_finished_maps_file_artifact() -> None:
+    """文件工具的完成事件等级记为「文件工具」，且没有退出码。"""
     event = _runtime()._tool_finished(
         _file_message(path="a.py", action="edit", ok=True, added=1, removed=1)
     )
@@ -280,6 +306,7 @@ def test_tool_finished_maps_file_artifact() -> None:
 
 
 def test_tool_finished_marks_rejected_file_operation() -> None:
+    """被拒的文件操作在完成事件里标记 rejected。"""
     event = _runtime()._tool_finished(_file_message(path="a.py", action="edit", rejected=True))
     assert event.rejected is True
 
@@ -287,12 +314,14 @@ def test_tool_finished_marks_rejected_file_operation() -> None:
 # ---------------- 审计记录 ----------------
 
 def _audited_runtime(tmp_path) -> AgentRuntime:
+    """构造挂载临时审计目录的 runtime。"""
     return AgentRuntime(
         Settings(_env_file=None), workspace="/tmp/ws", audit=AuditLogger(tmp_path)
     )
 
 
 def test_audit_records_rejected_tool_call(tmp_path) -> None:
+    """被拒的工具调用落审计：decision=rejected、等级、参数与 ok=False。"""
     runtime = _audited_runtime(tmp_path)
     started = runtime._tool_started("shell_exec", {"command": "rm -rf /", "reason": "清理"}, "c1")
     finished = runtime._tool_finished(
@@ -318,6 +347,7 @@ def test_audit_records_rejected_tool_call(tmp_path) -> None:
 
 
 def test_audit_records_executed_tool_call(tmp_path) -> None:
+    """自动执行的工具调用落审计：decision=auto，并记录退出码与耗时。"""
     runtime = _audited_runtime(tmp_path)
     started = runtime._tool_started("shell_exec", {"command": "ls -la"}, "c2")
     finished = runtime._tool_finished(
@@ -356,6 +386,7 @@ def test_audit_never_stores_full_file_content(tmp_path) -> None:
 
 
 def test_audit_records_file_change(tmp_path) -> None:
+    """文件变更单独落一条 file_change 记录，含增删行与快照 id。"""
     runtime = _audited_runtime(tmp_path)
     changed = FileChanged(
         path="a.py", action="edit", added=3, removed=1, snapshot_id="snap1"
@@ -370,6 +401,7 @@ def test_audit_records_file_change(tmp_path) -> None:
 
 
 def test_audit_records_are_thread_scoped(tmp_path) -> None:
+    """审计可按 thread_id 过滤，未过滤时返回全部记录。"""
     runtime = _audited_runtime(tmp_path)
     runtime._audit(
         AuditRecord(ts=now_iso(), kind="run_start", thread_id="a", detail="hi")
@@ -382,6 +414,7 @@ def test_audit_records_are_thread_scoped(tmp_path) -> None:
 
 
 def test_tool_started_and_finished_pair_by_call_id() -> None:
+    """Started 与 Finished 靠 call_id 配对，并行调用的 id 不会串。"""
     runtime = _runtime()
     first = runtime._tool_started("shell_exec", {"command": "a"}, "id-1")
     second = runtime._tool_started("shell_exec", {"command": "b"}, "id-2")
@@ -393,6 +426,7 @@ def test_tool_started_and_finished_pair_by_call_id() -> None:
 
 
 def test_runtime_is_not_persistent_without_a_path(tmp_path) -> None:
+    """checkpoint 用 :memory: 时运行不具备跨进程持久化。"""
     settings = Settings(_env_file=None, checkpoint_path=":memory:")
     runtime = AgentRuntime(settings, workspace="/tmp/ws", audit=AuditLogger(tmp_path))
     assert not runtime.persistent
@@ -401,6 +435,7 @@ def test_runtime_is_not_persistent_without_a_path(tmp_path) -> None:
 # ---------------- 验证结果 → 事件 ----------------
 
 def test_verification_maps_failure_with_issues() -> None:
+    """验证失败事件把 issues 的 location 与 message 合成可读字符串。"""
     event = AgentRuntime._verification(
         {
             "status": "failed",
@@ -428,12 +463,14 @@ def test_verification_ok_is_three_state() -> None:
 
 
 def test_verification_survives_missing_fields() -> None:
+    """验证结果缺字段时默认 status=skipped、issues 为空。"""
     event = AgentRuntime._verification({})
     assert event.status == "skipped"
     assert event.issues == []
 
 
 def test_explicit_workspace_is_normalized_without_touching_wsl() -> None:
+    """显式 Windows 工作区被规范化为 /mnt/ 路径，不探测 WSL。"""
     runtime = AgentRuntime(Settings(_env_file=None), workspace="D:\\proj\\ws")
     assert runtime.workspace == "/mnt/d/proj/ws"
 
@@ -463,6 +500,8 @@ def test_context_trim_event_carries_budget_and_reported_tokens() -> None:
     """状态栏的上下文监控依赖这些字段，缺了就只能显示估算值。"""
 
     class _Map(EventMapMixin):
+        """仅继承事件映射 mixin 的最小测试类。"""
+
         pass
 
     context = SimpleNamespace(progress={})

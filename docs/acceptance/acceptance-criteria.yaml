@@ -8,7 +8,7 @@
 
 version: 1
 owner: 项目作者
-last_reviewed: 2026-11-04
+last_reviewed: 2026-12-02
 review_cadence: 需求或测试变动时
 convention:
   id_prefix: REQ
@@ -1966,7 +1966,7 @@ criteria:
     tests: [tests/unit/test_provider_credentials.py::test_rotate_master_key_reencrypts_and_bumps_version, tests/unit/test_provider_credentials.py::test_master_key_material_scan]
     see: scripts/phase_secret_key_drill.py
 
-  # ---------------------------------------------------------------- 文档管线（RFC-0005 planned）
+  # ---------------------------------------------------------------- 文档管线（RFC-0005 implemented）
   - id: REQ-214
     title: 前端文档阅读器与旧格式边界
     given: 工作区或本会话上传中包含 PDF、DOCX、XLSX、XLS、PPTX、Markdown、代码或图片
@@ -2091,7 +2091,7 @@ criteria:
     tests: [tests/unit/test_bench_documents.py::test_evaluate_passes_within_thresholds, tests/unit/test_bench_documents.py::test_evaluate_detects_regressions, tests/unit/test_bench_documents.py::test_evaluate_factor_relaxes_limits, tests/unit/test_bench_documents.py::test_build_report_smoke]
     see: docs/rfc/0005-document-image-and-report-pipeline.md
 
-  # ---------------------------------------------------------------- 编排合并（RFC-0006 planned）
+  # ---------------------------------------------------------------- 编排合并（RFC-0006 implemented）
   - id: REQ-224
     title: 无文件交集的 implement 补丁可增量合并
     given: 两个 implement 写不同文件，其中一个 worker 仍在运行
@@ -2114,7 +2114,7 @@ criteria:
     tests: [tests/unit/test_scheduler.py::test_shared_file_implement_still_waits_for_batch, tests/unit/test_scheduler.py::test_unknown_patch_paths_fall_back_to_batch_flush, tests/unit/test_scheduling.py::test_take_mergeable_falls_back_when_paths_are_unknown]
     see: docs/rfc/0006-incremental-implement-merge.md
 
-  # ---------------------------------------------------------------- 顺序写波次（RFC-0007 planned）
+  # ---------------------------------------------------------------- 顺序写波次（RFC-0007 implemented）
   - id: REQ-226
     title: 后一波 implement 的 worktree 包含前一波合并结果
     given: 任务 A(stage=0) 与 B(stage=1)，B depends_on A，写范围允许重叠
@@ -2625,3 +2625,455 @@ criteria:
       - tests/unit/test_runtime_stream.py::test_run_without_grounding_evidence_is_not_counted
       - tests/unit/test_observability.py::test_grounding_metrics_are_registered
     see: docs/rfc/0011-answer-grounding-metrics.md
+
+  # ---------------------------------------------------------------- 管理员技能包（RFC-0012 planned）
+  - id: REQ-272
+    title: 技能包上传与激活仅限 owner/admin
+    given: 一个已登录的控制面账号
+    when: 调用 /api/admin/skills 的上传、激活或停用接口
+    then: |
+      只有 owner/admin 能上传、激活、停用与软删；member 一律 403；
+      批准接口只接受 approver；所有动作写审计（actor/version/sha256）。
+    status: implemented
+    tests:
+      - tests/unit/test_admin_skills.py::test_four_eyes_upload_approve_activate_and_disable
+      - tests/unit/test_admin_skills.py::test_soft_delete_keeps_versions_and_index_is_empty
+      - tests/unit/test_admin_skills.py::test_bad_package_is_rejected_and_disabled_service_is_503
+    see: docs/SKILLS.md
+
+  - id: REQ-273
+    title: 技能包激活必须四眼审批且禁止自批
+    given: 管理员 A 上传了一个技能版本
+    when: A 尝试批准或激活该版本
+    then: |
+      上传者不能批准自己的版本（SelfApprovalError）；只有 approver
+      批准且 approval_status=approved 后，owner/admin 才能激活；
+      pending/rejected 版本激活一律拒绝。
+    status: implemented
+    tests:
+      - tests/unit/test_admin_skills.py::test_four_eyes_upload_approve_activate_and_disable
+    see: docs/SKILLS.md
+
+  - id: REQ-274
+    title: 技能版本不可变且激活是原子索引切换
+    given: 一个已批准版本被激活，另有旧版本在服务
+    when: A2 写入 index.json 并更新 current_version
+    then: |
+      版本目录按 sha256 内容寻址且不可变；index.json 通过临时文件 + rename
+      原子替换；旧版本标记 superseded 并保留；部分失败时 current_version 不变。
+    status: implemented
+    tests:
+      - tests/unit/test_skill_package.py::test_store_package_is_content_addressed_and_idempotent
+      - tests/unit/test_skill_package.py::test_index_activation_and_removal_are_atomic
+      - tests/unit/test_admin_skills.py::test_four_eyes_upload_approve_activate_and_disable
+    see: docs/SKILLS.md
+
+  - id: REQ-275
+    title: 技能包校验拒绝恶意与超限包
+    given: 上传 zip 包，包含路径穿越、symlink、重复路径或超限内容
+    when: A2 解压并校验
+    then: |
+      拒绝 ..、绝对路径、反斜杠路径、symlink、加密条目、重复路径、
+      超限文件数与解压大小；私钥/token 模式命中即拒绝；错误可操作。
+    status: implemented
+    tests:
+      - tests/unit/test_skill_package.py::test_path_traversal_is_rejected
+      - tests/unit/test_skill_package.py::test_symlink_entry_is_rejected
+      - tests/unit/test_skill_package.py::test_duplicate_and_too_many_files_are_rejected
+      - tests/unit/test_skill_package.py::test_oversized_package_and_missing_manifest_are_rejected
+      - tests/unit/test_skill_package.py::test_bad_frontmatter_is_rejected
+      - tests/unit/test_admin_skills.py::test_bad_package_is_rejected_and_disabled_service_is_503
+    see: docs/SKILLS.md
+
+  - id: REQ-276
+    title: A3 只注入技能索引，正文按需读取
+    given: 管理员激活了一个技能，A3 挂载只读技能仓库
+    when: 一次 run 开始并进入 act
+    then: |
+      系统提示只含技能索引（名称/描述/何时使用），不含正文；
+      模型调用 skill_read 时才返回 SKILL.md 或 references；
+      skill_read 为 L0 只读工具，不执行包内脚本，不授予额外工具权限。
+    status: implemented
+    tests:
+      - tests/unit/test_skills_index.py::test_admin_overrides_builtin_and_is_loaded
+      - tests/unit/test_skills_index.py::test_index_selection_and_render_budget
+      - tests/unit/test_skills_tool.py::test_skill_read_is_registered_as_l0
+      - tests/unit/test_skills_tool.py::test_skill_read_returns_builtin_body_and_reports_unknown
+      - tests/unit/test_runtime_skills.py::test_skill_index_includes_builtin_skills
+      - tests/unit/test_nodes.py::test_skills_index_is_injected_after_project_instructions
+    see: docs/SKILLS.md
+
+  - id: REQ-277
+    title: 停用立即生效，软删保留版本与审计
+    given: 一个已激活技能需要下线或删除
+    when: owner/admin 停用或软删
+    then: |
+      停用立即从 index.json 移除并置 status=disabled；
+      软删置 status=deleted，版本目录、哈希与审批记录保留；
+      物理清理只允许 dry-run + --confirm 的维护工具。
+    status: implemented
+    tests:
+      - tests/unit/test_admin_skills.py::test_four_eyes_upload_approve_activate_and_disable
+      - tests/unit/test_admin_skills.py::test_soft_delete_keeps_versions_and_index_is_empty
+    see: docs/SKILLS.md
+
+  - id: REQ-278
+    title: 技能索引异常时只回退内置技能
+    given: AGENT_SKILLS_REPO 的 index.json 缺失、损坏或哈希不符
+    when: A3 启动或开始一次 run
+    then: |
+      只使用内置技能，不扫描仓库目录、不加载未索引版本；
+      记录告警与 skill_index_errors 类指标，运行继续而不是崩溃。
+    status: implemented
+    tests:
+      - tests/unit/test_skills_index.py::test_corrupt_or_hash_mismatched_index_falls_back_to_builtin
+      - tests/unit/test_skills_loader.py::test_admin_hash_is_verified_and_tamper_is_rejected
+    see: docs/SKILLS.md
+
+  - id: REQ-279
+    title: 管理端技能包页面
+    given: owner/admin/approver/auditor 登录管理端
+    when: 打开“技能”页面
+    then: |
+      按角色显示上传、审批、激活、停用与软删入口；上传后进入待审批；
+      审批人可预览待批 SKILL.md；上传者看不到自己版本的批准按钮；
+      写操作仍由后端 AdminDep/ApproverDep 判定，前端隐藏不构成授权。
+    status: partial
+    note: 页面、API 客户端、类型检查与前端单元测试已落地；Playwright E2E 待补。
+    see: docs/SKILLS.md
+
+  - id: REQ-280
+    title: 默认场景解析回退 general 且不改变行为
+    given: 未配置 AGENT_SCENARIO_PROFILE
+    when: 开始一次 run
+    then: |
+      scenario=general、scenario_source=fallback；
+      工作流选择、预算与验证行为与改动前一致；
+      run_start 审计记录场景来源。
+    status: implemented
+    tests:
+      - tests/unit/test_scenarios.py::test_default_is_general_fallback
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-281
+    title: 显式场景优先，非法值 fail-safe 回退
+    given: 用户显式指定 AGENT_SCENARIO_PROFILE
+    when: 该值在内置 profile 内 / 不在内置 profile 内
+    then: |
+      合法值 source=user、confidence=1.0；
+      非法值回退 general、source=invalid 并保留 requested；
+      两种情况都不中断运行、不扩大工具权限。
+    status: implemented
+    tests:
+      - tests/unit/test_scenarios.py::test_explicit_profile_wins
+      - tests/unit/test_scenarios.py::test_unknown_explicit_profile_falls_back
+    see: docs/adr/0044-scenario-profile-fail-safe-resolution.md
+
+  - id: REQ-282
+    title: 规则信号保守解析且网络实验不自动命中
+    given: 请求包含场景关键词与仓库文件数
+    when: 未显式指定场景
+    then: |
+      强信号命中且分数达标时 source=rule；
+      低分或冲突时回退 general；
+      network_lab 标记 requires_explicit，规则层永不自动选择。
+    status: implemented
+    tests:
+      - tests/unit/test_scenarios.py::test_rule_strong_hints_select_profile
+      - tests/unit/test_scenarios.py::test_network_lab_is_never_auto_selected
+      - tests/unit/test_scenarios.py::test_weak_signal_falls_back_to_general
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-283
+    title: 长任务 trace 可解释 worker 与任务图状态
+    given: 一次 long 评测运行完成
+    when: 读取新 baseline 或运行分析脚本
+    then: |
+      每个任务行包含 scenario、task_graph（角色/阶段/依赖/状态/尝试次数）
+      与 worker_outcomes（状态/摘要/超时/合并错误）；
+      分析脚本能标出 steps≤1、零写入、预算超限、test worker 失败等异常。
+    status: partial
+    note: P0 先补采集与分析；跨轮稳定性归因在后续阶段继续。
+    tests:
+      - tests/unit/test_eval_trace.py::test_task_graph_of_compacts_tasks
+      - tests/unit/test_eval_trace.py::test_worker_outcome_is_bounded
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-284
+    title: CLI 显式覆盖场景与执行路径
+    given: 用户在 CLI 传入 --scenario 或 --workflow
+    when: 开始一次 run
+    then: |
+      合法值写入 settings 并影响场景/执行路径；
+      未知值在启动前报错，不进入运行时；
+      --workflow orchestrated 仍受只读档/编排开关约束。
+    status: implemented
+    tests:
+      - tests/unit/test_cli_scenario_overrides.py::test_scenario_override_is_applied
+      - tests/unit/test_cli_scenario_overrides.py::test_workflow_override_is_applied
+      - tests/unit/test_cli_scenario_overrides.py::test_unknown_scenario_is_rejected
+      - tests/unit/test_runtime_stream.py::test_workflow_override_forces_orchestrated
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-285
+    title: 场景 profile 可收紧编排规模阈值
+    given: 场景显式给出 min_files，或仓库文件数低于全局阈值
+    when: 判断是否进入编排
+    then: |
+      显式 min_files 覆盖全局 orchestrator_min_files；
+      未显式给出时保持全局默认；
+      只允许 direct 的场景（如 script）强制走 direct。
+    status: implemented
+    tests:
+      - tests/unit/test_delegation_policy.py::test_should_orchestrate_honors_scenario_min_files
+      - tests/unit/test_runtime_stream.py::test_explicit_script_scenario_forces_direct
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-286
+    title: 场景短提示按显式/高置信注入
+    given: 场景为显式选择，或规则命中的置信度达到阈值
+    when: 组装 act 的系统提示
+    then: |
+      场景短提示插入项目指令之后、技能索引之前；
+      general 与低置信规则不注入；
+      关闭 AGENT_SCENARIO_PROMPTS_ENABLED 时显式场景也不注入。
+    status: implemented
+    tests:
+      - tests/unit/test_scenarios.py::test_scenario_prompt_exists_for_specialized_profiles
+      - tests/unit/test_scenarios.py::test_scenario_prompt_is_placed_after_project_instructions
+      - tests/unit/test_runtime_stream.py::test_scenario_is_injected_and_audited
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-287
+    title: workflow 结构化调用可返回场景建议
+    given: AGENT_SCENARIO_LLM_RESOLVE=true 且规则未命中场景
+    when: 编排器调用模型选择 workflow
+    then: |
+      同一次结构化调用可返回 scenario；
+      只有合法且非 general 的值才写入 state，source=llm；
+      显式或规则已确定的场景不被覆盖。
+    status: implemented
+    tests:
+      - tests/unit/test_orchestrator.py::test_workflow_plan_carries_scenario_suggestion
+      - tests/unit/test_orchestrator.py::test_select_workflow_refines_fallback_scenario_when_enabled
+      - tests/unit/test_orchestrator.py::test_select_workflow_does_not_override_explicit_scenario
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-288
+    title: shell 改动可检测并被 review 看见
+    given: 写会话且工作区是 git 仓库
+    when: shell_exec 执行后工作区发生变化
+    then: |
+      设置 dirty/run_dirty 并记录 shell_mutated_paths；
+      review 产生 shell-mutation-unreviewed 告警而不是报告 clean；
+      不把 shell 改动当成 file_dirty/源码写入的证明。
+    status: implemented
+    tests:
+      - tests/unit/test_nodes.py::test_parse_git_status_porcelain_extracts_paths
+      - tests/unit/test_nodes.py::test_shell_detects_workspace_changes_without_snapshot
+      - tests/unit/test_nodes.py::test_shell_detection_is_disabled_without_write_access
+      - tests/unit/test_review.py::test_shell_mutations_are_reported_as_unreviewed
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-289
+    title: 验证适配器覆盖多生态且优先级稳定
+    given: 仓库包含 Cargo/Go/Python/Node/JVM/.NET/CMake/Make 中的一种或多种清单
+    when: 探测验证命令
+    then: |
+      按固定优先级选择适配器，polyglot 仓库先命中更具体生态；
+      Manifest 派生命令标记 manifest_derived；
+      没有测试命令时回退语法检查而不是静默通过。
+    status: implemented
+    tests:
+      - tests/unit/test_verify_adapters.py::test_cargo_wins_over_python_and_node
+      - tests/unit/test_verify_adapters.py::test_python_project_uses_project_interpreter
+      - tests/unit/test_verify_adapters.py::test_dotnet_and_cmake_are_detected
+      - tests/unit/test_verify_adapters.py::test_python_syntax_fallback
+    see: docs/adr/0045-verification-adapters-and-manifest-policy.md
+
+  - id: REQ-290
+    title: 自动 verify 跳过 manifest 命令
+    given: 工作区只有 package.json/ Makefile 等 manifest 命令
+    when: 自动 verify 以 allow_manifest=False 探测
+    then: |
+      npm/pnpm/yarn/make 与仓库内 wrapper 被跳过；
+      系统固定命令（cargo/go/pytest/jest/vitest/mvn/gradle/dotnet/cmake）可用；
+      走审批的 run_tests 仍可使用 manifest 命令。
+    status: implemented
+    tests:
+      - tests/unit/test_verify_adapters.py::test_npm_manifest_is_skipped_by_auto_verify
+      - tests/unit/test_verify_adapters.py::test_make_is_skipped_by_auto_verify
+      - tests/unit/test_verify_adapters.py::test_gradle_wrapper_is_manifest_derived
+      - tests/unit/test_verify_adapters.py::test_jest_is_host_fixed_and_selectable
+    see: docs/adr/0045-verification-adapters-and-manifest-policy.md
+
+  - id: REQ-291
+    title: 失败子集重跑只接受安全测试标识
+    given: 上一次验证失败并记录了失败测试
+    when: repair 需要只重跑失败用例
+    then: |
+      pytest 只接受白名单 nodeid；
+      Jest/Vitest 只接受安全的 *.test.* / *.spec.* 路径；
+      其它适配器或非法标识退回完整套件，不拼接任意参数。
+    status: implemented
+    tests:
+      - tests/unit/test_verify_adapters.py::test_jest_selected_command_accepts_only_safe_test_paths
+      - tests/unit/test_verify_adapters.py::test_jest_selected_command_rejects_non_test_paths
+      - tests/unit/test_failure_signature.py::test_selected_command_refuses_unsafe_nodeids
+    see: docs/adr/0045-verification-adapters-and-manifest-policy.md
+
+  - id: REQ-292
+    title: 多生态失败输出可结构化并参与签名
+    given: 测试输出来自 Jest/Gradle/Maven/.NET/CTest
+    when: 解析失败测试与失败签名
+    then: |
+      能提取安全形状的失败测试 id；
+      非法/越界标识被丢弃；
+      无失败时签名仍为空，不把“没验证”当通过。
+    status: implemented
+    tests:
+      - tests/unit/test_verify_adapters.py::test_parses_other_ecosystem_failures
+      - tests/unit/test_failure_signature.py::test_signature_is_empty_when_verification_passed
+      - tests/unit/test_failure_signature.py::test_rejects_unsafe_nodeids
+    see: docs/adr/0045-verification-adapters-and-manifest-policy.md
+
+  - id: REQ-293
+    title: TypeScript 语法兜底不冒充行为验证
+    given: 项目有 tsconfig.json 与本地 tsc，但没有可识别的测试运行器
+    when: 自动 verify 探测命令
+    then: |
+      生成 tsc --noEmit 并标记 kind=syntax；
+      VerifyResult.kind 保持 syntax，不把语法通过记成 tests 通过；
+      有测试运行器时测试适配器优先。
+    status: implemented
+    tests:
+      - tests/unit/test_verify_adapters.py::test_typescript_syntax_fallback
+      - tests/unit/test_verify_adapters.py::test_jest_is_host_fixed_and_selectable
+    see: docs/adr/0045-verification-adapters-and-manifest-policy.md
+
+  - id: REQ-294
+    title: 网络实验档必须显式开启且目标受 CIDR 限制
+    given: AGENT_NET_PROFILE=lab 且配置了 AGENT_NET_ALLOW_CIDRS
+    when: 模型请求 ping/curl/dig 等实验命令
+    then: |
+      目标为白名单内 IP 时降为 L2；
+      目标在白名单外或为主机名时回退原策略（通常 L3）；
+      未配置 lab 或 CIDR 时行为与原先完全一致。
+    status: implemented
+    tests:
+      - tests/unit/test_lab_network.py::test_ping_inside_allowed_cidr_is_l2
+      - tests/unit/test_lab_network.py::test_ping_outside_or_hostname_falls_back
+      - tests/unit/test_lab_network.py::test_default_policy_is_unchanged
+      - tests/unit/test_lab_network.py::test_lab_config_requires_cidrs_and_valid_values
+    see: docs/adr/0046-explicit-network-lab-profile.md
+
+  - id: REQ-295
+    title: 网络实验档不放宽危险模式与写文件选项
+    given: lab 档已启用
+    when: 命令包含 iptables 或 curl -o/-O/-T、tcpdump -w 等
+    then: |
+      危险模式仍判 L3；
+      写文件/读文件选项不被 lab 守卫放行；
+      tcpdump 默认关闭，开启后也只允许 stdout。
+    status: implemented
+    tests:
+      - tests/unit/test_lab_network.py::test_curl_cannot_write_files_through_lab_policy
+      - tests/unit/test_lab_network.py::test_danger_patterns_are_not_overridden
+      - tests/unit/test_lab_network.py::test_capture_is_off_by_default_and_never_writes
+    see: docs/adr/0046-explicit-network-lab-profile.md
+
+  - id: REQ-296
+    title: 最终答复可选语义核对默认关闭
+    given: 未开启 AGENT_ANSWER_JUDGE_ENABLED
+    when: 一次 run 收尾
+    then: |
+      不额外调用模型，答复与 grounding 指标与原先一致；
+      开启后只核对一次，证据仅取本轮工具结果/编排交接；
+      judge 失败或空证据时退化为没有核对结果。
+    status: implemented
+    tests:
+      - tests/unit/test_answer_checks.py::test_judge_answer_returns_structured_result
+      - tests/unit/test_answer_checks.py::test_judge_answer_returns_empty_on_error_or_empty_evidence
+      - tests/unit/test_nodes_llm.py::test_respond_returns_grounding_evidence_increment
+      - tests/unit/test_nodes_llm.py::test_respond_judge_appends_unsupported_note
+    see: docs/adr/0047-optional-answer-judge-and-strict-grounding.md
+
+  - id: REQ-297
+    title: 严格证据模式最多重写一次
+    given: AGENT_ANSWER_STRICT_GROUNDING=true
+    when: 最终答复包含无证据引用
+    then: |
+      调用模型重写一次并替换原答复；
+      重写失败或结果为空时保留原答复；
+      不循环重试，grounding_evidence 记录 rewritten。
+    status: implemented
+    tests:
+      - tests/unit/test_nodes_llm.py::test_respond_strict_grounding_rewrites_once
+    see: docs/adr/0047-optional-answer-judge-and-strict-grounding.md
+
+  - id: REQ-298
+    title: 语义核对结果可观测但不泄露证据正文
+    given: 语义核对开启
+    when: judge 返回未被证据支持的断言
+    then: |
+      答复末尾追加系统提示，列出断言摘要；
+      state 写入 grounding_judge（unsupported/note），不写证据原文；
+      grounding_evidence 记录 judge_unsupported 计数。
+    status: implemented
+    tests:
+      - tests/unit/test_answer_checks.py::test_judge_note_limits_and_formats
+      - tests/unit/test_nodes_llm.py::test_respond_judge_appends_unsupported_note
+    see: docs/adr/0047-optional-answer-judge-and-strict-grounding.md
+
+  - id: REQ-299
+    title: 场景化评测套件覆盖六类工作形态
+    given: 运行 scenario 套件
+    when: 列出或执行任务
+    then: |
+      包含企业计费、遗留折扣、工业联锁、脚本 CLI、测试边界、路由解析
+      六类任务；每个任务显式指定 scenario profile；
+      任务定义包含可见测试、隐藏测试与参考解。
+    status: implemented
+    tests:
+      - tests/unit/test_eval_scenario.py::test_scenario_ids_and_profiles_are_valid
+    see: tests/eval/README.md
+
+  - id: REQ-300
+    title: 场景任务种子失败且参考解通过
+    given: 场景任务的种子与参考解
+    when: 在宿主 Python 上执行 unittest 判定
+    then: |
+      种子状态判定失败（隐藏测试未满足）；
+      应用参考解后判定通过；
+      不需要 WSL 或模型即可做双向自检。
+    status: implemented
+    tests:
+      - tests/unit/test_eval_scenario.py::test_seed_fails_and_reference_passes
+    see: tests/eval/README.md
+
+  - id: REQ-301
+    title: 评测 trace 记录写入意图与预算中止
+    given: 一次评测运行完成
+    when: 读取新 baseline 或分析脚本
+    then: |
+      任务行包含 plan_kinds、write_expected、file_dirty、code_dirty、
+      empty_step_nudged、budget_abort；
+      分析脚本能标出“计划要写但未写源码”、预算中止等异常。
+    status: implemented
+    tests:
+      - tests/unit/test_eval_trace.py::test_task_graph_of_compacts_tasks
+      - tests/unit/test_eval_scenario.py::test_scenario_ids_and_profiles_are_valid
+    see: docs/rfc/0013-scenario-profiles-and-capability-adapters.md
+
+  - id: REQ-302
+    title: 机制指标包含验证覆盖与 worker 成功率
+    given: 一次评测运行完成
+    when: 查看 mechanism 汇总
+    then: |
+      verification_coverage 表示有验证结果的任务占比；
+      worker_success_rate 表示 worker success 占全部 worker 状态的比例；
+      缺失值仍保持 None/0 口径，不伪造成通过。
+    status: implemented
+    tests:
+      - tests/unit/test_eval_trace.py::test_mechanism_summary_reports_scenarios_and_timeouts
+    see: tests/eval/README.md

@@ -22,6 +22,11 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]")
 
 
 def _sgr(match: re.Match[str]) -> str:
+    """只放行纯数字参数的 SGR 颜色序列，其余 CSI 一律删除。
+
+    空参数（``ESC[m``）等价于重置，统一改写成 ``ESC[0m``；带私有参数
+    （``?``）或子参数（``:``）的序列可能是光标/模式设置，必须丢弃。
+    """
     params, intermediates, final = match.group(1, 2, 3)
     if final != "m" or intermediates or "?" in params or ":" in params:
         return ""

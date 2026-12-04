@@ -27,6 +27,7 @@ from harness import (
 
 
 def _prompt(text: str) -> str:
+    """在任务描述后追加统一约束：跑通自带测试、别改测试、改动落源码。"""
     return (
         f"项目就在当前工作目录。{text}\n"
         "请让项目自带的测试全部通过。测试文件不要改"
@@ -43,6 +44,11 @@ def _task(
     reference: dict[str, str],
     hidden_tests: dict[str, str] | None = None,
 ) -> EvalTask:
+    """构造一个 hard 任务：固定 DEEP 档与 300s 超时，prompt 加统一约束。
+
+    `reference` 必须是能通过判定的参考解；`hidden_tests` 为空表示判定只看可见
+    测试，非空则用于「可见测试全绿、需求未覆盖」的 spec 类任务。
+    """
     return EvalTask(
         id=task_id,
         category=category,
@@ -57,6 +63,8 @@ def _task(
     )
 
 
+# 14 个 hard 任务，按「并发 / 需求未覆盖 / 多层贯通 / 排障 / 性能」分组；每项都
+# 带可见测试与隐藏测试，`reference` 是通过判定的参考解。
 TASKS_HARD: list[EvalTask] = [
     # ------------------------------------------------------------------
     # 并发 / 竞态

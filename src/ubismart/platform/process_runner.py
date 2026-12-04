@@ -51,6 +51,11 @@ def _child_entry(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> None:
+    """子进程入口：执行 `func` 并把结果或异常经管道回传父进程。
+
+    任何 `BaseException` 都被捕获并序列化回传，避免子进程静默退出让父进程
+    只看到一个空的 EOF。
+    """
     try:
         result = func(*args, **kwargs)
     except BaseException as exc:  # noqa: BLE001 - 子进程边界必须回传失败

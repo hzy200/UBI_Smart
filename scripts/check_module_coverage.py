@@ -24,6 +24,7 @@ BUDGET_PATH = Path(__file__).resolve().parent / "coverage_budget.json"
 
 
 def _relative(filename: str) -> str:
+    """``src/ubismart/<module>/x.py`` → ``<module>/x.py``，便于按预算键匹配。"""
     text = str(filename).replace("\\", "/")
     marker = "ubismart/"
     index = text.rfind(marker)
@@ -31,6 +32,7 @@ def _relative(filename: str) -> str:
 
 
 def _pct(entry: dict) -> float:
+    """从覆盖率条目的 summary 计算百分比；无语句视为 100%。"""
     summary = entry.get("summary") or {}
     statements = int(summary.get("num_statements") or 0)
     if statements == 0:
@@ -40,6 +42,7 @@ def _pct(entry: dict) -> float:
 
 
 def _load_budget(path: Path) -> dict:
+    """读取并校验预算文件结构；读不到或格式非法时 ``SystemExit``。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -52,6 +55,7 @@ def _load_budget(path: Path) -> dict:
 
 
 def _measure(report: dict, modules: dict[str, float]) -> dict[str, float]:
+    """从覆盖率报告中筛出受预算约束的模块，返回「模块 -> 实测百分比」。"""
     files = report.get("files") or {}
     measured: dict[str, float] = {}
     for filename, entry in files.items():
@@ -67,6 +71,7 @@ def _print_table(
     target: float,
     wsl_gated: set[str],
 ) -> None:
+    """逐模块打印实测值、下限、目标，并标注低于目标与 WSL 门禁模块。"""
     for module in sorted(floors):
         actual = measured.get(module)
         if actual is None:
@@ -83,6 +88,11 @@ def _print_table(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """棘轮入口：低于下限返回 1，通过返回 0。
+
+    ``--update`` 按现状抬高下限（只升不降，留 1pp 余量抗平台噪声）；
+    下调需 ``--force``。``--strict-target`` 让低于目标也算失败。
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", default="coverage.json")
     parser.add_argument("--budget", default=str(BUDGET_PATH))

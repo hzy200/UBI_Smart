@@ -302,6 +302,50 @@
       metricName: "\u6307\u6807",
       metricValue: "\u503C",
       providersHint: "Provider \u5217\u8868\u6765\u81EA\u90E8\u7F72\u73AF\u5883\uFF08AGENT_LLM_PROVIDERS\uFF09\uFF1B\u6BCF\u4E2A\u7528\u6237\u7684 Key \u5728\u201C\u7528\u6237 \u2192 \u7BA1\u7406\u201D\u4E2D\u5355\u72EC\u914D\u7F6E\u3002",
+      navSkills: "\u6280\u80FD",
+      hintSkills: "\u7BA1\u7406\u5458\u4E0A\u4F20\u3001\u56DB\u773C\u5BA1\u6279\u4E0E\u7248\u672C\u56DE\u6EDA\u3002",
+      skillsHint: "\u6280\u80FD\u5305\u7531\u7BA1\u7406\u5458\u7EDF\u4E00\u4E0A\u4F20\uFF1Bapprover \u6279\u51C6\u540E\u7531 owner/admin \u6FC0\u6D3B\uFF0CA3 \u53EA\u8BFB\u6D88\u8D39\u3002",
+      skillsUpload: "\u4E0A\u4F20\u6280\u80FD\u5305",
+      skillsUploadHint: "zip \u5305\uFF0C\u6839\u76EE\u5F55\u5FC5\u987B\u5305\u542B SKILL.md\uFF1B\u4E0A\u4F20\u540E\u8FDB\u5165\u5F85\u5BA1\u6279\u3002",
+      skillsChooseFile: "\u9009\u62E9 zip \u6587\u4EF6",
+      skillsUploading: "\u4E0A\u4F20\u4E2D\u2026",
+      noSkillsTitle: "\u8FD8\u6CA1\u6709\u6280\u80FD\u5305",
+      noSkillsHint: "\u4E0A\u4F20\u7B2C\u4E00\u4E2A zip \u5305\u540E\uFF0C\u6279\u51C6\u5E76\u6FC0\u6D3B\u5373\u53EF\u5728\u8FD0\u884C\u4E2D\u4F7F\u7528\u3002",
+      skillCurrentVersion: "\u5F53\u524D\u7248\u672C",
+      skillVersion: "\u7248\u672C",
+      skillUploadedBy: "\u4E0A\u4F20\u8005",
+      skillApprovedBy: "\u6279\u51C6\u8005",
+      skillFileCount: "\u6587\u4EF6\u6570",
+      skillSize: "\u5927\u5C0F",
+      skillStatusActive: "\u5DF2\u542F\u7528",
+      skillStatusDisabled: "\u5DF2\u505C\u7528",
+      skillStatusDeleted: "\u5DF2\u5220\u9664",
+      skillApprovalPending: "\u5F85\u5BA1\u6279",
+      skillApprovalApproved: "\u5DF2\u6279\u51C6",
+      skillApprovalRejected: "\u5DF2\u62D2\u7EDD",
+      skillApproval: "\u5BA1\u6279",
+      skillState: "\u72B6\u6001",
+      skillStateInactive: "\u672A\u6FC0\u6D3B",
+      skillStateActive: "\u4F7F\u7528\u4E2D",
+      skillStateSuperseded: "\u5DF2\u88AB\u66FF\u6362",
+      skillApprove: "\u6279\u51C6",
+      skillReject: "\u62D2\u7EDD",
+      skillActivate: "\u6FC0\u6D3B",
+      skillDisable: "\u505C\u7528",
+      skillDelete: "\u5220\u9664",
+      skillPreview: "\u9884\u89C8",
+      skillClose: "\u5173\u95ED",
+      skillSelfApproval: "\u4E0A\u4F20\u8005\u4E0D\u80FD\u6279\u51C6\u81EA\u5DF1\u7684\u7248\u672C",
+      skillConfirmDisableTitle: "\u505C\u7528\u6280\u80FD",
+      skillConfirmDisableMessage: "\u505C\u7528\u540E A3 \u4F1A\u7ACB\u5373\u4ECE\u7D22\u5F15\u79FB\u9664\u8BE5\u6280\u80FD\uFF1B\u7248\u672C\u4ECD\u4FDD\u7559\u3002",
+      skillConfirmDeleteTitle: "\u8F6F\u5220\u6280\u80FD",
+      skillConfirmDeleteMessage: "\u53EA\u5199 tombstone \u5E76\u4ECE\u7D22\u5F15\u79FB\u9664\uFF1B\u7248\u672C\u4E0E\u5BA1\u6279\u8BB0\u5F55\u4FDD\u7559\u3002",
+      skillUploaded: "\u6280\u80FD\u5305\u5DF2\u4E0A\u4F20\uFF0C\u7B49\u5F85\u5BA1\u6279",
+      skillApproved: "\u5DF2\u6279\u51C6",
+      skillRejected: "\u5DF2\u62D2\u7EDD",
+      skillActivated: "\u5DF2\u6FC0\u6D3B",
+      skillDisabled: "\u5DF2\u505C\u7528",
+      skillDeleted: "\u5DF2\u8F6F\u5220",
       noProvidersTitle: "\u90E8\u7F72\u672A\u914D\u7F6E provider",
       noProvidersHint: "\u5728 AGENT_LLM_PROVIDERS \u4E2D\u914D\u7F6E\u540E\u91CD\u542F Web \u670D\u52A1\u3002",
       modelUnset: "\u672A\u6307\u5B9A\u6A21\u578B",
@@ -1103,6 +1147,50 @@
       metricName: "Metric",
       metricValue: "Value",
       providersHint: "Providers come from AGENT_LLM_PROVIDERS; per-user keys are configured under Users \u2192 Manage.",
+      navSkills: "Skills",
+      hintSkills: "Admin uploads, four-eyes approval and version rollback.",
+      skillsHint: "Admins upload skill packages; an approver approves, then owner/admin activates. A3 consumes them read-only.",
+      skillsUpload: "Upload skill package",
+      skillsUploadHint: "A zip with SKILL.md at its root; it enters pending approval after upload.",
+      skillsChooseFile: "Choose zip file",
+      skillsUploading: "Uploading\u2026",
+      noSkillsTitle: "No skill packages yet",
+      noSkillsHint: "Upload a zip, approve it, then activate it for runtime use.",
+      skillCurrentVersion: "Current version",
+      skillVersion: "Version",
+      skillUploadedBy: "Uploaded by",
+      skillApprovedBy: "Approved by",
+      skillFileCount: "Files",
+      skillSize: "Size",
+      skillStatusActive: "Active",
+      skillStatusDisabled: "Disabled",
+      skillStatusDeleted: "Deleted",
+      skillApprovalPending: "Pending",
+      skillApprovalApproved: "Approved",
+      skillApprovalRejected: "Rejected",
+      skillApproval: "Approval",
+      skillState: "State",
+      skillStateInactive: "Inactive",
+      skillStateActive: "In use",
+      skillStateSuperseded: "Superseded",
+      skillApprove: "Approve",
+      skillReject: "Reject",
+      skillActivate: "Activate",
+      skillDisable: "Disable",
+      skillDelete: "Delete",
+      skillPreview: "Preview",
+      skillClose: "Close",
+      skillSelfApproval: "Uploaders cannot approve their own version",
+      skillConfirmDisableTitle: "Disable skill",
+      skillConfirmDisableMessage: "A3 removes it from the index immediately; versions are retained.",
+      skillConfirmDeleteTitle: "Soft-delete skill",
+      skillConfirmDeleteMessage: "Writes a tombstone and removes it from the index; versions and approvals are retained.",
+      skillUploaded: "Skill uploaded, pending approval",
+      skillApproved: "Approved",
+      skillRejected: "Rejected",
+      skillActivated: "Activated",
+      skillDisabled: "Disabled",
+      skillDeleted: "Soft-deleted",
       noProvidersTitle: "No providers configured",
       noProvidersHint: "Configure AGENT_LLM_PROVIDERS and restart the web service.",
       modelUnset: "No model",
@@ -4904,7 +4992,9 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         this.sessionFormOpen = true;
         this.toastMessage(sessionCreateProjectHint(this.projects.length));
         this.$nextTick(() => {
-          const select = document.querySelector(".session-form select");
+          const select = document.querySelector(
+            ".session-form select"
+          );
           if (select) select.focus();
         });
         return void 0;
@@ -5803,7 +5893,9 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
         tokenBuffers.set(this._currentMessage.id, "");
       }
       const id = this._currentMessage.id;
-      tokenBuffers.set(id, (tokenBuffers.get(id) || "") + text);
+      const buffered = (tokenBuffers.get(id) || "") + text;
+      tokenBuffers.set(id, buffered);
+      const delay = buffered.length > 16e3 ? 150 : buffered.length > 4e3 ? 80 : 40;
       const view = this.activeView;
       if (renderTimers.has(id)) return;
       renderTimers.set(id, setTimeout(() => {
@@ -5821,7 +5913,7 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
           this.decorateMessage(target);
         }
         if (view === this.activeView) this.scrollBottom(false);
-      }, 40));
+      }, delay));
     },
     flushAssistantToken(id) {
       const timer = renderTimers.get(id);
@@ -5930,7 +6022,10 @@ Agent Python\uFF1A${data.agent_python} \xB7 ${data.agent_version}
     },
     scrollBottom(force = true) {
       if (this._isBackgroundApply) return;
+      if (this._scrollTickScheduled) return;
+      this._scrollTickScheduled = true;
       this.$nextTick(() => {
+        this._scrollTickScheduled = false;
         const element = this.$refs.transcript;
         if (!element) return;
         if (!force && this.showJumpLatest) return;

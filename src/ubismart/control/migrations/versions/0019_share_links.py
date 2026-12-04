@@ -6,6 +6,9 @@ Create Date: 2026-10-29
 
 Additive only. Payload is the already-redacted snapshot; the URL token is
 stored as sha256 only.
+
+新增 `control_share_links`：只读分享链接，保存已脱敏的快照 payload、
+token 哈希、过期/撤销时间与浏览次数。
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ depends_on = None
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -33,6 +37,7 @@ def _set_version(value: str) -> None:
 
 
 def upgrade() -> None:
+    """按现状创建分享链接表（离线只回写版本号），版本号置 19。"""
     if op.get_context().as_sql:
         _set_version("19")
         return
@@ -62,6 +67,7 @@ def upgrade() -> None:
             sa.Column(
                 "title", sa.String(160), nullable=False, server_default=""
             ),
+            # payload 是脱敏后的只读快照，不随会话后续变化。
             sa.Column("payload", sa.Text(), nullable=False),
             sa.Column(
                 "created_at",
@@ -87,6 +93,7 @@ def upgrade() -> None:
                 nullable=False,
                 server_default="0",
             ),
+            # token 哈希唯一；URL 中的明文 token 从不入库。
             sa.UniqueConstraint(
                 "token_hash", name="uq_share_token_hash"
             ),
@@ -110,5 +117,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """删除分享链接表，版本号回到 18。"""
     op.drop_table("control_share_links")
     _set_version("18")

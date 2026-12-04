@@ -19,6 +19,7 @@ from ubismart.library.store import LibraryStore
 
 
 def test_bm25_prefers_matching_terms_and_term_frequency() -> None:
+    """BM25 让命中查询词、且词频更高的文档排在前，完全无关的文档得 0 分。"""
     query = tokens("alpha")
     docs = [
         token_counts("alpha alpha alpha"),
@@ -31,6 +32,7 @@ def test_bm25_prefers_matching_terms_and_term_frequency() -> None:
 
 
 def test_rrf_fuses_rankings_without_score_normalization() -> None:
+    """RRF 只按排名融合，不依赖原始分数尺度；两路第一名并列。"""
     fused = rrf_scores([[0, 1], [1, 0]], 2)
     assert fused[0] == fused[1]
     only_first = rrf_scores([[0], [0]], 2)
@@ -38,6 +40,7 @@ def test_rrf_fuses_rankings_without_score_normalization() -> None:
 
 
 def test_mmr_diversifies_near_duplicate_hits() -> None:
+    """MMR 在相关性相近时优先选与已选项差异大的结果，避免内容重复。"""
     hits = [
         {"text": "alpha beta gamma", "_relevance": 1.0},
         {"text": "alpha beta gamma delta", "_relevance": 0.95},
@@ -49,6 +52,7 @@ def test_mmr_diversifies_near_duplicate_hits() -> None:
 
 
 def test_rerank_prefers_exact_phrase_in_name() -> None:
+    """rerank 对名称/正文中出现完整查询短语的结果加权提升排序。"""
     hits = [
         {"text": "general text", "name": "other.md", "_relevance": 1.0},
         {"text": "general text", "name": "HTTPS 规范.md", "_relevance": 1.0},
@@ -59,6 +63,7 @@ def test_rerank_prefers_exact_phrase_in_name() -> None:
 
 
 def test_tags_pagination_and_detail() -> None:
+    """按标签过滤、分页与详情接口：总数、翻页不重样、详情含块与大纲。"""
     store = LibraryStore(MemoryFs("/lib"), "/lib")
     first = store.ingest("a.md", b"# A\n\nalpha")
     second = store.ingest("b.md", b"# B\n\nbeta")
@@ -82,6 +87,7 @@ def test_tags_pagination_and_detail() -> None:
 
 
 def test_library_query_eval_set_recall() -> None:
+    """小型评测集上 lexical 检索的 recall@3 必须 ≥ 0.75，作为召回质量下限。"""
     path = (
         Path(__file__).resolve().parents[2]
         / "tests"

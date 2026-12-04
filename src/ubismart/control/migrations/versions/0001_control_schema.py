@@ -6,6 +6,13 @@ Create Date: 2026-10-24
 
 与 `ubismart.control.schema.Base` 对齐。旧库（Phase B 用 create_all
 建的）由 migrate.upgrade 先 stamp 到这个版本，不重复建表。
+
+引入控制面的最小骨架：
+- `control_meta`：schema 版本等键值元数据；
+- `control_sessions` / `control_runs`：会话目录与运行索引（租户前缀主键）；
+- `control_audit_index`：A3 审计哈希链的查询索引，不存放审计原文；
+- `control_provider_profiles`：Provider 档案（不含 Key）；
+- `control_usage_daily`：按 租户/天/provider/model 聚合的用量。
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    """建立控制面基线表、索引，并写入 schema_version=1。"""
     op.create_table(
         "control_meta",
         sa.Column("key", sa.String(64), primary_key=True),
@@ -112,6 +120,7 @@ def upgrade() -> None:
             "record_hash", sa.String(64), nullable=False, server_default=""
         ),
     )
+    # (tenant, thread_id) 前缀 + ts，用于按会话时间线回查审计索引行。
     op.create_index(
         "ix_control_audit_tenant_thread",
         "control_audit_index",
@@ -150,11 +159,14 @@ def upgrade() -> None:
         sa.Column(
             "updated_at", sa.String(32), nullable=False, server_default=""
         ),
+        # 同一租户下 Provider 名称唯一（主键已含二者，此约束显式留名便于排障）。
         sa.UniqueConstraint(
             "tenant", "name", name="uq_provider_tenant_name"
         ),
     )
 
+    # 复合主键 (tenant, day, provider, model) 天然按租户/天/模型分桶，
+    # 与后续按用户聚分的 control_user_usage_daily 是两条不同口径。
     op.create_table(
         "control_usage_daily",
         sa.Column("tenant", sa.String(128), primary_key=True),
@@ -182,6 +194,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """按依赖倒序删除基线表与索引，回到空库。"""
     op.drop_table("control_usage_daily")
     op.drop_table("control_provider_profiles")
     op.drop_index(

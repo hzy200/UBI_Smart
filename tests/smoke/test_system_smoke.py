@@ -45,6 +45,7 @@ CORE_MODULES = (
 
 
 def _settings(tmp_path: Path) -> Settings:
+    """构造冒烟专用配置：临时目录、内存 checkpoint 与假 key，避开宿主环境。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -63,6 +64,7 @@ def test_core_modules_import(name: str) -> None:
 
 
 def test_a2_web_health_and_session(tmp_path: Path) -> None:
+    """A2 Web 能建应用、健康检查通过，并能创建与列出会话。"""
     client = TestClient(web.create_app(_settings(tmp_path)))
 
     health = client.get("/healthz")
@@ -81,6 +83,7 @@ def test_a2_web_health_and_session(tmp_path: Path) -> None:
 
 
 def test_a2_workspace_registry_smoke(tmp_path: Path) -> None:
+    """工作区注册表能创建本地导入工作区、绑定会话并查询 revision。"""
     settings = _settings(tmp_path).model_copy(
         update={
             "workspace_registry": True,
@@ -118,12 +121,14 @@ def test_a2_workspace_registry_smoke(tmp_path: Path) -> None:
 def test_a3_requires_internal_token(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """A3 缺少内部 token 时拒绝启动，避免无鉴权暴露服务。"""
     monkeypatch.delenv("AGENT_INTERNAL_TOKEN", raising=False)
     with pytest.raises(ValueError, match="AGENT_INTERNAL_TOKEN"):
         agent_server.create_agent_app(_settings(tmp_path), token="")
 
 
 def test_a3_health_and_meta_auth(tmp_path: Path) -> None:
+    """A3 健康检查可匿名访问，而 /v1/meta 必须带 Bearer token。"""
     client = TestClient(
         agent_server.create_agent_app(_settings(tmp_path), token="smoke-token")
     )
@@ -141,6 +146,7 @@ def test_a3_health_and_meta_auth(tmp_path: Path) -> None:
 
 
 def test_audit_write_and_redact_smoke(tmp_path: Path) -> None:
+    """审计落盘时把疑似密钥替换为 REDACTED，不写明文秘密。"""
     secret = "sk-smoke-SECRET-0123456789"
     logger = AuditLogger(tmp_path)
     logger.write(
@@ -161,6 +167,7 @@ def test_audit_write_and_redact_smoke(tmp_path: Path) -> None:
 
 
 def test_workspace_browse_smoke(tmp_path: Path) -> None:
+    """工作区浏览能列出目录并读取文本文件内容。"""
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "hello.txt").write_text("hi", encoding="utf-8")

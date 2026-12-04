@@ -1,4 +1,7 @@
-"""M4：恢复中心返回真实待审批数量。"""
+"""M4：恢复中心返回真实待审批数量。
+
+写入一条「运行中被打断」的审计记录，再通过 /v1/recovery 查询恢复项，
+验证状态、可恢复标记以及从 runtime 取得的待审批数。"""
 
 from __future__ import annotations
 
@@ -15,15 +18,20 @@ from ubismart.servers.agent_server_routes.state import (
 
 
 class _Runtime:
+    """假 runtime：固定返回两条待审批。"""
+
     async def pending_approvals(self, thread_id: str):
+        """固定返回两条待审批。"""
         return [{"call_id": "c1"}, {"call_id": "c2"}]
 
 
 async def _close(_runtime) -> None:
+    """关闭 runtime 的空实现。"""
     return None
 
 
 def _app(tmp_path) -> TestClient:
+    """构造带一条打断审计记录的恢复中心应用。"""
     audit_dir = tmp_path / "audit"
     logger = AuditLogger(audit_dir)
     logger.write(
@@ -53,6 +61,7 @@ def _app(tmp_path) -> TestClient:
 
 
 def test_recovery_counts_pending_approvals(tmp_path) -> None:
+    """恢复项标记为 interrupted/可恢复，并带上真实的待审批数量 2。"""
     response = _app(tmp_path).get("/v1/recovery")
     assert response.status_code == 200
     items = response.json()["items"]

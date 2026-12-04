@@ -49,6 +49,7 @@ class SnapshotMixin:
     # 以及宿主自己的 `_audit()`。
 
     def _sandbox_fs(self) -> SandboxFs:
+        """惰性构建并缓存 `SandboxFs`，供快照与上传复用同一路径校验层。"""
         if self._fs is None:
             self._fs = SandboxFs(self._sandbox, self.workspace)
         return self._fs
@@ -68,6 +69,7 @@ class SnapshotMixin:
         return self._snapshots
 
     def list_snapshots(self, *, limit: int = 20) -> list[SnapshotEntry]:
+        """列出最近的快照（默认 20 条），供 `/undo` 列表展示。"""
         return self.snapshots.list(limit=limit)
 
     def prune_snapshots(self) -> list[str]:
@@ -94,6 +96,7 @@ class SnapshotMixin:
 
         # 解析失败同样要记账：用户以为回滚了但没回滚，审计里不能留空白
         def _failed(message: str) -> RestoreResult:
+            """构造失败的回滚结果，并记录回滚审计。"""
             result = RestoreResult(ok=False, path=path or "", message=message)
             self._audit_rollback(result, snapshot_id or "")
             return result
@@ -200,6 +203,7 @@ class SnapshotMixin:
         return "\n".join(chunk for chunk in chunks if chunk.strip())
 
     def _audit_rollback(self, result: RestoreResult, requested_id: str) -> None:
+        """把一次回滚（成功或失败）写进审计；失败也必须留痕。"""
         self._audit(
             AuditRecord(
                 ts=now_iso(),

@@ -118,7 +118,7 @@ agent sandbox-init    # 创建沙箱工作区
 配置与运行：
 
 ```bash
-agent init            # 或 cp .env.example .env，填入 DEEPSEEK_API_KEY
+agent init            # 或 cp .env.example .env；可先 --dry-run 预览，再填入 DEEPSEEK_API_KEY
 agent run "看看当前工作区有哪些文件"
 agent tui             # 终端界面
 agent gui             # 桌面图形界面（默认只读）
@@ -148,8 +148,8 @@ agent web             # Web 验证/多用户界面
 
 | 命令 | 用途 |
 |---|---|
-| `agent init` | 从 `.env.example` 创建 `.env`（默认不覆盖） |
-| `agent doctor` | 环境自检：Python、依赖、API Key、WSL、检索后端、shell 隔离 |
+| `agent init` | 从 `.env.example` 创建 `.env`（默认不覆盖；`--dry-run` 只预览） |
+| `agent doctor` | 环境自检：Python、依赖、API Key（缺省为 WARN）、WSL、检索后端、shell 隔离 |
 | `agent sandbox-init` | 创建并校验沙箱工作区 |
 | `agent chat` | 纯流式对话（无工具），验证 API 联通 |
 | `agent repl` | 带工具的交互式多轮会话 |

@@ -20,6 +20,11 @@ from ubismart.control.backup import restore  # noqa: E402
 
 
 def main() -> int:
+    """CLI 入口：缺 URL 返回 2；恢复异常返回 1；成功返回 0。
+
+    默认先备份当前库（目标已有数据时的保底）；目标为空可加
+    `--no-backup-current` 跳过。
+    """
     parser = argparse.ArgumentParser(description="恢复控制面数据库")
     parser.add_argument(
         "--url", default=os.environ.get("AGENT_CONTROL_DB_URL", "")

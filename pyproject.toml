@@ -143,6 +143,9 @@ markers = [
 
 [tool.mypy]
 python_version = "3.11"
+# 与本项目实际的执行语义对齐：生产/CI 都在 Linux。Windows 主机上没有
+# `os.flock`，按宿主平台检查会报一批与运行环境无关的存量错误。
+platform = "linux"
 strict = true
 files = [
   "src/ubismart/security",

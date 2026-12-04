@@ -13,6 +13,11 @@ from steering_bench import run_benchmark  # noqa: E402
 
 
 def test_benchmark_reports_pause_resume_and_cancel() -> None:
+    """基准输出须含 pause_resume / cancel 两场景，且 min ≤ median ≤ max 且非负。
+
+    这里只验证“能跑且口径自洽”，不把 10ms 级墙钟当阈值——并行负载会把
+    调度延迟放大或缩短，断言具体耗时只会制造 flaky。
+    """
     report = run_benchmark(repeat=1, delay_ms=10)
 
     assert report["delay_ms"] == 10

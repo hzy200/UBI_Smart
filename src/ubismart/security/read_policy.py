@@ -23,6 +23,11 @@ _ALLOWED_OVERRIDES = (
 
 
 def _normalize(path: str) -> str:
+    """统一成 POSIX 相对路径：反斜杠转 `/`、去 `./` 前缀、normpath 归一。
+
+    归一化只用于**匹配**，不改变真实读取路径；目的是让 Windows/WSL
+    两种写法与默认 glob 在同一坐标系下比较。
+    """
     text = str(path).strip().replace("\\", "/")
     while text.startswith("./"):
         text = text[2:]
@@ -30,6 +35,11 @@ def _normalize(path: str) -> str:
 
 
 def _matches(path: str, glob: str) -> bool:
+    """按 glob 匹配；含 `/` 的规则匹配整条路径，否则只匹配 basename。
+
+    这样 `.env` 这类 basename 规则能命中任意目录下的同名文件，而
+    `**/.aws/**` 这类路径规则仍按相对路径整体比较。
+    """
     # fnmatch 的 `*` 本身就能跨 `/`；`**/x` 与 `x/**` 因此都能直接匹配。
     # 不再对 `/**` 做字面前缀特判 —— 那会让 `**/.aws/**` 这类规则永远失效。
     if "/" in glob:
@@ -38,6 +48,11 @@ def _matches(path: str, glob: str) -> bool:
 
 
 def _globs(extra_globs: str = "") -> list[str]:
+    """合并默认与用户追加的读拒绝 glob，按逗号拆分并去空白。
+
+    默认值只能收紧不能放宽（见 security/AGENTS.md），额外规则来自
+    `AGENT_READ_DENY_GLOBS`，两者取并集。
+    """
     values = [
         item.strip()
         for item in str(DEFAULT_READ_DENY_GLOBS).split(",")
@@ -54,6 +69,19 @@ def _globs(extra_globs: str = "") -> list[str]:
 def protected_read_reason(
     path: str, extra_globs: str = ""
 ) -> str | None:
+    """判断路径是否属于秘密文件读保护，命中时返回可读原因。
+
+    在把文件内容交给模型前调用：命中即应拒绝读取或改为人工确认，
+    避免把密钥送进模型上下文。模板文件（`.env.example` 等）放行，
+    因为它们本来就是给人看的。
+
+    参数:
+        path: 待读取路径，允许 Windows 或 POSIX 写法。
+        extra_globs: 逗号分隔的额外拒绝 glob（来自配置）。
+
+    返回:
+        命中时返回含规则名的中文原因；否则返回 None。
+    """
     normalized = _normalize(path)
     if not normalized:
         return None
@@ -71,6 +99,7 @@ def protected_read_reason(
 
 
 def is_protected_read_path(path: str, extra_globs: str = "") -> bool:
+    """`protected_read_reason` 的布尔封装，供只需判断是否拒绝的调用方使用。"""
     return protected_read_reason(path, extra_globs) is not None
 
 

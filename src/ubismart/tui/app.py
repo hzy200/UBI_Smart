@@ -113,11 +113,13 @@ class PromptInput(Input):
     ]
 
     def __init__(self, **kwargs: Any) -> None:
+        """初始化输入框的历史缓冲区与游标。"""
         super().__init__(**kwargs)
         self._history: list[str] = []
         self._history_index = 0
 
     def remember(self, text: str) -> None:
+        """记入一条输入历史（跳过相邻重复，最多保留最近 200 条）。"""
         if not text or (self._history and self._history[-1] == text):
             self._history_index = len(self._history)
             return
@@ -128,6 +130,7 @@ class PromptInput(Input):
         self._history_index = len(self._history)
 
     def action_history_previous(self) -> None:
+        """上翻输入历史并填充输入框。"""
         if not self._history:
             return
         self._history_index = max(0, self._history_index - 1)
@@ -135,6 +138,7 @@ class PromptInput(Input):
         self.cursor_position = len(self.value)
 
     def action_history_next(self) -> None:
+        """下翻输入历史；越过末尾时清空输入框。"""
         if not self._history:
             return
         self._history_index = min(len(self._history), self._history_index + 1)
@@ -146,6 +150,7 @@ class PromptInput(Input):
         self.cursor_position = len(self.value)
 
     def action_open_multiline(self) -> None:
+        """转发到 App 的多行编辑弹窗（若 App 提供该能力）。"""
         opener = getattr(self.app, "open_multiline_editor", None)
         if callable(opener):
             opener()
@@ -175,11 +180,13 @@ class ConfirmScreen(ModalScreen[bool]):
     """
 
     def __init__(self, message: str, *, title: str = "请确认") -> None:
+        """保存确认文案与标题。"""
         super().__init__()
         self.message = message
         self.title_text = title
 
     def compose(self) -> ComposeResult:
+        """渲染标题、确认信息与操作提示。"""
         with Vertical(id="confirm-box"):
             yield Static(self.title_text, classes="confirm-hint")
             yield Static(self.message, id="confirm-message", markup=False)
@@ -188,6 +195,7 @@ class ConfirmScreen(ModalScreen[bool]):
             )
 
     def action_answer(self, confirmed: bool) -> None:
+        """关闭确认弹窗并返回用户的布尔选择。"""
         self.dismiss(confirmed)
 
 
@@ -214,6 +222,7 @@ class MultilineScreen(ModalScreen[str | None]):
     """
 
     def compose(self) -> ComposeResult:
+        """组装多行编辑提示与文本区域。"""
         with Vertical(id="multiline-box"):
             yield Static(
                 "多行输入：Ctrl+Enter 提交，Esc 取消",
@@ -223,12 +232,15 @@ class MultilineScreen(ModalScreen[str | None]):
             yield TextArea(id="multiline")
 
     def on_mount(self) -> None:
+        """挂载后聚焦多行文本区域。"""
         self.query_one("#multiline", TextArea).focus()
 
     def action_submit(self) -> None:
+        """提交多行文本并关闭弹窗。"""
         self.dismiss(self.query_one("#multiline", TextArea).text)
 
     def action_cancel(self) -> None:
+        """取消多行输入，返回 None。"""
         self.dismiss(None)
 
 
@@ -236,6 +248,7 @@ class PlanPanel(Static):
     """计划面板：显示子任务与当前进度。"""
 
     def render_plan(self, steps: list[str], current: int) -> None:
+        """渲染计划与当前进度到面板。"""
         if not steps:
             self.update(Text("（尚未规划）", style="dim"))
             return
@@ -266,6 +279,7 @@ class TaskPanel(Static):
     }
 
     def render_tasks(self, tasks: dict[str, dict[str, Any]]) -> None:
+        """渲染任务图状态（最多显示 8 条，超出折叠为计数）。"""
         if not tasks:
             self.update(Text("（尚未生成任务）", style="dim"))
             return
@@ -324,12 +338,14 @@ class ApprovalScreen(ModalScreen[str]):
         *,
         allow_all: bool = False,
     ) -> None:
+        """保存审批请求、位置与是否允许批量决定。"""
         super().__init__()
         self.request = request
         self.position = position
         self.allow_all = allow_all
 
     def compose(self) -> ComposeResult:
+        """渲染审批等级、命令、理由与可用操作。"""
         with Vertical(id="approval-box"):
             yield Static(f"需要确认 {self.position}", id="approval-level")
             yield Static(self.request.command, id="approval-command")
@@ -346,6 +362,7 @@ class ApprovalScreen(ModalScreen[str]):
             yield Static(hint, id="approval-hint")
 
     def action_answer(self, decision: str) -> None:
+        """关闭审批弹窗并返回决定字符串（approve/deny/approve_all/deny_all）。"""
         self.dismiss(decision)
 
 
@@ -385,6 +402,7 @@ class AgentTuiApp(App[None]):
         allow_write: bool = False,
         runtime_factory: Callable[[], Any] | None = None,
     ) -> None:
+        """配置设置、工作区、写权限与运行时工厂，并初始化界面状态。"""
         super().__init__()
         self._settings = settings
         self._currency = CurrencyConfig.from_settings(
@@ -420,6 +438,7 @@ class AgentTuiApp(App[None]):
     # ------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
+        """组装侧栏（会话/计划/任务）、时间线、流式区、输入框与页脚。"""
         yield Header(show_clock=True)
         with Horizontal(id="body"):
             with Vertical(id="sidebar"):
@@ -447,6 +466,10 @@ class AgentTuiApp(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
+        """挂载时初始化面板、构造 runtime 并显示会话信息。
+
+        runtime 构造失败只在界面里提示，不让整个 TUI 崩溃。
+        """
         self._plan_panel.render_plan([], 0)
         self._task_panel.render_tasks({})
         try:
@@ -490,6 +513,7 @@ class AgentTuiApp(App[None]):
                 pass
 
     def _tick_status(self) -> None:
+        """每秒定时器：仅在运行中刷新侧栏耗时，避免无谓重绘。"""
         # 每秒只刷新「运行中」的耗时，避免无谓重绘。
         if self._run_started is not None:
             self._render_session_info()
@@ -532,6 +556,7 @@ class AgentTuiApp(App[None]):
         self.query_one("#session-info", Static).update(info)
 
     def _refresh_subtitle(self) -> None:
+        """按忙碌或暂停状态刷新会话副标题。"""
         if self._busy:
             suffix = "（执行中…）"
         elif self._paused:
@@ -559,14 +584,17 @@ class AgentTuiApp(App[None]):
 
     @property
     def _plan_panel(self) -> PlanPanel:
+        """返回计划面板实例。"""
         return self.query_one("#plan", PlanPanel)
 
     @property
     def _task_panel(self) -> TaskPanel:
+        """返回任务面板实例。"""
         return self.query_one("#tasks", TaskPanel)
 
     @property
     def _transcript(self) -> RichLog:
+        """返回时间线日志视图。"""
         return self.query_one("#transcript", RichLog)
 
     # ------------------------------------------------------------------
@@ -574,16 +602,19 @@ class AgentTuiApp(App[None]):
     # ------------------------------------------------------------------
 
     def _write(self, text: str, style: str = "") -> None:
+        """写入一行经过终端文本净化的消息。"""
         safe = sanitize_terminal_text(text)
         self._transcript.write(Text(safe, style=style) if style else Text(safe))
 
     def _render_stream(self) -> None:
+        """渲染当前聚合的助手流式文本并滚动到底部。"""
         safe = sanitize_terminal_text("".join(self._stream))
         self.query_one("#streaming", Static).update(Text(safe))
         wrap = self.query_one("#streaming-wrap", VerticalScroll)
         wrap.scroll_end(animate=False)
 
     def _flush_stream(self) -> None:
+        """把流式缓冲落成 Markdown 消息并清空缓冲。"""
         if not self._stream:
             return
         text = "".join(self._stream)
@@ -623,6 +654,7 @@ class AgentTuiApp(App[None]):
     }
 
     def _apply(self, event: Event) -> None:
+        """按事件类型分派到对应处理函数。"""
         name = self._EVENT_HANDLERS.get(type(event))
         if name is not None:
             getattr(self, name)(event)
@@ -631,6 +663,7 @@ class AgentTuiApp(App[None]):
         # 每轮运行的新起点：清掉上一轮遗留的流式缓冲与「最终答复」标记。
         # 不复位的话，同一会话的第二轮起 respond 的文本就不再打分隔标题，
         # 会和 act 的每步小结混成一片。
+        """重置本轮运行状态并清空上一轮遗留的展示数据。"""
         self._flush_stream()
         self._answering = False
         self._plan = []
@@ -649,6 +682,7 @@ class AgentTuiApp(App[None]):
         self._render_session_info()
 
     def _on_plan_created(self, event: PlanCreated) -> None:
+        """记录新计划并刷新计划面板。"""
         self._plan = list(event.steps)
         self._step_idx = 0
         self._plan_panel.render_plan(self._plan, 0)
@@ -656,6 +690,7 @@ class AgentTuiApp(App[None]):
             self._write("! 规划未解析，已退化为单步执行", "yellow")
 
     def _on_plan_revised(self, event: PlanRevised) -> None:
+        """应用调整后的计划与当前步骤。"""
         self._flush_stream()
         self._plan = list(event.steps)
         self._step_idx = event.step_idx
@@ -664,6 +699,7 @@ class AgentTuiApp(App[None]):
         self._write("↻ 计划已调整", "yellow")
 
     def _on_step_started(self, event: StepStarted) -> None:
+        """更新当前步骤并显示进度标题。"""
         self._flush_stream()
         self._step_idx = event.index
         self._total = event.total
@@ -672,6 +708,7 @@ class AgentTuiApp(App[None]):
             self._write(f"第 {event.index + 1}/{event.total} 步  {event.text}", "cyan")
 
     def _on_step_finished(self, event: StepFinished) -> None:
+        """提示步骤预算耗尽或提前放弃。"""
         self._flush_stream()
         if event.budget_exhausted:
             self._write("（本步骤工具预算耗尽）", "yellow")
@@ -681,6 +718,7 @@ class AgentTuiApp(App[None]):
     def _on_assistant_token(self, event: AssistantToken) -> None:
         # respond 与 act 的内容常有重叠（架构上就是「每步小结 + 最终汇总」），
         # 给最终答复一个明确起点，读者才不会当成重复输出
+        """累积助手 token；最终答复开始时插入标题。"""
         if event.node == "respond" and not self._answering:
             self._answering = True
             self._flush_stream()
@@ -689,11 +727,13 @@ class AgentTuiApp(App[None]):
         self._render_stream()
 
     def _on_tool_started(self, event: ToolCallStarted) -> None:
+        """显示工具调用及其风险等级。"""
         self._flush_stream()
         level = f"[{event.level}] " if event.level else ""
         self._write(f"→ {level}{event.name}: {event.summary}", "dim")
 
     def _on_tool_finished(self, event: ToolCallFinished) -> None:
+        """按工具结果展示拒绝、跳过、中断或退出状态。"""
         if event.decision == "denied":
             self._write("← 已被用户拒绝", "red")
         elif event.rejected:
@@ -711,6 +751,7 @@ class AgentTuiApp(App[None]):
             self._write("← ✗", "yellow")
 
     def _on_file_changed(self, event: FileChanged) -> None:
+        """显示文件变更与快照信息。"""
         stamp = f" · 备份 {event.snapshot_id}" if event.snapshot_id else ""
         self._write(
             f"✎ {event.action} {event.path}  +{event.added} -{event.removed}{stamp}",
@@ -718,6 +759,7 @@ class AgentTuiApp(App[None]):
         )
 
     def _on_verification(self, event: Verification) -> None:
+        """显示验证结果与失败问题。"""
         if event.status == "not_configured":
             self._write("验证：未检测到可用的测试命令", "dim")
         elif event.status == "skipped":
@@ -730,6 +772,7 @@ class AgentTuiApp(App[None]):
                 self._write(f"  · {issue}", "red")
 
     def _on_review_finished(self, event: ReviewFinished) -> None:
+        """显示代码审查结论与问题列表。"""
         if event.status == "skipped":
             pass
         elif event.blocked:
@@ -742,18 +785,22 @@ class AgentTuiApp(App[None]):
             self._write(f"代码审查通过  {event.summary}", "green")
 
     def _on_subagent_started(self, event: SubAgentStarted) -> None:
+        """显示探索子智能体开始信息。"""
         self._flush_stream()
         self._write(f"◈ 探索子智能体开始  {event.goal}", "cyan")
 
     def _on_subagent_finished(self, event: SubAgentFinished) -> None:
+        """显示探索子智能体完成状态与摘要。"""
         self._flush_stream()
         style = "green" if event.status == "success" else "yellow"
         self._write(f"◈ 探索子智能体 {event.status}  {event.summary}", style)
 
     def _on_workflow_selected(self, event: WorkflowSelected) -> None:
+        """显示选中的工作流与原因。"""
         self._write(f"◈ 工作流：{event.workflow}  {event.reason}", "cyan")
 
     def _on_task_graph_created(self, event: TaskGraphCreated) -> None:
+        """用初始任务填充任务面板并列出只读任务。"""
         self._tasks = {
             str(task.get("id", "")): {
                 "role": str(task.get("role", "")),
@@ -774,6 +821,7 @@ class AgentTuiApp(App[None]):
             )
 
     def _on_task_graph_extended(self, event: TaskGraphExtended) -> None:
+        """追加动态扩展的只读任务并显示被拒项。"""
         for task in event.added:
             self._tasks[str(task.get("id", ""))] = {
                 "role": str(task.get("role", "")),
@@ -793,6 +841,7 @@ class AgentTuiApp(App[None]):
             self._write(f"  （拒绝 {len(event.rejected)} 个不合规提议）", "dim")
 
     def _on_worker_started(self, event: WorkerStarted) -> None:
+        """把任务标记为运行中并显示 worker 信息。"""
         retry = f"（第 {event.attempt} 次）" if event.attempt > 1 else ""
         task = self._tasks.setdefault(
             event.task_id,
@@ -809,6 +858,7 @@ class AgentTuiApp(App[None]):
         )
 
     def _on_worker_finished(self, event: WorkerFinished) -> None:
+        """更新 worker 任务状态并显示合并结果。"""
         style = (
             "green"
             if event.status == "success"
@@ -837,6 +887,7 @@ class AgentTuiApp(App[None]):
         )
 
     def _on_task_blocked(self, event: TaskBlocked) -> None:
+        """把任务标记为阻塞并显示原因。"""
         task = self._tasks.setdefault(
             event.task_id,
             {"role": event.role, "goal": "", "attempt": 1},
@@ -850,6 +901,7 @@ class AgentTuiApp(App[None]):
         )
 
     def _on_orchestration_finished(self, event: OrchestrationFinished) -> None:
+        """显示编排完成统计与摘要。"""
         self._write(
             f"◈ 编排完成  成功 {event.completed}，失败/阻塞 {event.failed}  "
             f"{event.summary}",
@@ -857,11 +909,13 @@ class AgentTuiApp(App[None]):
         )
 
     def _on_repair_started(self, event: RepairStarted) -> None:
+        """显示自动修复尝试次数与摘要。"""
         self._write(
             f"↻ 第 {event.attempt}/{event.limit} 次修复  {event.summary}", "yellow"
         )
 
     def _on_steering_applied(self, event: SteeringApplied) -> None:
+        """按暂停、恢复、取消、追加或重规划更新界面。"""
         self._flush_stream()
         if event.action == "pause":
             self._paused = True
@@ -887,14 +941,17 @@ class AgentTuiApp(App[None]):
             self._write(f"↻ {event.detail or '已请求重规划'}", "cyan")
 
     def _on_workflow_revised(self, event: WorkflowRevised) -> None:
+        """提示任务图已重新规划。"""
         self._flush_stream()
         self._write(f"↻ 已重规划任务图：{event.reason}", "cyan")
 
     def _on_approval_requested(self, event: ApprovalRequested) -> None:
+        """提示运行因审批请求而挂起。"""
         self._flush_stream()
         self._write(f"⏸ 需要确认（{event.level}）：{event.command}", "yellow")
 
     def _on_run_failed(self, event: RunFailed) -> None:
+        """记录运行失败并重置运行中状态。"""
         self._flush_stream()
         self._run_started = None
         self._workers_active = 0
@@ -902,6 +959,7 @@ class AgentTuiApp(App[None]):
         self._write(f"运行失败：{event.message}", "red")
 
     def _on_cost_report(self, event: CostReport) -> None:
+        """更新并显示本轮成本、token 与预算告警。"""
         self._flush_stream()
         self._cost_usd = float(event.cost_usd or 0.0)
         self._input_tokens = int(event.input_tokens or 0)
@@ -927,6 +985,7 @@ class AgentTuiApp(App[None]):
             self._write(f"⚠ {alert}", "yellow")
 
     def _on_run_finished(self, event: RunFinished) -> None:
+        """结束本轮运行展示并输出 worker token 统计。"""
         self._flush_stream()
         self._run_started = None
         self._workers_active = 0
@@ -948,6 +1007,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=True)
     async def _execute(self, prompt: str) -> None:
+        """在工作线程中执行一轮 run，并反映忙碌状态与异常。"""
         self._set_busy(True)
         try:
             await self._consume(self._runtime.run(prompt, thread_id=self._session_id))
@@ -997,6 +1057,7 @@ class AgentTuiApp(App[None]):
 
     @on(Input.Submitted)
     def _on_submitted(self, event: Input.Submitted) -> None:
+        """处理输入框提交：清空、记入历史并执行。"""
         text = event.value.strip()
         event.input.value = ""
         if not text:
@@ -1007,6 +1068,7 @@ class AgentTuiApp(App[None]):
         self._submit_prompt(text)
 
     def _submit_prompt(self, text: str) -> None:
+        """校验运行状态与暂停、忙碌状态后分派命令或任务。"""
         text = text.strip()
         if not text:
             return
@@ -1028,6 +1090,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=False)
     async def open_multiline_editor(self) -> None:
+        """弹出多行输入框，提交后作为一条任务执行。"""
         if self._runtime is None:
             self._write("运行时未就绪，无法执行。", "red")
             return
@@ -1043,6 +1106,7 @@ class AgentTuiApp(App[None]):
     # ------------------------------------------------------------------
 
     def _command(self, text: str) -> None:
+        """解析斜杠命令并分派到对应处理方法。"""
         name, _, rest = text.partition(" ")
         name = name.lower()
 
@@ -1118,6 +1182,7 @@ class AgentTuiApp(App[None]):
         return True
 
     def _pause(self) -> None:
+        """提交暂停请求，在当前节点结束后生效。"""
         if self._paused:
             self._write("已处于暂停状态。", "yellow")
             return
@@ -1125,6 +1190,7 @@ class AgentTuiApp(App[None]):
             self._write("⏸ 暂停请求已提交，将在当前节点结束后生效。", "yellow")
 
     def _resume(self) -> None:
+        """恢复 steering 暂停或从挂起审批继续。"""
         runtime = self._runtime
         if self._busy:
             self._write("（当前任务执行中，请等待完成）", "yellow")
@@ -1148,6 +1214,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=True)
     async def _resume_approvals(self) -> None:
+        """载入挂起审批并逐条恢复运行。"""
         self._set_busy(True)
         try:
             pending = await self._runtime.pending_approvals(self._session_id)
@@ -1167,6 +1234,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=True)
     async def _resume_stream(self) -> None:
+        """恢复 steering 暂停后的事件流。"""
         self._set_busy(True)
         try:
             await self._consume(
@@ -1180,6 +1248,7 @@ class AgentTuiApp(App[None]):
             self._refresh_subtitle()
 
     def _cancel(self) -> None:
+        """提交取消请求；暂停时先恢复以消费取消。"""
         if not self._busy and not self._paused:
             self._write("当前没有正在运行的任务。", "yellow")
             return
@@ -1191,6 +1260,7 @@ class AgentTuiApp(App[None]):
             self._resume()
 
     def _add_task(self, raw: str) -> None:
+        """解析角色与目标并追加只读任务。"""
         text = raw.strip()
         if not text:
             self._write(
@@ -1216,6 +1286,7 @@ class AgentTuiApp(App[None]):
             self._write(f"＋ 已追加 {role} 任务：{text}", "cyan")
 
     def _replan(self) -> None:
+        """提交重规划请求。"""
         if self._steer("replan"):
             self._write("↻ 重规划请求已提交。", "cyan")
 
@@ -1224,6 +1295,7 @@ class AgentTuiApp(App[None]):
     # ------------------------------------------------------------------
 
     def _show_sessions(self, raw_limit: str) -> None:
+        """列出最近历史会话并标出当前会话。"""
         try:
             limit = max(int(raw_limit.strip() or 15), 1)
         except ValueError:
@@ -1246,6 +1318,7 @@ class AgentTuiApp(App[None]):
         self._write("用 /switch <会话id> 切换过去。", "dim")
 
     def _show_checkpoints(self, raw_limit: str) -> None:
+        """校验条数后异步列出当前会话 checkpoint。"""
         try:
             limit = max(int(raw_limit.strip() or 10), 1)
         except ValueError:
@@ -1255,6 +1328,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=False)
     async def _checkpoints_worker(self, limit: int) -> None:
+        """异步读取并显示当前会话 checkpoint。"""
         try:
             items = await self._runtime.checkpoints(
                 self._session_id, limit=limit
@@ -1274,6 +1348,7 @@ class AgentTuiApp(App[None]):
             )
 
     def _show_status(self) -> None:
+        """显示当前会话、权限、模型、状态与成本。"""
         workspace = getattr(self._runtime, "workspace", "") or ""
         if self._paused:
             state = "已暂停"
@@ -1297,6 +1372,7 @@ class AgentTuiApp(App[None]):
         )
 
     def _show_cost(self) -> None:
+        """显示本轮成本、token 与预算告警。"""
         if not self._cost_usd and not self._input_tokens and not self._output_tokens:
             self._write("本轮还没有收到成本报告。", "dim")
             return
@@ -1316,6 +1392,7 @@ class AgentTuiApp(App[None]):
             self._write(f"⚠ {alert}", "yellow")
 
     def _switch_session(self, thread_id: str) -> None:
+        """校验参数与运行状态后切换会话。"""
         if not thread_id:
             self._write("用法：/switch <会话id>（用 /sessions 查看）", "yellow")
             return
@@ -1325,6 +1402,7 @@ class AgentTuiApp(App[None]):
         self._load_session(thread_id)
 
     def _fork(self, checkpoint_id: str) -> None:
+        """校验运行状态后从指定 checkpoint 分叉。"""
         if self._busy:
             self._write("（当前任务执行中，无法分叉会话）", "yellow")
             return
@@ -1332,6 +1410,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=True)
     async def _fork_worker(self, checkpoint_id: str) -> None:
+        """异步执行分叉并切换到新会话。"""
         try:
             target = await self._runtime.fork(
                 self._session_id, checkpoint_id=checkpoint_id
@@ -1343,6 +1422,7 @@ class AgentTuiApp(App[None]):
         self._load_session(target)
 
     def _rewind(self, raw_steps: str) -> None:
+        """校验回退步数后异步回退 checkpoint。"""
         if self._busy:
             self._write("（当前任务执行中，无法回退会话）", "yellow")
             return
@@ -1355,6 +1435,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=True)
     async def _rewind_worker(self, steps: int) -> None:
+        """异步回退 checkpoint 并重新载入当前会话。"""
         try:
             checkpoint = await self._runtime.rewind(
                 self._session_id, steps=steps
@@ -1367,6 +1448,7 @@ class AgentTuiApp(App[None]):
 
     @work(exclusive=True)
     async def _load_session(self, thread_id: str) -> None:
+        """切换到指定会话并载入其历史与运行状态。"""
         self._session_id = thread_id
         self._plan = []
         self._step_idx = 0
@@ -1409,6 +1491,7 @@ class AgentTuiApp(App[None]):
             self._write("")
 
     def _show_memory(self) -> None:
+        """显示项目记忆及被跳过的疑似密钥数量。"""
         facts = self._runtime.memories(scope="project")
         skipped = getattr(self._runtime.memory, "last_unsafe", [])
         if skipped:
@@ -1424,6 +1507,7 @@ class AgentTuiApp(App[None]):
             self._write(f"  {index}. {fact}", "")
 
     def _remember(self, raw: str) -> None:
+        """校验事实文本后写入项目记忆并提示替换或冲突。"""
         text = raw.strip()
         if not text:
             self._write("用法：/remember <要记住的项目事实>", "yellow")
@@ -1449,6 +1533,7 @@ class AgentTuiApp(App[None]):
         self._write(f"已记住（共 {len(facts)} 条）：{text}{note}", "green")
 
     def _forget(self, raw: str) -> None:
+        """校验序号后删除对应项目记忆。"""
         try:
             index = int(raw.strip())
         except ValueError:
@@ -1476,6 +1561,7 @@ class AgentTuiApp(App[None]):
         return None, target
 
     def _show_snapshots(self, raw_limit: str) -> None:
+        """列出最近的文件快照。"""
         try:
             limit = max(int(raw_limit.strip() or 15), 1)
         except ValueError:
@@ -1491,6 +1577,7 @@ class AgentTuiApp(App[None]):
             self._write(f"  {entry.snapshot_id}  {entry.path}", "dim")
 
     def _show_diff(self, raw: str) -> None:
+        """按快照 id 或路径显示差异。"""
         snapshot_id, path = self._split_target(raw)
         text = self._runtime.diff_snapshot(snapshot_id=snapshot_id, path=path)
         if not text:
@@ -1499,6 +1586,7 @@ class AgentTuiApp(App[None]):
         self._write_diff(text)
 
     def _undo(self, raw: str) -> None:
+        """预览回滚内容并弹出二次确认。"""
         snapshot_id, path = self._split_target(raw)
         target = snapshot_id or path or "最近一次改动"
         preview = ""
@@ -1522,6 +1610,7 @@ class AgentTuiApp(App[None]):
     def _do_undo(
         self, snapshot_id: str | None, path: str | None, confirmed: bool
     ) -> None:
+        """确认后执行回滚并显示结果。"""
         if not confirmed:
             self._write("已取消回滚。", "dim")
             return
@@ -1536,6 +1625,7 @@ class AgentTuiApp(App[None]):
             self._write_diff(result.diff)
 
     def _write_diff(self, raw: str) -> None:
+        """按增删或位置行着色输出差异。"""
         for line in sanitize_terminal_text(raw).splitlines():
             if line.startswith(("+++", "---")):
                 style = "bold"
@@ -1550,6 +1640,7 @@ class AgentTuiApp(App[None]):
             self._write(line, style)
 
     def _show_audit(self, raw_limit: str) -> None:
+        """列出当前会话最近的审计记录。"""
         try:
             limit = max(int(raw_limit.strip() or 10), 1)
         except ValueError:
@@ -1572,6 +1663,7 @@ class AgentTuiApp(App[None]):
             self._write(f"  {record.ts[11:19]}  {detail}", style)
 
     async def action_quit(self) -> None:
+        """退出；若仍在运行/暂停，先二次确认，避免误中断未合并的改动。"""
         if self._busy or self._paused:
             confirmed = await self.push_screen_wait(
                 ConfirmScreen(
@@ -1585,6 +1677,7 @@ class AgentTuiApp(App[None]):
         self.exit()
 
     def action_new_session(self) -> None:
+        """新建会话：仅在未运行且未暂停时重置会话 id 与时间线。"""
         if self._busy or self._paused:
             self._write(
                 "（当前任务执行中或已暂停，无法新建会话；"
@@ -1616,4 +1709,5 @@ class AgentTuiApp(App[None]):
         self._write(f"已开始新会话 {self._session_id}", "dim")
 
     def action_clear_log(self) -> None:
+        """清空时间线输出。"""
         self._transcript.clear()

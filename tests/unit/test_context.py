@@ -32,6 +32,7 @@ BUDGET = ContextBudget(max_chars=2_000, keep_recent=4, tool_chars=100)
 
 
 def _tool_call(call_id: str, content: str = "") -> AIMessage:
+    """构造一条带工具调用的 AIMessage。"""
     return AIMessage(
         content=content,
         tool_calls=[{"name": "shell_exec", "args": {}, "id": call_id}],
@@ -39,10 +40,12 @@ def _tool_call(call_id: str, content: str = "") -> AIMessage:
 
 
 def _tool_result(call_id: str, size: int) -> ToolMessage:
+    """构造指定大小的工具结果消息。"""
     return ToolMessage(content="x" * size, tool_call_id=call_id, name="shell_exec")
 
 
 def _history(pairs: int, size: int = 5_000) -> list:
+    """构造多轮工具调用与结果的历史消息。"""
     messages: list = [HumanMessage(content="开始")]
     for i in range(pairs):
         messages.append(_tool_call(f"call-{i}"))
@@ -54,12 +57,14 @@ def _history(pairs: int, size: int = 5_000) -> list:
 
 
 def test_never_drops_messages() -> None:
+    """裁剪后消息总数不变——这是整条不变量的根。"""
     messages = _history(6)
     trimmed, _ = trim_messages(messages, BUDGET)
     assert len(trimmed) == len(messages)
 
 
 def test_preserves_message_types_and_order() -> None:
+    """裁剪不改变消息类型序列与顺序。"""
     messages = _history(6)
     trimmed, _ = trim_messages(messages, BUDGET)
     assert [type(m).__name__ for m in trimmed] == [type(m).__name__ for m in messages]
@@ -81,6 +86,7 @@ def test_preserves_tool_call_pairing() -> None:
 
 
 def test_does_not_mutate_the_original_list() -> None:
+    """裁剪返回新列表，原列表内容保持原样。"""
     messages = _history(4)
     original = [m.content for m in messages]
     trim_messages(messages, BUDGET)
@@ -91,6 +97,7 @@ def test_does_not_mutate_the_original_list() -> None:
 
 
 def test_disabled_budget_is_a_noop() -> None:
+    """预算为 0 视为关闭，不做任何裁剪。"""
     messages = _history(6)
     trimmed, report = trim_messages(messages, ContextBudget(max_chars=0))
     assert trimmed == messages
@@ -119,6 +126,7 @@ def test_recent_window_is_checked_against_total_budget() -> None:
 
 
 def test_small_messages_are_untouched() -> None:
+    """内容很小且总预算充裕时，内容原样保留。"""
     messages = _history(6, size=10)
     roomy = ContextBudget(max_chars=10_000_000, keep_recent=1, tool_chars=100)
     trimmed, _ = trim_messages(messages, roomy)
@@ -169,6 +177,7 @@ def test_a_recent_message_within_the_budget_is_untouched() -> None:
 
 
 def test_old_tool_results_are_shortened() -> None:
+    """历史里的旧工具结果被截短并带「已裁剪」标记。"""
     messages = _history(6)
     trimmed, report = trim_messages(messages, BUDGET)
     assert report.changed
@@ -187,6 +196,7 @@ def test_truncation_keeps_the_head_of_the_content() -> None:
 
 
 def test_assistant_summary_is_trimmed_but_tool_calls_are_not() -> None:
+    """助手长文本可裁剪，但带 tool_calls 的消息结构不被动。"""
     long_summary = AIMessage(content="z" * 5_000)
     with_calls = _tool_call("c1", content="short")
     messages = [HumanMessage(content="x")] * 5 + [long_summary, with_calls]
@@ -212,6 +222,7 @@ def test_escalates_when_soft_limit_is_not_enough() -> None:
 
 
 def test_report_is_accurate() -> None:
+    """裁剪报告的 before/after 字符数与实际统计一致。"""
     messages = _history(6)
     trimmed, report = trim_messages(messages, BUDGET)
     assert report.before_chars == total_chars(messages)
@@ -220,12 +231,14 @@ def test_report_is_accurate() -> None:
 
 
 def test_system_message_at_the_front_is_untouched() -> None:
+    """开头的系统提示永不裁剪。"""
     messages = [SystemMessage(content="s" * 5_000)] + _history(6)
     trimmed, _ = trim_messages(messages, BUDGET)
     assert trimmed[0].content == "s" * 5_000
 
 
 def test_non_string_content_does_not_crash() -> None:
+    """结构化（list）内容也不会让裁剪崩溃，且消息数不变。"""
     message = AIMessage(content=[{"type": "text", "text": "x" * 5_000}])
     messages = [HumanMessage(content="q")] * 5 + [message]
     tight = ContextBudget(max_chars=100, keep_recent=1, tool_chars=50)
@@ -237,6 +250,7 @@ def test_non_string_content_does_not_crash() -> None:
 
 
 def _blocks(*blocks: dict) -> AIMessage:
+    """构造内容为块列表的 AIMessage。"""
     return AIMessage(content=list(blocks))
 
 
@@ -273,6 +287,7 @@ def test_block_content_keeps_non_text_blocks() -> None:
 
 
 def test_short_block_content_is_untouched() -> None:
+    """预算充裕时，短块内容不做修改。"""
     target = _blocks({"type": "text", "text": "short"})
     messages = [HumanMessage(content="q")] * 5 + [target, HumanMessage(content="tail")]
     roomy = ContextBudget(max_chars=10_000_000, keep_recent=1, tool_chars=100)
@@ -285,6 +300,7 @@ def test_short_block_content_is_untouched() -> None:
 
 
 def test_estimate_tokens_is_conservative_for_cjk() -> None:
+    """token 估算偏保守：中文按 1 字/token，英文按 4 字符/token。"""
     assert estimate_tokens("") == 0
     # 中文按 1 字/token，英文按 4 字符/token
     assert estimate_tokens("你好世界") == 4
@@ -292,6 +308,7 @@ def test_estimate_tokens_is_conservative_for_cjk() -> None:
 
 
 def test_role_budgets_are_tighter_than_global() -> None:
+    """各节点角色预算比全局更紧，respond 不占用工具 schema 预留。"""
     settings = Settings(
         _env_file=None,
         context_max_chars=60_000,
@@ -313,6 +330,7 @@ def test_role_budgets_are_tighter_than_global() -> None:
 
 
 def test_token_budget_counts_tool_schema_overhead() -> None:
+    """token 预算把工具 schema 的固定开销也算进去。"""
     messages = [ToolMessage(content="x" * 400, tool_call_id="c1")]
     budget = ContextBudget(
         max_chars=0,
@@ -329,6 +347,7 @@ def test_token_budget_counts_tool_schema_overhead() -> None:
 
 
 def test_observe_usage_calibrates_estimate() -> None:
+    """用真实 usage 校准估算比例，后续 estimate 采用校准系数。"""
     reset_token_calibration()
     messages = [HumanMessage(content="abcdefgh")]  # 原始估算 2 tokens
 
@@ -340,6 +359,7 @@ def test_observe_usage_calibrates_estimate() -> None:
 
 
 def test_message_tokens_include_reasoning_content() -> None:
+    """推理内容（reasoning_content）也要计入 token 估算。"""
     message = AIMessage(
         content="ok",
         additional_kwargs={"reasoning_content": "你好世界"},
@@ -358,6 +378,7 @@ def test_token_budget_trims_even_when_chars_fit() -> None:
 
 
 def test_report_contains_token_counts() -> None:
+    """裁剪报告附带裁剪前后的 token 计数。"""
     messages = _history(2)
     _, report = trim_messages(messages, BUDGET)
     assert report.before_tokens == total_tokens(messages)
@@ -369,12 +390,14 @@ def test_report_contains_token_counts() -> None:
 
 
 def test_context_length_error_is_detected() -> None:
+    """识别上下文超限类 400，而普通限流错误不算。"""
     assert is_context_length_error(RuntimeError("Error code: 400 - context_length_exceeded"))
     assert is_context_length_error(ValueError("prompt is too long"))
     assert not is_context_length_error(RuntimeError("rate limit exceeded"))
 
 
 def test_tighter_budget_halves_everything() -> None:
+    """遇到 400 降档时，所有预算维度减半。"""
     tight = tighter_budget(
         ContextBudget(max_chars=10_000, max_tokens=8_000, keep_recent=10, tool_chars=1_000)
     )
@@ -388,6 +411,7 @@ def test_tighter_budget_halves_everything() -> None:
 
 
 def test_summarize_messages_keeps_goal_and_recent_actions() -> None:
+    """摘要把目标、最近动作与工具调用都保留下来。"""
     messages = [
         HumanMessage(content="给折扣加一个上限"),
         _tool_call("c1"),
@@ -401,4 +425,146 @@ def test_summarize_messages_keeps_goal_and_recent_actions() -> None:
 
 
 def test_summarize_messages_is_empty_without_content() -> None:
+    """空历史生成的摘要为空串。"""
     assert summarize_messages([]) == ""
+
+
+# ---------------- 增量指标缓存 ----------------
+
+
+def test_message_metrics_are_cached_per_object(monkeypatch) -> None:
+    """同一消息对象重复求 token/字符不应重复扫描内容。"""
+    import ubismart.llm.context as context
+
+    calls: list[str] = []
+
+    def fake_estimate(text: str) -> int:
+        """记录文本并返回长度作为估算 token。"""
+        calls.append(text)
+        return len(text)
+
+    monkeypatch.setattr(context, "estimate_tokens", fake_estimate)
+    context._MESSAGE_METRICS.clear()
+
+    message = HumanMessage(content="hello")
+    tokens = context.message_tokens(message)
+    assert context.message_tokens(message) == tokens
+    assert context.message_chars(message) == len("hello")
+    assert calls == ["hello"]
+
+
+def test_message_metrics_cache_is_bounded() -> None:
+    """指标缓存有容量上限，不会随消息对象无限增长。"""
+    import ubismart.llm.context as context
+
+    context._MESSAGE_METRICS.clear()
+    for index in range(context._MESSAGE_METRICS_MAX + 10):
+        context.message_tokens(HumanMessage(content=f"m{index}"))
+    assert len(context._MESSAGE_METRICS) <= context._MESSAGE_METRICS_MAX
+
+
+def _reasoning_ai(
+    content: str,
+    reasoning: str,
+    *,
+    tool_call_id: str = "",
+) -> AIMessage:
+    """构造带 reasoning_content 的 assistant 消息（可选 tool_calls）。"""
+    tool_calls = (
+        [{"name": "shell_exec", "args": {}, "id": tool_call_id}]
+        if tool_call_id
+        else []
+    )
+    return AIMessage(
+        content=content,
+        tool_calls=tool_calls,
+        additional_kwargs={"reasoning_content": reasoning},
+    )
+
+
+def test_old_reasoning_is_replaced_in_sent_view_only() -> None:
+    """历史推理降为占位符，最近一条保留；原消息不被修改。"""
+    messages = [
+        _reasoning_ai("first", "r" * 5_000),
+        HumanMessage(content="继续"),
+        _reasoning_ai("last", "recent reasoning"),
+    ]
+    budget = ContextBudget(
+        max_chars=10_000_000,
+        keep_recent=4,
+        tool_chars=100,
+        reasoning_chars=0,
+    )
+
+    trimmed, report = trim_messages(messages, budget)
+
+    assert trimmed[0].additional_kwargs["reasoning_content"] == " "
+    assert trimmed[2].additional_kwargs["reasoning_content"] == "recent reasoning"
+    assert messages[0].additional_kwargs["reasoning_content"] == "r" * 5_000
+    assert report.reasoning_trimmed == 1
+
+
+def test_old_tool_call_reasoning_is_also_stripped() -> None:
+    """带 tool_calls 的旧 assistant 也降推理，但正文结构保持不变。"""
+    messages = [
+        _reasoning_ai("", "old tool reasoning", tool_call_id="c1"),
+        ToolMessage(content="ok", tool_call_id="c1", name="shell_exec"),
+        _reasoning_ai("done", "new reasoning"),
+    ]
+    budget = ContextBudget(max_chars=10_000_000, keep_recent=4, tool_chars=100)
+
+    trimmed, report = trim_messages(messages, budget)
+
+    assert trimmed[0].additional_kwargs["reasoning_content"] == " "
+    assert trimmed[0].tool_calls[0]["id"] == "c1"
+    assert trimmed[2].additional_kwargs["reasoning_content"] == "new reasoning"
+    assert report.reasoning_trimmed == 1
+
+
+def test_latest_reasoning_is_capped_and_budget_converges() -> None:
+    """最近一条推理过长时截断，裁剪后的 token 估算应低于裁剪前。"""
+    messages = [_reasoning_ai("answer", "r" * 5_000)]
+    budget = ContextBudget(
+        max_chars=100_000,
+        max_tokens=500,
+        keep_recent=4,
+        tool_chars=100,
+        reasoning_chars=200,
+    )
+
+    trimmed, report = trim_messages(messages, budget)
+    kept = trimmed[0].additional_kwargs["reasoning_content"]
+
+    assert len(kept) <= 200 + len("\n…（推理已裁剪）")
+    assert report.reasoning_trimmed == 1
+    assert total_tokens(trimmed) < total_tokens(messages)
+
+
+def test_tighter_budget_halves_reasoning_cap() -> None:
+    """降档预算同步收紧推理上限。"""
+    budget = ContextBudget(reasoning_chars=8_000)
+    assert tighter_budget(budget).reasoning_chars == 4_000
+
+
+def test_retrieval_tools_get_a_wider_char_budget() -> None:
+    """检索类工具结果按 retrieval_chars 保留证据，其它工具仍按 tool_chars。"""
+    messages = [
+        ToolMessage(
+            content="r" * 5_000, tool_call_id="c1", name="library_search"
+        ),
+        ToolMessage(
+            content="s" * 5_000, tool_call_id="c2", name="shell_exec"
+        ),
+        HumanMessage(content="最新一轮"),
+    ]
+    budget = ContextBudget(
+        max_chars=100_000,
+        keep_recent=1,
+        tool_chars=100,
+        retrieval_chars=3_000,
+    )
+
+    trimmed, _report = trim_messages(messages, budget)
+
+    assert len(trimmed[0].content) > 2_000
+    assert len(trimmed[1].content) <= 200

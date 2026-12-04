@@ -29,11 +29,17 @@ _USER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class TenantError(ValueError):
-    pass
+    """租户路径/用户名不合法；由调用方转成对用户的 4xx，而不是 500。"""
 
 
 @dataclass(frozen=True, slots=True)
 class WebTenant:
+    """一个用户派生出的隔离视图：工作区、记忆/资料库目录与专属设置。
+
+    `multi_user=True` 时每个目录都落在各自 user 子目录下；单用户本地模式
+    则沿用历史路径，不额外加一层目录。
+    """
+
     user: str
     multi_user: bool
     workspace: str
@@ -50,6 +56,7 @@ class WebTenant:
         return f"{self.user}:{public_thread}" if self.multi_user else public_thread
 
     def public_thread(self, internal: str) -> str:
+        """`thread_id()` 的逆操作：把内部 id 还原成对前端公开的 thread id。"""
         prefix = f"{self.user}:"
         if self.multi_user and internal.startswith(prefix):
             return internal[len(prefix) :]
@@ -57,6 +64,12 @@ class WebTenant:
 
 
 class TenantManager:
+    """按用户派生并缓存 `WebTenant`，集中处理隔离目录的创建与校验。
+
+    多用户模式下，每个用户只拿到 `workspaces_root/<user>` 等专属目录；
+    用户无法指定任意主机路径。租户对象按 user 缓存，复用同一个沙箱句柄。
+    """
+
     def __init__(
         self,
         settings: Settings,
@@ -65,6 +78,7 @@ class TenantManager:
         governor: object | None = None,
         multi_user: bool | None = None,
     ) -> None:
+        """保存配置/沙箱/并发池，并准备租户目录创建用设置。"""
         self.settings = settings
         # Web 层不应直接构造沙箱（架构约束）；由这里集中处理，
         # 并优先复用传入的 governor 的 WSL 槽位。
@@ -89,12 +103,14 @@ class TenantManager:
 
     @property
     def home(self) -> str:
+        """沙箱内登录用户的主目录，作为默认租户根；首次访问时探测并缓存。"""
         if self._home is None:
             self._home = self.sandbox.home()
         return self._home
 
     @property
     def data_root(self) -> Path:
+        """宿主侧每用户数据根（审计/checkpoint/steering）；未配置时回退到 `.agent/web/users`。"""
         configured = str(self.settings.web_data_root or "").strip()
         return (
             Path(configured)
@@ -111,18 +127,21 @@ class TenantManager:
         return self._workspaces_root()
 
     def _workspaces_root(self) -> str:
+        """所有用户工作区的上界目录；显式配置优先，否则落在 `home/agent-ws/users`。"""
         configured = str(self.settings.web_workspaces_root or "").strip()
         if configured:
             return normalize_root(configured)
         return f"{self.home}/agent-ws/users"
 
     def _memory_root(self) -> str:
+        """记忆目录上界；显式配置优先，否则落在 `home/agent-memory`。"""
         configured = str(self.settings.web_memory_root or "").strip()
         if configured:
             return normalize_root(configured)
         return f"{self.home}/agent-memory"
 
     def _library_root(self) -> str:
+        """每用户资料库上界；显式配置优先，否则落在 `home/agent-library`。"""
         configured = str(self.settings.web_library_root or "").strip()
         if configured:
             return normalize_root(configured)
@@ -130,6 +149,7 @@ class TenantManager:
 
     @staticmethod
     def _safe_user(user: str) -> str:
+        """校验用户名只含安全字符且不是 `.`/`..`，防止其拼进路径造成穿越。"""
         text = str(user or "").strip()
         if not _USER_RE.match(text) or text in {".", ".."}:
             raise TenantError(f"非法用户名：{user!r}")
@@ -172,6 +192,7 @@ class TenantManager:
             ) from exc
 
     def for_user(self, user: str, *, org: str = "") -> WebTenant:
+        """返回该用户的租户视图；已缓存则直接复用，否则派生目录与设置后缓存。"""
         safe = self._safe_user(user)
         with self._lock:
             cached = self._tenants.get(safe)

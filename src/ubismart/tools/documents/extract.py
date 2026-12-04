@@ -57,10 +57,12 @@ LEGACY_HINT = "请先另存为 docx/pptx 后再读取；本工具不启动 Libre
 
 
 def _suffix(path: str) -> str:
+    """返回小写文件扩展名（含点）；空路径返回空串。"""
     return Path(str(path or "")).suffix.lower()
 
 
 def _missing(package: str, suffix: str) -> DocumentError:
+    """构造缺少可选解析依赖的 DocumentError。"""
     return DocumentError(
         f"缺少 {suffix} 解析依赖 {package}。"
         "请安装可选依赖：pip install 'ubismart[documents]'。"
@@ -70,6 +72,7 @@ def _missing(package: str, suffix: str) -> DocumentError:
 def _zip_size_guard(
     infos: list[zipfile.ZipInfo], limits: DocumentLimits, suffix: str
 ) -> None:
+    """拦截条目过多/解压过大/压缩比异常的 ZIP（防 ZIP 炸弹）。"""
     if len(infos) > limits.max_zip_entries:
         raise DocumentTooLarge(
             f"{suffix} 压缩包条目过多：{len(infos)} > {limits.max_zip_entries}"
@@ -92,6 +95,10 @@ def _validate_xml_members(
     limits: DocumentLimits,
     suffix: str,
 ) -> None:
+    """用 defusedxml 预解析 OOXML 内的 XML/rels，拦截 XXE 与实体扩展。
+
+    未安装 defusedxml 时直接返回（后续解析仍依赖库自身防护）。
+    """
     # OOXML 的 XML 部分是 XXE/实体扩展的入口；有 defusedxml 时
     # 逐个解析（总预算 5MB，避免把大文档变成解析负担）。
     try:
@@ -122,6 +129,7 @@ def _validate_xml_members(
 
 
 def _check_zip(data: bytes, limits: DocumentLimits, suffix: str) -> None:
+    """OOXML/EPUB 的统一容器校验：ZIP 结构 + 炸弹 + XML 安全。"""
     if not zipfile.is_zipfile(io.BytesIO(data)):
         raise DocumentError(f"{suffix} 文件不是有效的 ZIP/OOXML 容器")
     try:
@@ -136,6 +144,7 @@ def _check_zip(data: bytes, limits: DocumentLimits, suffix: str) -> None:
 def _truncate(
     blocks: list[DocumentBlock], limits: DocumentLimits
 ) -> tuple[list[DocumentBlock], bool]:
+    """按块数与总字符数截断；返回 (保留的块, 是否发生截断)。"""
     kept: list[DocumentBlock] = []
     chars = 0
     truncated = False
@@ -150,6 +159,7 @@ def _truncate(
 
 
 def _text_value(value: Any) -> str:
+    """把 None/整数值浮点数转成稳定的文本表示。"""
     if value is None:
         return ""
     if isinstance(value, float) and value.is_integer():
@@ -158,6 +168,7 @@ def _text_value(value: Any) -> str:
 
 
 def _text_blocks(text: str) -> list[DocumentBlock]:
+    """把纯文本/Markdown 切成标题与正文块，锚点为 `heading=N` 或 `line=N`。"""
     if "\x00" in text:
         raise DocumentError("文件包含 NUL 字节，不是可读文本")
     blocks: list[DocumentBlock] = []
@@ -167,6 +178,7 @@ def _text_blocks(text: str) -> list[DocumentBlock]:
     line_no = 0
 
     def flush() -> None:
+        """把当前缓冲的正文写成一个 text 块并清空缓冲。"""
         body = "\n".join(buffer).strip("\n")
         if body.strip():
             blocks.append(
@@ -200,6 +212,7 @@ def _text_blocks(text: str) -> list[DocumentBlock]:
 
 
 def _csv_blocks(text: str, delimiter: str) -> list[DocumentBlock]:
+    """解析 CSV/TSV 为单个表格块（最多 2000 行 × 200 列）。"""
     rows: list[list[str]] = []
     try:
         reader = csv.reader(io.StringIO(text), delimiter=delimiter)
@@ -220,9 +233,11 @@ def _csv_blocks(text: str, delimiter: str) -> list[DocumentBlock]:
 
 
 def _pdf_outline(reader: Any) -> list[DocumentBlock]:
+    """提取 PDF 书签大纲为 heading 块；书签损坏时返回空，不影响正文。"""
     blocks: list[DocumentBlock] = []
 
     def walk(items: Any, depth: int = 0) -> None:
+        """递归遍历书签树并追加 heading 块。"""
         for item in items or []:
             if isinstance(item, list):
                 walk(item, depth + 1)
@@ -255,6 +270,7 @@ def _pdf_outline(reader: Any) -> list[DocumentBlock]:
 
 
 def _pdf_annotations(reader: Any, page_index: int) -> list[DocumentBlock]:
+    """提取单页的链接/批注；单条损坏跳过，不拖垮整页。"""
     blocks: list[DocumentBlock] = []
     try:
         annotations = reader.pages[page_index].get("/Annots") or []
@@ -322,6 +338,7 @@ def _pdf_tables(
 
 
 def _open_pdf(data: bytes) -> tuple[Any, int]:
+    """打开 PDF 并返回 (reader, 页数)；加密且无法空密码解锁时报错拒绝。"""
     try:
         from pypdf import PdfReader
     except ImportError as exc:
@@ -344,6 +361,7 @@ def _open_pdf(data: bytes) -> tuple[Any, int]:
 
 
 def _pdf_metadata(reader: Any, limits: DocumentLimits) -> dict[str, Any]:
+    """读取 PDF 常见元数据字段；损坏时返回空字典，不影响正文。"""
     metadata: dict[str, Any] = {}
     if not limits.pdf_metadata:
         return metadata
@@ -370,6 +388,10 @@ def _pdf_metadata(reader: Any, limits: DocumentLimits) -> dict[str, Any]:
 def _pdf_pages(
     reader: Any, total: int, limits: DocumentLimits
 ) -> tuple[list[DocumentBlock], list[int], list[int]]:
+    """逐页抽取文本；返回 (块, 每页字符数, 无文本层的页码列表)。
+
+    单页提取失败只记录该页并继续；无文本层页计入 scanned_pages 供 OCR 提示。
+    """
     blocks: list[DocumentBlock] = []
     page_chars: list[int] = []
     scanned_pages: list[int] = []
@@ -402,6 +424,7 @@ def _pdf_pages(
 def _pdf_table_blocks(
     data: bytes, limits: DocumentLimits, total: int
 ) -> list[DocumentBlock]:
+    """把 pdfplumber 抽到的表格转成带 `page=/table=` 锚点的块。"""
     blocks: list[DocumentBlock] = []
     if not limits.pdf_tables or not total:
         return blocks
@@ -419,6 +442,7 @@ def _pdf_table_blocks(
 
 
 def _pdf_form_blocks(reader: Any, limits: DocumentLimits) -> list[DocumentBlock]:
+    """提取 AcroForm 字段（最多 100 个）；表单损坏跳过。"""
     blocks: list[DocumentBlock] = []
     if not limits.pdf_forms:
         return blocks
@@ -441,6 +465,7 @@ def _pdf_form_blocks(reader: Any, limits: DocumentLimits) -> list[DocumentBlock]
 def _pdf_attachment_blocks(
     reader: Any, limits: DocumentLimits
 ) -> list[DocumentBlock]:
+    """列出 PDF 内嵌附件（最多 50 个，只记名称与大小，不读出正文）。"""
     blocks: list[DocumentBlock] = []
     if not limits.pdf_attachments:
         return blocks
@@ -460,6 +485,7 @@ def _pdf_attachment_blocks(
 
 
 def _pdf_warnings(scanned_pages: list[int], limits: DocumentLimits) -> list[str]:
+    """把无文本层页转成提示；区分「已跳过」与「需要 OCR」。"""
     if not scanned_pages:
         return []
     if limits.pdf_text_only:
@@ -472,6 +498,7 @@ def _pdf_warnings(scanned_pages: list[int], limits: DocumentLimits) -> list[str]
 
 
 def _pdf(data: bytes, limits: DocumentLimits) -> DocumentModel:
+    """PDF 总入口：大纲 + 正文 + 表格 + 表单 + 附件，汇总成 DocumentModel。"""
     reader, total = _open_pdf(data)
     metadata = _pdf_metadata(reader, limits)
 
@@ -502,6 +529,7 @@ def _pdf(data: bytes, limits: DocumentLimits) -> DocumentModel:
 
 
 def _docx_imports() -> tuple[Any, Any, Any, Any]:
+    """按需导入 python-docx 相关符号；缺失时抛可操作的 DocumentError。"""
     try:
         import docx
         from docx.oxml.ns import qn
@@ -515,6 +543,7 @@ def _docx_imports() -> tuple[Any, Any, Any, Any]:
 def _docx_table_block(
     table: Any, table_no: int, limits: DocumentLimits
 ) -> DocumentBlock:
+    """把 DOCX 表格转成表格块，单元格数受 `max_cells` 限制。"""
     rows: list[list[str]] = []
     cells = 0
     for row in table.rows:
@@ -539,6 +568,7 @@ def _docx_table_block(
 def _docx_body_blocks(
     document: Any, qn: Any, Table: Any, Paragraph: Any, limits: DocumentLimits
 ) -> list[DocumentBlock]:
+    """按文档流顺序遍历正文段落与表格，锚点为 `paragraph=N` / `table=N`。"""
     blocks: list[DocumentBlock] = []
     para_no = 0
     table_no = 0
@@ -568,6 +598,7 @@ def _docx_body_blocks(
 
 
 def _docx_section_layout(section: Any, section_index: int) -> DocumentBlock:
+    """生成章节块：页面尺寸/方向/页边距，供前端展示版式。"""
     width = float(section.page_width.inches or 0)
     height = float(section.page_height.inches or 0)
     orientation = "横向" if width > height else "纵向"
@@ -587,6 +618,7 @@ def _docx_section_layout(section: Any, section_index: int) -> DocumentBlock:
 def _docx_container_blocks(
     part: Any, label: str, section_index: int
 ) -> list[DocumentBlock]:
+    """提取页眉/页脚等容器部件的非空段落为块。"""
     try:
         texts = [
             str(paragraph.text or "").strip()
@@ -607,6 +639,7 @@ def _docx_container_blocks(
 
 
 def _docx_section_blocks(document: Any) -> list[DocumentBlock]:
+    """汇总各分节的版式、页眉与页脚；单节损坏跳过。"""
     blocks: list[DocumentBlock] = []
     try:
         for section_index, section in enumerate(document.sections, 1):
@@ -633,6 +666,7 @@ def _docx_note_member(
     label: str,
     defused_et: Any,
 ) -> list[DocumentBlock]:
+    """从 footnotes.xml/comments.xml 里抽取脚注/批注文本（跳过分隔符节点）。"""
     payload = archive.read(member)
     root = defused_et.fromstring(payload)
     namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -660,6 +694,7 @@ def _docx_note_member(
 
 
 def _docx_note_blocks(data: bytes) -> list[DocumentBlock]:
+    """提取 DOCX 脚注与批注；缺 defusedxml 或附件损坏时返回已收集部分。"""
     try:
         from defusedxml import ElementTree as DefusedET
     except ImportError:
@@ -683,6 +718,7 @@ def _docx_note_blocks(data: bytes) -> list[DocumentBlock]:
 
 
 def _docx(data: bytes, limits: DocumentLimits) -> DocumentModel:
+    """DOCX 总入口：容器校验后汇总正文、分节、页眉页脚、脚注/批注。"""
     docx, qn, Table, Paragraph = _docx_imports()
     _check_zip(data, limits, ".docx")
     try:
@@ -702,6 +738,7 @@ def _docx(data: bytes, limits: DocumentLimits) -> DocumentModel:
 
 
 def _xlsx(data: bytes, suffix: str, limits: DocumentLimits) -> DocumentModel:
+    """XLSX/XLSM 读取：逐表导出非空行，受 `max_cells` 限制。"""
     try:
         import openpyxl
     except ImportError as exc:
@@ -761,6 +798,7 @@ def _xlsx(data: bytes, suffix: str, limits: DocumentLimits) -> DocumentModel:
 
 
 def _xls(data: bytes, limits: DocumentLimits) -> DocumentModel:
+    """旧版 XLS 读取（xlrd）；最多 2000 行 × 200 列，受 `max_cells` 限制。"""
     try:
         import xlrd
     except ImportError as exc:
@@ -806,6 +844,7 @@ def _xls(data: bytes, limits: DocumentLimits) -> DocumentModel:
 
 
 def _xml(text: Any) -> str:
+    """把文本转义后嵌入 SVG；文本来自文档，必须转义防注入。"""
     return (
         str(text or "")
         .replace("&", "&amp;")
@@ -818,6 +857,7 @@ def _xml(text: Any) -> str:
 def _slide_fill_svg(
     shape: Any, left: int, top: int, box_w: int, box_h: int
 ) -> str:
+    """生成形状底色矩形；无填充/纯色不可得时返回空串。"""
     try:
         fill = shape.fill
         if fill.type is None:
@@ -836,6 +876,7 @@ def _slide_fill_svg(
 def _slide_paragraph_svg(
     paragraph: Any, cursor_y: float, left: int, box_w: int
 ) -> tuple[str, float]:
+    """把一个段落渲染成 SVG `<text>`，返回 (片段, 本行高度)；空段落返回零。"""
     runs = [run for run in paragraph.runs if str(run.text or "")]
     text = "".join(str(run.text) for run in runs) or str(paragraph.text or "")
     if not text.strip():
@@ -877,6 +918,7 @@ def _slide_paragraph_svg(
 def _slide_text_svg(
     shape: Any, left: int, top: int, box_w: int
 ) -> list[str]:
+    """渲染文本框（最多 100 段）；非文本框返回空列表。"""
     if not getattr(shape, "has_text_frame", False):
         return []
     parts: list[str] = []
@@ -893,6 +935,7 @@ def _slide_text_svg(
 def _slide_table_svg(
     shape: Any, left: int, top: int, box_w: int, box_h: int
 ) -> list[str]:
+    """把表格渲染成网格线 + 单元格文本；非表格返回空列表。"""
     if not getattr(shape, "has_table", False):
         return []
     rows = list(shape.table.rows)
@@ -924,6 +967,7 @@ def _slide_table_svg(
 def _slide_image_svg(
     shape: Any, left: int, top: int, box_w: int, box_h: int
 ) -> str:
+    """把内嵌图片以 data URL 内联进 SVG；超过 2MB 或读取失败返回空串。"""
     try:
         blob = shape.image.blob
         if len(blob) > 2 * 1024 * 1024:
@@ -948,6 +992,7 @@ def _slide_svg(
     include_images: bool,
     max_images: int = 10,
 ) -> str:
+    """生成单页幻灯片的绝对定位 SVG 版式（形状按几何/旋转摆放）。"""
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
         'preserveAspectRatio="xMidYMid meet">',
@@ -992,6 +1037,7 @@ def _slide_svg(
 def _pptx_shape_content(
     slide: Any,
 ) -> tuple[list[str], list[list[list[str]]], int]:
+    """汇总一页的形状内容：文本行、表格、图片数量。"""
     lines: list[str] = []
     tables: list[list[list[str]]] = []
     images = 0
@@ -1011,6 +1057,7 @@ def _pptx_shape_content(
 
 
 def _pptx_notes(slide: Any) -> str:
+    """读取幻灯片备注；没有备注是常态，失败返回空串。"""
     try:
         return str(slide.notes_slide.notes_text_frame.text or "").strip()
     except Exception:  # noqa: BLE001 - 备注不存在很常见
@@ -1018,6 +1065,7 @@ def _pptx_notes(slide: Any) -> str:
 
 
 def _pptx_slide_blocks(slide: Any, index: int) -> list[DocumentBlock]:
+    """把一页转成幻灯片块 + 表格块 + 备注块，锚点带页号。"""
     blocks: list[DocumentBlock] = []
     lines, tables, images = _pptx_shape_content(slide)
     blocks.append(
@@ -1050,6 +1098,7 @@ def _pptx_slide_blocks(slide: Any, index: int) -> list[DocumentBlock]:
 
 
 def _pptx(data: bytes, limits: DocumentLimits) -> DocumentModel:
+    """PPTX 总入口：逐页导出内容块，可选生成版式 SVG（按 `pptx_layout`）。"""
     try:
         from pptx import Presentation
     except ImportError as exc:
@@ -1123,6 +1172,7 @@ def extract_pdf_attachments(data: bytes) -> list[tuple[str, bytes]]:
 def _docx_embedded_images(
     data: bytes, max_images: int, max_image_bytes: int
 ) -> list[tuple[str, bytes]]:
+    """读取 docx 内嵌图片，跳过超限项并限制数量。"""
     import docx
 
     images: list[tuple[str, bytes]] = []
@@ -1143,6 +1193,7 @@ def _docx_embedded_images(
 def _pptx_embedded_images(
     data: bytes, max_images: int, max_image_bytes: int
 ) -> list[tuple[str, bytes]]:
+    """读取 pptx 各页图片，跳过超限项并限制数量。"""
     from pptx import Presentation
 
     images: list[tuple[str, bytes]] = []
@@ -1197,11 +1248,13 @@ class _HtmlTextExtractor(HTMLParser):
     _SKIP_TAGS = {"script", "style", "noscript", "template"}
 
     def __init__(self) -> None:
+        """初始化文本片段缓冲与跳过计数。"""
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self._skip = 0
 
     def handle_starttag(self, tag: str, attrs):  # noqa: ANN001 - stdlib API
+        """遇到块级/标题/单元格标签时插入分隔，脚本类标签进入跳过态。"""
         tag = tag.lower()
         if tag in self._SKIP_TAGS:
             self._skip += 1
@@ -1216,6 +1269,7 @@ class _HtmlTextExtractor(HTMLParser):
             self.parts.append(" | ")
 
     def handle_endtag(self, tag: str) -> None:
+        """结束块级标签时补分隔，并退出跳过态。"""
         tag = tag.lower()
         if tag in self._SKIP_TAGS:
             self._skip = max(0, self._skip - 1)
@@ -1230,14 +1284,17 @@ class _HtmlTextExtractor(HTMLParser):
             self.parts.append(" | ")
 
     def handle_data(self, data: str) -> None:
+        """在非跳过态收集文本数据。"""
         if not self._skip and data:
             self.parts.append(data)
 
     def text(self) -> str:
+        """返回累积的纯文本。"""
         return "".join(self.parts)
 
 
 def _html_blocks(data: bytes) -> list[DocumentBlock]:
+    """把 HTML/EPUB XHTML 转成标题/正文块（丢弃脚本与样式）。"""
     text = data.decode("utf-8", errors="replace")
     if "\x00" in text:
         raise DocumentError("HTML 包含 NUL 字节，不是可读文本")
@@ -1248,6 +1305,7 @@ def _html_blocks(data: bytes) -> list[DocumentBlock]:
 
 
 def _html(data: bytes, limits: DocumentLimits) -> DocumentModel:
+    """解析 HTML 字节并返回文档模型。"""
     blocks = _html_blocks(data)
     return DocumentModel(
         format="html",
@@ -1257,6 +1315,10 @@ def _html(data: bytes, limits: DocumentLimits) -> DocumentModel:
 
 
 def _safe_epub_member(href: str, opf_dir: str) -> str:
+    """把 EPUB 清单里的 href 归一为压缩包内路径，拒绝绝对路径与 `..` 越界。
+
+    EPUB 是外部输入，路径必须限制在包内，避免读到工作区其它 Zip 成员之外的内容。
+    """
     raw = str(href or "").strip().replace("\\", "/")
     if not raw or raw.startswith("/") or "\x00" in raw:
         raise DocumentError("EPUB 清单包含非法路径")
@@ -1267,6 +1329,7 @@ def _safe_epub_member(href: str, opf_dir: str) -> str:
 
 
 def _epub(data: bytes, limits: DocumentLimits) -> DocumentModel:
+    """EPUB 读取：解析 OPF 根文件与 spine，按阅读顺序转 HTML 章节为文本块。"""
     try:
         from defusedxml import ElementTree as DefusedET
     except ImportError as exc:
@@ -1341,6 +1404,7 @@ def _epub(data: bytes, limits: DocumentLimits) -> DocumentModel:
 def _parse_by_suffix(
     suffix: str, data: bytes, limits: DocumentLimits
 ) -> DocumentModel:
+    """按扩展名分派解析器；旧格式与未知格式抛 `UnsupportedFormat`。"""
     if suffix in {".doc", ".ppt"}:
         raise UnsupportedFormat(f"暂不支持直接读取 {suffix}。{LEGACY_HINT}")
     if suffix == ".pdf":
@@ -1383,6 +1447,7 @@ def _finalize_model(
     suffix: str,
     limits: DocumentLimits,
 ) -> None:
+    """补齐模型元数据（路径/大小/sha256/mime）并追加截断与 OCR 提示。"""
     blocks, truncated = _truncate(model.blocks, limits)
     model.blocks = blocks
     model.truncated = model.truncated or truncated

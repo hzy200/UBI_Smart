@@ -9,6 +9,10 @@ RFC-0001：工作区成为一等实体。
 - 新增 `workspaces` 与 `workspace_revisions`；
 - `control_sessions` 增加可空回填的 `workspace_id`；
 - 不删除旧 `workspace` 列，关闭总开关时行为不变。
+
+`workspaces` 记录工作区身份、配额与状态；`workspace_revisions` 记录导入/
+版本的归档路径与哈希。`workspace_id` 默认空串，历史会话由应用层按需回填，
+因此这里只补列与索引，不做数据迁移。
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    """新增工作区/版本表，给会话补 workspace_id 列与索引，版本号置 2。"""
     op.create_table(
         "workspaces",
         sa.Column("workspace_id", sa.String(36), primary_key=True),
@@ -81,6 +86,7 @@ def upgrade() -> None:
         sa.Column(
             "updated_at", sa.String(32), nullable=False, server_default=""
         ),
+        # 同一租户/属主下 slug 唯一，保证工作区可由 (tenant, owner, slug) 定位。
         sa.UniqueConstraint(
             "tenant", "owner", "slug", name="uq_workspace_tenant_owner_slug"
         ),
@@ -137,6 +143,7 @@ def upgrade() -> None:
         ["workspace_id", "created_at"],
     )
 
+    # 默认空串表示“尚未绑定”，历史行由应用在首次打开会话时回填。
     op.add_column(
         "control_sessions",
         sa.Column(
@@ -165,6 +172,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """撤销会话绑定列与新增表，版本号回到 1。"""
     op.drop_index(
         "ix_control_sessions_workspace_id",
         table_name="control_sessions",

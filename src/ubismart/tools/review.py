@@ -46,6 +46,7 @@ WARNING = "warning"
 
 # 单次审查最多比对多少个文件。改动极多时审前 N 个并如实说明，而不是无界地跑下去。
 MAX_REVIEW_FILES = 200
+# 单次审查最多回报多少条发现，避免超大 diff 把模型上下文撑爆。
 MAX_FINDINGS = 40
 
 # 审查脚本的输出标记。用标记而不是"整段 stdout 就是 JSON"：命令一旦有额外输出
@@ -80,14 +81,17 @@ class ReviewResult(BaseModel):
 
     @property
     def blocked(self) -> bool:
+        """是否存在阻断性发现（status == blocked）。"""
         return self.status == "blocked"
 
     @property
     def blocking_findings(self) -> list[ReviewFinding]:
+        """返回所有 blocking 级别的发现。"""
         return [f for f in self.findings if f.severity == BLOCKING]
 
     @property
     def warnings(self) -> list[ReviewFinding]:
+        """返回所有 warning 级别的发现。"""
         return [f for f in self.findings if f.severity == WARNING]
 
     def render(self) -> str:
@@ -344,6 +348,7 @@ print("«MARKER»" + json.dumps({
 
 
 def review_config(root: str, *, watermark: str = "") -> dict:
+    """生成审查脚本的配置（根、留底目录、水位线、上限）。"""
     return {
         "root": root,
         "backup_root": posixpath.join(root, BACKUP_DIRNAME),
@@ -418,6 +423,7 @@ def available_linters(sandbox: WslSandbox) -> list[str]:
 
 
 def _normalize_rel(path: str) -> str:
+    """把 linter 输出路径归一成 POSIX 相对路径，便于和改动文件集合比对。"""
     text = str(path).strip().replace("\\", "/")
     while text.startswith("./"):
         text = text[2:]
@@ -442,6 +448,7 @@ def _lint_findings(
     root_norm = _normalize_rel(root).rstrip("/")
 
     def rel_of(path: str) -> str:
+        """把路径规范化为相对工作区根的路径。"""
         rel = _normalize_rel(path)
         if root_norm and rel.startswith(root_norm + "/"):
             rel = rel[len(root_norm) + 1 :]
@@ -455,6 +462,7 @@ def _lint_findings(
         *,
         block: bool = True,
     ) -> None:
+        """追加一条发现；改动文件上的阻断项按需升级为 blocking。"""
         location = f"{rel}:{line}" if line is not None else rel
         severity = (
             BLOCKING

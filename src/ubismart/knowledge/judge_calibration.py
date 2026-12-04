@@ -12,6 +12,7 @@ DEFAULT_THRESHOLD = 60
 
 
 def _label(value: Any) -> bool | None:
+    """把多种布尔/文本标签归一成 True/False；无法识别返回 None（样本跳过）。"""
     if isinstance(value, bool):
         return value
     text = str(value or "").strip().lower()
@@ -25,6 +26,7 @@ def _label(value: Any) -> bool | None:
 def _parse_rows(
     samples: list[dict[str, Any]],
 ) -> tuple[list[tuple[int, bool]], int]:
+    """解析标注样本：score 夹到 [0,100]；非法/缺标签计入 skipped。"""
     rows: list[tuple[int, bool]] = []
     skipped = 0
     for item in samples:
@@ -47,6 +49,7 @@ def _parse_rows(
 def _confusion(
     rows: list[tuple[int, bool]], threshold: int
 ) -> tuple[int, int, int, int]:
+    """按 `score >= threshold` 预测，返回 (TP, FP, TN, FN)。"""
     true_positive = false_positive = true_negative = false_negative = 0
     for score, label in rows:
         predicted = score >= threshold
@@ -64,6 +67,7 @@ def _confusion(
 def _metrics(
     rows: list[tuple[int, bool]], threshold: int, skipped: int
 ) -> dict[str, Any]:
+    """给定阈值计算 accuracy/precision/recall/f1 与混淆矩阵（已四舍五入）。"""
     true_positive, false_positive, true_negative, false_negative = _confusion(
         rows, threshold
     )
@@ -100,6 +104,7 @@ def _metrics(
 
 
 def _empty_result(skipped: int, default: int) -> dict[str, Any]:
+    """无有效样本时的保守结果：阈值取默认值，各项指标为 0。"""
     return {
         "threshold": max(0, min(100, int(default))),
         "samples": 0,
@@ -118,6 +123,11 @@ def calibrate_threshold(
     max_score: int = 100,
     default: int = DEFAULT_THRESHOLD,
 ) -> dict[str, Any]:
+    """在 `[min_score, max_score]` 内枚举阈值，取 F1 最高者。
+
+    并列时依次比较 accuracy、更高阈值（更保守）。无有效样本时返回默认阈值
+    的空结果。只做阈值选择，不训练任何模型。
+    """
     rows, skipped = _parse_rows(samples)
     if not rows:
         return _empty_result(skipped, default)

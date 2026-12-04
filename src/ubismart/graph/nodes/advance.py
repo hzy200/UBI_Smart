@@ -8,6 +8,14 @@ from ubismart.graph.state import AgentState
 
 
 def advance(state: AgentState) -> dict[str, Any]:
+    """推进到下一个子任务，并重置所有“每步”生命周期的字段。
+
+    读 `step_idx` 与若干每步状态；写 `step_idx+1`、清空 `tool_rounds` /
+    `dirty` / `verification` / `review` / `retry` 等。**刻意不清
+    `review_watermark`**：水位线记的是已审快照，跨步骤保留才能避免每步重审
+    之前所有改动（见 graph/state.py 与 ARCHITECTURE §6 不变量 19）。
+    计划走完时由路由依据 `step_idx` 判定进入收尾。
+    """
     return {
         "step_idx": state.get("step_idx", 0) + 1,
         "tool_rounds": 0,

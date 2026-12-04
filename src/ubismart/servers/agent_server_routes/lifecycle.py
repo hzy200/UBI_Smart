@@ -1,4 +1,9 @@
-"""A3 运行生命周期路由。"""
+"""A3 运行生命周期路由。
+
+覆盖 run/stream/resume/resume_steering/steer/approvals/status/compact/history
+与桌面用的 cancel_all/shutdown。运行由后台任务持有，HTTP 只是 SSE 订阅者；
+`/v1/stream` 依据本地缓冲与共享传输的 `seq` 选择重放路径。
+"""
 
 from __future__ import annotations
 
@@ -21,6 +26,8 @@ from ubismart.servers.agent_server_models import (
 
 @dataclass(frozen=True)
 class LifecycleDeps:
+    """生命周期路由的依赖注入：上下文、runtime 索引、SSE 与 drain 钩子。"""
+
     app: FastAPI
     context: Callable[[Request], AgentContext]
     require_token: Callable[[Request], None]
@@ -43,8 +50,10 @@ class LifecycleDeps:
 
 
 def _register_run(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册 `/v1/runs`：启动运行并以 SSE 返回事件流。"""
     @app.post("/v1/runs")
     async def run(body: RunBody, request: Request) -> StreamingResponse:
+        """发起一次运行并以 SSE 返回事件流（运行由后台任务持有）。"""
         deps.drain_guard()
         context = deps.context(request)
         thread_id = body.thread_id
@@ -60,10 +69,17 @@ def _register_run(app: FastAPI, deps: LifecycleDeps) -> None:
         )
 
 def _register_stream_events(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册 `/v1/stream/{thread_id}`：订阅或重放事件。"""
     @app.get("/v1/stream/{thread_id}")
     async def stream_events(
         thread_id: str, request: Request, after: int = 0
     ) -> Response:
+        """订阅/重放某个 thread 的事件流。
+
+        `after` 与 `Last-Event-ID` 取较大值作为起点。优先用本地缓冲；当共享
+        传输的 `latest_seq` 比本地更新（运行在别的实例）时改走传输重放。
+        已完成且无新事件返回 204。
+        """
         context = deps.context(request)
         start = max(0, int(after))
         header = request.headers.get("last-event-id", "")
@@ -101,10 +117,12 @@ def _register_stream_events(app: FastAPI, deps: LifecycleDeps) -> None:
         )
 
 def _register_resume(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册恢复路由：按审批决定继续挂起的运行。"""
     @app.post("/v1/resume/{thread_id}")
     async def resume(
         thread_id: str, body: ResumeBody, request: Request
     ) -> StreamingResponse:
+        """用审批决定恢复挂起的运行，返回 SSE。"""
         deps.drain_guard()
         context = deps.context(request)
         deps.stream_guard(context, thread_id)
@@ -120,10 +138,12 @@ def _register_resume(app: FastAPI, deps: LifecycleDeps) -> None:
         )
 
 def _register_resume_steering(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册 steering 恢复路由。"""
     @app.post("/v1/resume_steering/{thread_id}")
     async def resume_steering(
         thread_id: str, request: Request
     ) -> StreamingResponse:
+        """恢复 steering 暂停；未处于暂停态返回 409。"""
         deps.drain_guard()
         context = deps.context(request)
         deps.stream_guard(context, thread_id)
@@ -143,10 +163,12 @@ def _register_resume_steering(app: FastAPI, deps: LifecycleDeps) -> None:
         )
 
 def _register_steer(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册运行中干预路由。"""
     @app.post("/v1/steer/{thread_id}")
     async def steer(
         thread_id: str, body: SteerBody, request: Request
     ) -> dict:
+        """投递运行中干预（cancel/pause/add/replan 等）；会话不在运行返回 404。"""
         context = deps.context(request)
         runtime = deps.runs.get(deps.key(context, thread_id))
         if runtime is None:
@@ -163,6 +185,7 @@ def _register_steer(app: FastAPI, deps: LifecycleDeps) -> None:
         return {"ok": True, "thread_id": thread_id, "action": body.action}
 
 def _register_cancel_all(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册全量取消路由（桌面协作式退出）。"""
     @app.post("/v1/cancel_all")
     async def cancel_all(request: Request) -> dict:
         """桌面关窗/升级前协作式取消；仅 A2 持内部 token 调用。"""
@@ -178,6 +201,7 @@ def _register_cancel_all(app: FastAPI, deps: LifecycleDeps) -> None:
         return {"cancelled": cancelled}
 
 def _register_shutdown(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册优雅退出路由。"""
     @app.post("/v1/shutdown")
     async def shutdown(request: Request) -> dict:
         """独立进程的优雅退出入口；由 Desktop supervisor 调用。"""
@@ -188,8 +212,10 @@ def _register_shutdown(app: FastAPI, deps: LifecycleDeps) -> None:
         return {"ok": True}
 
 def _register_approvals(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册待审批列表路由。"""
     @app.get("/v1/approvals/{thread_id}")
     async def approvals(thread_id: str, request: Request) -> dict:
+        """列出该 thread 的待审批项；没有常驻 runtime 时临时构造后关闭。"""
         context = deps.context(request)
         runtime = deps.runtime_for(context, thread_id, create=False)
         temporary = None
@@ -211,8 +237,10 @@ def _register_approvals(app: FastAPI, deps: LifecycleDeps) -> None:
                 await temporary.aclose()
 
 def _register_status(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册运行状态查询路由。"""
     @app.get("/v1/status/{thread_id}")
     async def status(thread_id: str, request: Request) -> dict:
+        """运行状态查询：是否存在、是否暂停/流式中、最后 seq。"""
         context = deps.context(request)
         state = deps.states.get(deps.key(context, thread_id))
         runtime = deps.runs.get(deps.key(context, thread_id))
@@ -233,10 +261,12 @@ def _register_status(app: FastAPI, deps: LifecycleDeps) -> None:
         }
 
 def _register_compact(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册会话压缩分叉路由。"""
     @app.post("/v1/compact/{thread_id}")
     async def compact(
         thread_id: str, body: CompactBody, request: Request
     ) -> dict:
+        """压缩并分叉会话（确定性摘要 + 最近轮次）；运行中拒绝。"""
         context = deps.context(request)
         deps.reject_active(context, thread_id)
         runtime = deps.runtime_for(context, thread_id)
@@ -250,6 +280,7 @@ def _register_compact(app: FastAPI, deps: LifecycleDeps) -> None:
         return {"thread_id": target}
 
 def _register_history(app: FastAPI, deps: LifecycleDeps) -> None:
+    """注册会话历史读取路由。"""
     @app.get("/v1/history/{thread_id}")
     async def history(
         thread_id: str,
@@ -257,6 +288,7 @@ def _register_history(app: FastAPI, deps: LifecycleDeps) -> None:
         limit: int | None = None,
         offset: int = 0,
     ) -> dict:
+        """读取会话历史消息；用 `history_context` 放宽工作区根校验以回看旧会话。"""
         context = (deps.history_context or deps.context)(request)
         runtime = deps.runtime_for(context, thread_id, create=False)
         temporary = None
@@ -281,6 +313,7 @@ def _register_history(app: FastAPI, deps: LifecycleDeps) -> None:
 
 
 def register_lifecycle_routes(app: FastAPI, deps: LifecycleDeps) -> None:
+    """按组注册全部生命周期路由。"""
     _register_run(app, deps)
     _register_stream_events(app, deps)
     _register_resume(app, deps)

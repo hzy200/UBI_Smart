@@ -30,6 +30,7 @@ _LOG = logging.getLogger(__name__)
 
 
 def _text(raw: bytes) -> str:
+    """把子进程字节输出按 UTF-8 容错解码并去掉首尾空白。"""
     return raw.decode("utf-8", errors="replace").strip()
 
 
@@ -59,6 +60,7 @@ def _host_target(
 
 
 def origin_of(url: str) -> str:
+    """提取 `scheme://host[:port]` 形式的来源；非法或非 http(s) 返回空串。"""
     parsed = urlparse(str(url or ""))
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return ""
@@ -66,6 +68,7 @@ def origin_of(url: str) -> str:
 
 
 def is_loopback_origin(origin: str) -> bool:
+    """判断来源是否为本机 loopback（127.0.0.1 / localhost / ::1）。"""
     parsed = urlparse(str(origin or ""))
     return parsed.scheme in {"http", "https"} and (
         (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
@@ -73,9 +76,17 @@ def is_loopback_origin(origin: str) -> bool:
 
 
 def _requires_trust(denied):
+    """装饰 `DesktopApi` 方法，要求调用来源可信，否则返回 `denied`。
+
+    `denied` 可以是常量结果，也可以是返回结果的零参可调用对象。拒绝时会
+    记录一条 warning（含期望来源与实际来源），便于排查来源不匹配。
+    """
+
     def decorate(function):
+        """包装目标方法：来源不可信时记录警告并返回拒绝结果。"""
         @functools.wraps(function)
         def wrapper(self, *args, **kwargs):
+            """校验来源后调用原方法，否则返回 denied。"""
             if not self._trusted():
                 _LOG.warning(
                     "桌面桥拒绝 %s：allowed=%s actual=%s",
@@ -98,6 +109,7 @@ _DENIED = {
 
 
 def _active_window():
+    """返回第一个 pywebview 窗口；窗口未创建/已销毁时返回 None。"""
     try:
         import webview
 
@@ -107,6 +119,7 @@ def _active_window():
 
 
 def _window_handle(window) -> int | None:
+    """取窗口原生 HWND 并转为 int；非 Windows 或已销毁返回 None。"""
     try:
         handle = getattr(getattr(window, "native", None), "Handle", None)
         if handle is None:
@@ -128,6 +141,7 @@ def _run_on_ui_thread(window, function):
     outcome: dict[str, object] = {}
 
     def runner() -> None:
+        """在 UI 线程执行实际函数，把结果或异常带回调用线程。"""
         try:
             outcome["value"] = function()
         except Exception as exc:  # noqa: BLE001 - 抛回调用方
@@ -144,6 +158,7 @@ def _run_on_ui_thread(window, function):
 
 
 def window_is_maximized(window) -> bool:
+    """返回窗口当前是否最大化。"""
     return _window_maximized(window)
 
 
@@ -151,6 +166,7 @@ def apply_work_area_maximize(window) -> bool:
     """让无边框窗口最大化时只占工作区，不遮住 Windows 任务栏。"""
 
     def install() -> bool:
+        """Windows 上把最大化边界设为当前屏幕工作区；不可用时返回 False。"""
         if os.name != "nt":
             return False
         native = getattr(window, "native", None)
@@ -174,6 +190,7 @@ def apply_work_area_maximize(window) -> bool:
 
 
 def _window_maximized(window) -> bool:
+    """Windows 优先用 IsZoomed 判断；否则退回 .NET 的 WindowState 字符串。"""
     if sys.platform == "win32":
         try:
             import ctypes
@@ -190,6 +207,12 @@ def _window_maximized(window) -> bool:
 
 
 class DesktopApi:
+    """pywebview `js_api` 暴露给前端的桌面桥。
+
+    每个公开方法都先经 `_requires_trust` 校验页面来源；子进程一律按参数
+    列表启动，不拼 shell。`_copies` 记录后台复制任务状态，`_lock` 保护它。
+    """
+
     def __init__(
         self,
         config: LauncherConfig,
@@ -197,6 +220,7 @@ class DesktopApi:
         allowed_origin: str = "",
         origin_provider: Callable[[], str] | None = None,
     ) -> None:
+        """保存启动配置、可信来源与复制任务状态。"""
         self.config = config
         self.allowed_origin = origin_of(allowed_origin)
         self._origin_provider = origin_provider
@@ -204,6 +228,7 @@ class DesktopApi:
         self._lock = threading.Lock()
 
     def _current_origin(self) -> str:
+        """取当前页面来源；无法证明时返回空串（fail closed）。"""
         if self._origin_provider is not None:
             return origin_of(self._origin_provider())
         try:
@@ -218,6 +243,7 @@ class DesktopApi:
             return ""
 
     def _trusted(self) -> bool:
+        """期望来源必须是 loopback，且与当前页面来源完全一致。"""
         expected = origin_of(self.allowed_origin)
         if not expected or not is_loopback_origin(expected):
             return False
@@ -266,6 +292,7 @@ class DesktopApi:
 
     @_requires_trust(_DENIED)
     def open_in_vscode(self, path: str) -> dict:
+        """用 VS Code Remote-WSL 打开发行版内的绝对路径。"""
         target = str(path or "").strip()
         if not target.startswith("/"):
             return {"ok": False, "error": "需要 WSL 绝对路径"}
@@ -381,6 +408,7 @@ class DesktopApi:
             }
 
         def worker() -> None:
+            """后台执行 WSL 目录复制并更新任务状态。"""
             status = {"state": "error", "error": ""}
             try:
                 make = run(
@@ -433,6 +461,7 @@ class DesktopApi:
         lambda: {"state": "denied", "error": "当前页面来源不可信"}
     )
     def copy_status(self, job_id: str) -> dict:
+        """查询 `copy_to_wsl` 后台任务状态（running/done/error/unknown）。"""
         with self._lock:
             status = self._copies.get(str(job_id or ""))
             if status is None:
@@ -441,6 +470,7 @@ class DesktopApi:
 
     @_requires_trust(_DENIED)
     def collect_diagnostics(self) -> dict:
+        """生成诊断 zip；返回其路径或可读错误。"""
         try:
             from ubismart.desktop.diagnostics import (
                 collect_diagnostics,
@@ -473,6 +503,7 @@ class DesktopApi:
 
     @_requires_trust(_DENIED)
     def check_update(self) -> dict:
+        """按 `AGENT_UPDATE_MANIFEST_URL` 检查更新；未配置时返回 configured=False。"""
         from ubismart.desktop.update import (
             check_update,
             manifest_url,
@@ -492,6 +523,7 @@ class DesktopApi:
 
     @_requires_trust(_DENIED)
     def open_url(self, url: str) -> dict:
+        """用系统默认浏览器打开 http(s) 链接；其它 scheme 一律拒绝。"""
         parsed = urlparse(str(url or ""))
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return {"ok": False, "error": "只允许打开 http(s) 链接"}
@@ -524,6 +556,7 @@ class DesktopApi:
             def drag() -> None:
                 # 必须和 WebView2 在同一个 UI 线程：ReleaseCapture 只能由
                 # 持有鼠标捕获的线程调用，否则原生拖动循环收不到鼠标事件。
+                """释放鼠标捕获并触发原生窗口拖动（必须在 UI 线程）。"""
                 user32.ReleaseCapture()
                 user32.SendMessageW(hwnd, 0x00A1, 0x0002, 0)
 
@@ -542,6 +575,7 @@ class DesktopApi:
 
     @_requires_trust(_DENIED)
     def window_minimize(self) -> dict:
+        """最小化窗口（自绘标题栏按钮调用）。"""
         window = _active_window()
         if window is None:
             return {"ok": False, "error": "窗口尚未就绪"}
@@ -550,6 +584,7 @@ class DesktopApi:
 
     @_requires_trust(_DENIED)
     def window_toggle_maximize(self) -> dict:
+        """在最大化与还原之间切换；最大化前先限定到工作区。"""
         window = _active_window()
         if window is None:
             return {"ok": False, "error": "窗口尚未就绪", "maximized": False}
@@ -563,6 +598,7 @@ class DesktopApi:
 
     @_requires_trust(_DENIED)
     def window_close(self) -> dict:
+        """销毁窗口，触发启动器的关闭与清理流程。"""
         window = _active_window()
         if window is None:
             return {"ok": False, "error": "窗口尚未就绪"}

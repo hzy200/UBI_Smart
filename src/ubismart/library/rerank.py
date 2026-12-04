@@ -17,6 +17,12 @@ def rerank_hits(
     *,
     boost: float = 0.25,
 ) -> list[dict[str, Any]]:
+    """对候选命中做确定性加权，原地累乘 `_relevance` 并返回同一列表。
+
+    强信号：查询整短语出现在正文、文件名（权重更高）或标题（减半）；弱信号：
+    查询词在正文的覆盖率。`boost` 夹在 `[0, 2]`，保证不会彻底压过基础分。
+    结果排序仍由调用方负责，这里只调整分数。
+    """
     phrase = " ".join(str(query or "").split()).lower()
     if not phrase:
         return hits
@@ -30,6 +36,7 @@ def rerank_hits(
         factor = 1.0
         if phrase in text:
             factor += boost
+        # 文件名命中通常意味着用户就是冲这份资料来的，权重与正文相同。
         if phrase in name:
             factor += boost
         if phrase in heading:

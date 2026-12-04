@@ -6,10 +6,12 @@ from ubismart.config import Settings
 
 
 def _settings(**kwargs) -> Settings:
+    """禁用 .env 读取，确保断言的是代码默认值而不是本机配置。"""
     return Settings(_env_file=None, **kwargs)
 
 
 def test_host_broker_defaults_are_conservative() -> None:
+    """A2L 默认关闭且最小权限：启用需显式打开，根目录只允许本地固定 NTFS。"""
     settings = _settings()
     assert settings.host_broker_enabled is False
     assert settings.grants_enabled is False
@@ -21,6 +23,7 @@ def test_host_broker_defaults_are_conservative() -> None:
 
 
 def test_host_broker_aliases_are_stable() -> None:
+    """AGENT_HOST_* 环境变量名是对外契约，改名会破坏既有部署，须锁定映射。"""
     settings = _settings(
         AGENT_HOST_BROKER_ENABLED=True,
         AGENT_HOST_BROKER_URL="wss://control.example/a2l",

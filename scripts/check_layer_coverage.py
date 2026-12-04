@@ -31,6 +31,7 @@ LAYER_FLOORS: dict[str, float] = {
 
 
 def _pct(entry: dict) -> float:
+    """从 coverage.json 的单文件条目算覆盖率百分比；无语句视为 100%。"""
     summary = entry.get("summary") or {}
     statements = int(summary.get("num_statements") or 0)
     if statements == 0:
@@ -48,6 +49,7 @@ def _relative(filename: str) -> str:
 
 
 def check(report: dict) -> list[str]:
+    """逐模块比对覆盖率下限，返回未达标/缺数据的错误列表；空列表表示通过。"""
     files = report.get("files") or {}
     measured: dict[str, float] = {}
     for filename, entry in files.items():
@@ -71,6 +73,7 @@ def check(report: dict) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：报告缺失/无法解析或未达标返回 1，达标返回 0。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--json",

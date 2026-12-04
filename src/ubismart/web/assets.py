@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ubismart.config import Settings
 
+# 包内默认前端目录：wheel 安装时与 web 模块同级的 static/。
 STATIC_DIR = Path(__file__).parent / "static"
 
 

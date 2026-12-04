@@ -17,11 +17,19 @@ from ubismart.sandbox.wsl_exec import ExecResult
 
 
 class FakeBackend:
+    """内存版执行后端：记录每次调用并按命令返回可控的 ExecResult。
+
+    覆盖 run/run_raw/文件读写/git/快照/worktree/patch 等契约面，
+    让 ExecutionService 的路由与回执逻辑可在无沙箱环境下被验证。
+    """
+
     def __init__(self) -> None:
+        """初始化调用记录与内存文件表。"""
         self.calls: list[tuple] = []
         self.files: dict[str, bytes] = {}
 
     def run_raw(self, command, *, cwd=None, timeout=None, capture_limit=None):
+        """记录原始执行调用并返回固定结果。"""
         self.calls.append(("raw", command, cwd, timeout, capture_limit))
         return ExecResult(
             command=command, exit_code=0, stdout="raw\n", stderr="",
@@ -29,9 +37,11 @@ class FakeBackend:
         )
 
     def capabilities(self):
+        """返回固定的后端能力信息。"""
         return {"backend": "fake", "workspace": "/ws"}
 
     def run(self, command, *, cwd, timeout, capture_limit):
+        """按命令返回成功、失败或超时结果。"""
         self.calls.append(("run", command, cwd, timeout, capture_limit))
         if command == "fail":
             return ExecResult(
@@ -49,19 +59,23 @@ class FakeBackend:
         )
 
     def read_text(self, path, *, max_bytes):
+        """从内存文件表读取文本并记录调用。"""
         self.calls.append(("read", path, max_bytes))
         return self.files[path].decode("utf-8")
 
     def write_bytes(self, path, data):
+        """写入内存文件表并记录字节数。"""
         self.calls.append(("write", path, len(data)))
         self.files[path] = data
         return len(data)
 
     def list_dir(self, path, *, max_depth=1, limit=200):
+        """返回固定目录项并记录参数。"""
         self.calls.append(("list", path, max_depth, limit))
         return [("f", "a.py")]
 
     def stat(self, path):
+        """按内存文件表返回文件状态。"""
         self.calls.append(("stat", path))
         return {
             "exists": path in self.files,
@@ -71,6 +85,7 @@ class FakeBackend:
         }
 
     def git(self, args, *, cwd=None):
+        """记录 git 参数并返回成功结果。"""
         self.calls.append(("git", tuple(args), cwd))
         return ExecResult(
             command="git", exit_code=0, stdout="ok\n", stderr="",
@@ -78,14 +93,17 @@ class FakeBackend:
         )
 
     def snapshot(self, path, content, *, existed=True):
+        """记录快照参数并返回固定快照 id。"""
         self.calls.append(("snapshot", path, content, existed))
         return "snap-1"
 
     def restore(self, snapshot_id, path=None):
+        """记录恢复参数并返回成功结果。"""
         self.calls.append(("restore", snapshot_id, path))
         return {"ok": True, "path": path or ""}
 
     def worktree(self, action, *, path, branch="", base="HEAD"):
+        """记录 worktree 参数并返回成功结果。"""
         self.calls.append(("worktree", action, path, branch, base))
         return ExecResult(
             command="git worktree", exit_code=0, stdout="",
@@ -93,6 +111,7 @@ class FakeBackend:
         )
 
     def apply_patch(self, patch_path, *, root, check=False):
+        """记录补丁参数并返回成功结果。"""
         self.calls.append(("apply_patch", patch_path, root, check))
         return ExecResult(
             command="git apply", exit_code=0, stdout="",
@@ -101,6 +120,7 @@ class FakeBackend:
 
 
 def _service(tmp_path, backend=None) -> ExecutionService:
+    """用临时目录里的回执日志构造服务，便于验证跨实例的幂等重放。"""
     return ExecutionService(
         backend or FakeBackend(),
         str(tmp_path),
@@ -109,6 +129,7 @@ def _service(tmp_path, backend=None) -> ExecutionService:
 
 
 def test_run_maps_exec_result_and_assigns_sequence(tmp_path) -> None:
+    """ExecResult 映射成回执：成功/失败/超时判定，并按 run 单调分配 seq。"""
     backend = FakeBackend()
     service = _service(tmp_path, backend)
     result = service.execute(
@@ -145,6 +166,7 @@ def test_run_maps_exec_result_and_assigns_sequence(tmp_path) -> None:
 
 
 def test_same_op_id_is_idempotent(tmp_path) -> None:
+    """相同 op_id 与负载重复提交只执行一次，第二次标记 replayed 并复用 seq。"""
     backend = FakeBackend()
     service = _service(tmp_path, backend)
     request = ExecutionRequest(
@@ -160,6 +182,7 @@ def test_same_op_id_is_idempotent(tmp_path) -> None:
 
 
 def test_same_op_id_with_different_payload_is_a_conflict(tmp_path) -> None:
+    """同一 op_id 携带不同负载是冲突，必须报错而不是静默覆盖。"""
     service = _service(tmp_path)
     service.execute(
         ExecutionRequest(
@@ -175,6 +198,7 @@ def test_same_op_id_with_different_payload_is_a_conflict(tmp_path) -> None:
 
 
 def test_journal_survives_service_restart(tmp_path) -> None:
+    """重启后从磁盘回执恢复：旧 op_id 可重放，新请求的 seq 继续递增。"""
     backend = FakeBackend()
     first = _service(tmp_path, backend)
     first.execute(
@@ -203,6 +227,7 @@ def test_journal_survives_service_restart(tmp_path) -> None:
 
 
 def test_file_operations_are_mapped(tmp_path) -> None:
+    """写/读/列目录/stat 都映射到后端，并把结果整理进回执 data。"""
     backend = FakeBackend()
     service = _service(tmp_path, backend)
     written = service.execute(
@@ -237,11 +262,14 @@ def test_file_operations_are_mapped(tmp_path) -> None:
 
 
 def test_execution_sandbox_proxy_routes_run_and_delegates(tmp_path) -> None:
+    """ExecutionSandbox 代理把 run 转给 ExecutionService，其余属性透传给真实沙箱。"""
     backend = FakeBackend()
     service = _service(tmp_path, backend)
 
     class RealSandbox:
+        """最小真实沙箱桩，提供可透传的设置与标记属性。"""
         def __init__(self) -> None:
+            """初始化设置与标记，用于验证代理透传。"""
             self.settings = SimpleNamespace(name="real")
             self.marker = "real"
 
@@ -257,6 +285,7 @@ def test_execution_sandbox_proxy_routes_run_and_delegates(tmp_path) -> None:
 
 
 def test_git_snapshot_restore_and_worktree_dispatch(tmp_path) -> None:
+    """git/snapshot/restore/worktree/patch 等 kind 都能正确分发到后端。"""
     backend = FakeBackend()
     backend.files["a.py"] = b"print(1)\n"
     service = _service(tmp_path, backend)
@@ -307,10 +336,12 @@ def test_git_snapshot_restore_and_worktree_dispatch(tmp_path) -> None:
 
 
 def test_tool_context_produces_stable_op_ids_and_replays(tmp_path) -> None:
+    """同一工具上下文（run+call）内生成的 op_id 稳定，重跑同一步会命中重放。"""
     backend = FakeBackend()
     service = _service(tmp_path, backend)
 
     class RealSandbox:
+        """仅提供 settings 的最小沙箱桩。"""
         settings = SimpleNamespace(name="real")
 
     proxy = ExecutionSandbox(RealSandbox(), service)
@@ -325,15 +356,18 @@ def test_tool_context_produces_stable_op_ids_and_replays(tmp_path) -> None:
 
 
 def test_merge_git_path_uses_execution_service(tmp_path) -> None:
+    """合并里的 git 操作应走 ExecutionService，而不是回退到沙箱直跑。"""
     from ubismart.orchestrator.merge import _git
 
     backend = FakeBackend()
     service = _service(tmp_path, backend)
 
     class Sandbox:
+        """带 execution 的沙箱桩，run 被调用即失败。"""
         execution = service
 
         def run(self, *args, **kwargs):
+            """断言不应回退到沙箱直跑。"""
             raise AssertionError("不应回退到 sandbox.run")
 
     result = _git(Sandbox(), ["status", "--short"], root="/ws")
@@ -342,6 +376,7 @@ def test_merge_git_path_uses_execution_service(tmp_path) -> None:
 
 
 def test_unknown_and_cancelled_receipts_are_terminal(tmp_path) -> None:
+    """unknown/cancelled 是终态：再次 record_unknown 会重放而非重复落一条。"""
     service = _service(tmp_path)
     request = ExecutionRequest(
         op_id="u1", kind="run", run_id="r1",
@@ -366,6 +401,7 @@ def test_unknown_and_cancelled_receipts_are_terminal(tmp_path) -> None:
 
 
 def test_unsupported_kind_is_a_receipt_not_an_exception(tmp_path) -> None:
+    """未知 kind 返回 unsupported 回执而非抛异常，调用方可统一处理。"""
     service = _service(tmp_path)
     result = service.execute(
         ExecutionRequest(op_id="x", kind="unknown_kind", payload={})
@@ -375,21 +411,29 @@ def test_unsupported_kind_is_a_receipt_not_an_exception(tmp_path) -> None:
 
 
 class _HostSandbox:
+    """host 执行沙箱桩：记录 (command, cwd)，返回固定 "ok"。"""
+
     def __init__(self) -> None:
+        """初始化 host 命令调用记录。"""
         self.calls: list[tuple[str, str | None]] = []
 
     def run(self, command, *, cwd=None, **_kwargs):
+        """记录 host 命令与 cwd 并返回固定成功。"""
         self.calls.append((command, cwd))
         return "ok"
 
 
 class _HostBackend(FakeBackend):
+    """带 host 沙箱句柄的后端桩，用于验证 host_run 的白名单路径。"""
+
     def __init__(self) -> None:
+        """初始化假后端并挂上 host 沙箱桩。"""
         super().__init__()
         self.sandbox = _HostSandbox()
 
 
 def test_host_run_uses_whitelist(tmp_path) -> None:
+    """host_run 只放行白名单内的命令模板，越权命令抛 HostExecutionDenied。"""
     from ubismart.execution.host_ops import HostExecutionDenied
 
     backend = _HostBackend()
@@ -407,6 +451,7 @@ def test_host_run_uses_whitelist(tmp_path) -> None:
 
 
 def test_host_run_requires_backend_sandbox(tmp_path) -> None:
+    """后端没有 host 沙箱时不能执行 host 命令，应抛 ExecutionError。"""
     from ubismart.execution.contracts import ExecutionError
 
     service = _service(tmp_path)

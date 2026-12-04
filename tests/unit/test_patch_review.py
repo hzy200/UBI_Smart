@@ -19,6 +19,7 @@ from ubismart.session.steering import SteeringController
 
 
 def _settings(**overrides: Any) -> Settings:
+    """构造关闭增量合并的编排测试配置。"""
     base = {
         "orchestrator_max_concurrent_workers": 1,
         "orchestrator_task_retries": 0,
@@ -31,6 +32,7 @@ def _settings(**overrides: Any) -> Settings:
 
 
 def _task(task_id: str = "a") -> dict[str, Any]:
+    """构造一个实现任务字典。"""
     return {
         "id": task_id,
         "role": "implement",
@@ -44,6 +46,7 @@ def _task(task_id: str = "a") -> dict[str, Any]:
 
 
 def _state(ids: tuple[str, ...] = ("a",)) -> dict[str, Any]:
+    """为给定任务 id 构造调度器图状态。"""
     tasks = [_task(task_id) for task_id in ids]
     return {
         "request": "做事",
@@ -58,6 +61,7 @@ def _state(ids: tuple[str, ...] = ("a",)) -> dict[str, Any]:
 
 
 def _result(task: dict[str, Any]) -> WorkerResult:
+    """构造对应任务的成功 worker 结果。"""
     return WorkerResult(
         task_id=str(task["id"]),
         role=str(task["role"]),
@@ -70,6 +74,7 @@ def _result(task: dict[str, Any]) -> WorkerResult:
 
 
 def test_high_risk_detection() -> None:
+    """测试/沙箱/CI 路径或超行数补丁判为高风险，普通小改则不算。"""
     settings = Settings(
         _env_file=None,
         orchestrator_patch_review=True,
@@ -87,6 +92,7 @@ def test_high_risk_detection() -> None:
 
 
 def test_disabled_review_is_not_high_risk() -> None:
+    """关闭补丁审查时一律不算高风险，从而不触发审查流程。"""
     settings = Settings(
         _env_file=None, orchestrator_patch_review=False
     )
@@ -106,6 +112,7 @@ _PATCH = (
 
 
 def test_issue_validation_drops_hallucinated_paths_and_lines() -> None:
+    """审查意见里不存在的文件或越界行号被丢弃，只留真实问题。"""
     line_map = patch_line_map(_PATCH)
     assert line_map["src/a.py"] == 3
 
@@ -126,9 +133,11 @@ def test_issue_validation_drops_hallucinated_paths_and_lines() -> None:
 
 
 def test_hallucinated_blocking_issue_does_not_block_merge(monkeypatch) -> None:
+    """指向不存在文件的阻塞意见属幻觉，不应阻止合并。"""
     merged: list[dict[str, Any]] = []
 
     async def reviewer(_record, _text, _config):  # noqa: ANN001
+        """返回指向不存在文件的阻塞意见。"""
         return {
             "approve": False,
             "issues": [
@@ -151,7 +160,9 @@ def test_hallucinated_blocking_issue_does_not_block_merge(monkeypatch) -> None:
 
 
 def test_patch_reviews_run_concurrently(monkeypatch) -> None:
+    """多个补丁的审查按配置并发执行，最大并发数应达到阈值。"""
     async def fake_merge(sandbox, root, records, *, allow_overlap=False):  # noqa: ANN001
+        """模拟所有补丁合并成功。"""
         return {record["task_id"]: (True, "", ["snap"]) for record in records}
 
     monkeypatch.setattr(
@@ -160,6 +171,7 @@ def test_patch_reviews_run_concurrently(monkeypatch) -> None:
     )
 
     async def fake_read(_self, _record):  # noqa: ANN001
+        """固定返回待审补丁文本。"""
         return _PATCH
 
     monkeypatch.setattr(
@@ -170,6 +182,7 @@ def test_patch_reviews_run_concurrently(monkeypatch) -> None:
     max_active = 0
 
     async def reviewer(_record, _text, _config):  # noqa: ANN001
+        """统计审查并发度后返回通过。"""
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
@@ -178,6 +191,7 @@ def test_patch_reviews_run_concurrently(monkeypatch) -> None:
         return {"approve": True, "issues": []}
 
     async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        """直接返回成功 worker 结果。"""
         return _result(task)
 
     node = make_scheduler_node(
@@ -200,7 +214,9 @@ def test_patch_reviews_run_concurrently(monkeypatch) -> None:
 
 
 def _install_runner(monkeypatch: Any, reviewer: Any, calls: list[dict[str, Any]]):
+    """安装合并与读补丁桩，返回接入审查者的调度节点。"""
     async def fake_merge(sandbox, root, records, *, allow_overlap=False):  # noqa: ANN001
+        """记录合并记录并返回成功。"""
         calls.extend(records)
         return {record["task_id"]: (True, "", ["snap"]) for record in records}
 
@@ -210,6 +226,7 @@ def _install_runner(monkeypatch: Any, reviewer: Any, calls: list[dict[str, Any]]
     )
 
     async def fake_read(_self, _record):  # noqa: ANN001
+        """返回最小可解析补丁。"""
         return "--- a\n+++ b\n+change\n"
 
     monkeypatch.setattr(
@@ -217,6 +234,7 @@ def _install_runner(monkeypatch: Any, reviewer: Any, calls: list[dict[str, Any]]
     )
 
     async def runner(task: dict[str, Any], **_kwargs: Any) -> WorkerResult:
+        """直接返回成功 worker 结果。"""
         return _result(task)
 
     return make_scheduler_node(
@@ -230,9 +248,11 @@ def _install_runner(monkeypatch: Any, reviewer: Any, calls: list[dict[str, Any]]
 
 
 def test_rejected_patch_is_not_merged_and_feeds_findings(monkeypatch) -> None:
+    """审查不通过时任务失败、补丁不合并，意见写入 findings 供修复。"""
     merged: list[dict[str, Any]] = []
 
     async def reviewer(_record, _text, _config):  # noqa: ANN001
+        """返回指向真实文件行号的阻塞意见，触发拒绝。"""
         return {
             "approve": False,
             "issues": [
@@ -258,9 +278,11 @@ def test_rejected_patch_is_not_merged_and_feeds_findings(monkeypatch) -> None:
 
 
 def test_approved_patch_is_merged(monkeypatch) -> None:
+    """审查通过后补丁进入合并，任务标记 success。"""
     merged: list[dict[str, Any]] = []
 
     async def reviewer(_record, _text, _config):  # noqa: ANN001
+        """返回审查通过。"""
         return {"approve": True, "issues": []}
 
     node = _install_runner(monkeypatch, reviewer, merged)

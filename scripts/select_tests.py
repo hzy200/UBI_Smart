@@ -56,6 +56,8 @@ ALWAYS_TESTS = (
 
 @dataclass
 class Plan:
+    """一次增量选择的结果：改动文件、选中测试、是否回退全量及原因。"""
+
     changed: list[str]
     tests: list[str]
     fallback: bool
@@ -108,6 +110,7 @@ def parse_imports(
     deps: set[str] = set()
 
     def add_candidate(base: str, name: str | None = None) -> None:
+        """按候选模块名把已知依赖加入集合。"""
         if name:
             candidate = f"{base}.{name}" if base else name
             if candidate in known:
@@ -145,6 +148,7 @@ def parse_imports(
 
 
 def dependency_graph(root: Path) -> dict[str, set[str]]:
+    """构建 模块 → 直接依赖模块 的正向导入图。"""
     known = set(source_modules(root))
     graph: dict[str, set[str]] = {}
     for module, path in source_modules(root).items():
@@ -153,6 +157,7 @@ def dependency_graph(root: Path) -> dict[str, set[str]]:
 
 
 def reverse_graph(graph: dict[str, set[str]]) -> dict[str, set[str]]:
+    """反转导入图，得到 被依赖模块 → 导入者 映射。"""
     reverse: dict[str, set[str]] = {module: set() for module in graph}
     for module, deps in graph.items():
         for dep in deps:
@@ -163,6 +168,7 @@ def reverse_graph(graph: dict[str, set[str]]) -> dict[str, set[str]]:
 def affected_modules(
     changed: set[str], reverse: dict[str, set[str]]
 ) -> set[str]:
+    """从改动模块出发求反向依赖闭包（含自身）。"""
     affected = set(changed)
     queue = list(changed)
     while queue:
@@ -175,6 +181,7 @@ def affected_modules(
 
 
 def test_dependencies(root: Path, known: set[str]) -> dict[str, set[str]]:
+    """解析每个测试文件直接依赖的已知项目模块。"""
     deps: dict[str, set[str]] = {}
     for path in sorted((root / TEST_ROOT).rglob("test_*.py")):
         if "__pycache__" in path.parts:
@@ -186,10 +193,12 @@ def test_dependencies(root: Path, known: set[str]) -> dict[str, set[str]]:
 
 
 def _is_doc(relpath: str) -> bool:
+    """判断是否为纯文档/指令文件（含 AGENTS.md）。"""
     return relpath.endswith(DOC_SUFFIXES) or "/AGENTS.md" in relpath
 
 
 def select(root: Path, changed: list[str]) -> Plan:
+    """根据改动文件计算增量测试计划，必要时保守回退到快反馈全量。"""
     changed = sorted(set(changed))
     if not changed:
         return Plan(changed, [], False, "没有改动")
@@ -275,6 +284,7 @@ def select(root: Path, changed: list[str]) -> Plan:
 
 
 def changed_paths(root: Path, args: argparse.Namespace) -> list[str]:
+    """按 --base/--staged/--worktree 取改动的相对路径（含未跟踪文件）。"""
     commands: list[list[str]] = []
     if args.base:
         commands.append(["git", "diff", "--name-status", args.base])
@@ -318,6 +328,7 @@ def changed_paths(root: Path, args: argparse.Namespace) -> list[str]:
 
 
 def build_command(plan: Plan, root: Path) -> list[str]:
+    """把选择计划转成 pytest 命令；无测试可跑时返回空列表。"""
     if plan.fallback:
         return [sys.executable, "-m", "pytest", "-m", QUICK_MARKERS]
     if not plan.tests:
@@ -333,6 +344,7 @@ def build_command(plan: Plan, root: Path) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：读 git 失败返回 2；`--exec` 时透传 pytest 退出码；否则 0。"""
     parser = argparse.ArgumentParser(
         description="按 git 改动选择受影响测试（增量测试）"
     )

@@ -16,6 +16,7 @@ class _FakeSandbox:
     """记录被调用次数；任何 `run` 都返回空输出（探测不到测试命令）。"""
 
     def __init__(self) -> None:
+        """初始化设置、调用计数与超时记录列表。"""
         self.settings = Settings(_env_file=None, wsl_workspace="/ws")
         self.runs = 0
         self.timeouts: list[int | None] = []
@@ -28,19 +29,23 @@ class _FakeSandbox:
         timeout: int | None = None,
         capture_limit: int | None = None,
     ) -> ExecResult:
+        """记录调用次数与超时，并返回空输出以模拟探测不到测试命令。"""
         self.runs += 1
         self.timeouts.append(timeout)
         return ExecResult(command=command, exit_code=0, stdout="", stderr="", duration_ms=1)
 
     # 桩件刻意不做缓存：这里要数的就是 `run` 的调用次数。
     def cached_probe(self, key: str, producer):
+        """直接调用 producer，跳过缓存以便统计真实调用。"""
         return producer()
 
     def forget_probe(self, key: str) -> None:
+        """空操作的缓存失效桩。"""
         return None
 
 
 def test_clean_step_skips_verification() -> None:
+    """本步没改过东西时直接返回空验证结果，不执行任何命令。"""
     sandbox = _FakeSandbox()
     node = make_verify_node(sandbox)  # type: ignore[arg-type]
     out = node({"dirty": False}, None)  # type: ignore[arg-type]
@@ -49,6 +54,7 @@ def test_clean_step_skips_verification() -> None:
 
 
 def test_dirty_step_attempts_verification() -> None:
+    """有改动就会去探测/执行验证；探测不到命令时记 not_configured。"""
     sandbox = _FakeSandbox()
     node = make_verify_node(sandbox)  # type: ignore[arg-type]
     out = node({"dirty": True}, None)  # type: ignore[arg-type]
@@ -57,11 +63,15 @@ def test_dirty_step_attempts_verification() -> None:
 
 
 class _BrokenSandbox(_FakeSandbox):
+    """run 一律抛出 WSL 缺失错误的沙箱桩。"""
+
     def run(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        """抛出模拟的 wsl.exe 缺失异常。"""
         raise RuntimeError("wsl.exe: 系统找不到指定的文件")
 
 
 def test_verification_uses_the_dedicated_timeout() -> None:
+    """验证执行使用 `verify_timeout` 的专用超时，而非默认工具超时。"""
     sandbox = _FakeSandbox()
     sandbox.settings = Settings(
         _env_file=None,
@@ -76,6 +86,7 @@ def test_verification_uses_the_dedicated_timeout() -> None:
 
 
 def test_environment_failure_is_reported_not_fatal() -> None:
+    """沙箱不可用记为 error 并保留原始错误摘要，不抛异常打断运行。"""
     node = make_verify_node(_BrokenSandbox())  # type: ignore[arg-type]
 
     out = node({"dirty": True}, None)  # type: ignore[arg-type]
@@ -86,6 +97,7 @@ def test_environment_failure_is_reported_not_fatal() -> None:
 
 
 def test_verify_disabled_short_circuits() -> None:
+    """关闭验证后即使有改动也不执行命令。"""
     sandbox = _FakeSandbox()
     sandbox.settings = Settings(_env_file=None, wsl_workspace="/ws", verify_enabled=False)
     node = make_verify_node(sandbox)  # type: ignore[arg-type]
@@ -114,6 +126,7 @@ def test_a_non_final_implement_step_skips_full_verification() -> None:
 
 
 def test_the_final_implement_step_still_verifies() -> None:
+    """最后一个 implement 步要跑验证（前面的实现步可以延后）。"""
     sandbox = _FakeSandbox()
     node = make_verify_node(sandbox)  # type: ignore[arg-type]
     out = node(
@@ -130,6 +143,7 @@ def test_the_final_implement_step_still_verifies() -> None:
 
 
 def test_a_verify_step_runs_even_when_not_last() -> None:
+    """显式的 verify 步骤无论是否最后一步都要执行验证。"""
     sandbox = _FakeSandbox()
     node = make_verify_node(sandbox)  # type: ignore[arg-type]
     out = node(
@@ -182,6 +196,7 @@ def test_pending_verification_runs_even_without_dirty() -> None:
 
 
 def test_failed_pending_verification_marks_fix_eligible(monkeypatch) -> None:
+    """合并补丁后的验证失败会标记为可修复，并清掉 pending。"""
     from ubismart.tools.testrun import VerifyResult as _VR
     monkeypatch.setattr(
         "ubismart.graph.nodes.verify.run_verification",
@@ -201,6 +216,7 @@ def test_failed_pending_verification_marks_fix_eligible(monkeypatch) -> None:
 
 
 def test_failed_non_pending_verification_is_not_fix_eligible(monkeypatch) -> None:
+    """非合并触发（pending=False）的普通验证失败不进入修复资格。"""
     from ubismart.tools.testrun import VerifyResult as _VR
     monkeypatch.setattr(
         "ubismart.graph.nodes.verify.run_verification",
@@ -214,6 +230,7 @@ def test_failed_non_pending_verification_is_not_fix_eligible(monkeypatch) -> Non
 
 
 def test_passing_pending_verification_is_not_fix_eligible(monkeypatch) -> None:
+    """合并后的验证通过时不需要修复资格。"""
     from ubismart.tools.testrun import VerifyResult as _VR
     monkeypatch.setattr(
         "ubismart.graph.nodes.verify.run_verification",
@@ -245,6 +262,7 @@ def test_pending_verification_waits_for_the_final_step() -> None:
 
 
 def test_disabling_verification_clears_pending() -> None:
+    """验证关闭时连带清掉 pending 标记，避免遗留待验证状态。"""
     sandbox = _FakeSandbox()
     sandbox.settings = Settings(
         _env_file=None, wsl_workspace="/ws", verify_enabled=False
@@ -255,6 +273,7 @@ def test_disabling_verification_clears_pending() -> None:
 
 
 def test_verify_only_final_can_be_disabled() -> None:
+    """关掉「只验最终步」后，中间实现步也会执行验证。"""
     sandbox = _FakeSandbox()
     sandbox.settings = Settings(
         _env_file=None, wsl_workspace="/ws", verify_only_final=False
@@ -312,6 +331,7 @@ class _ScriptedSandbox(_FakeSandbox):
     """探测返回 pytest；后续按脚本返回测试结果。"""
 
     def __init__(self, results: list[ExecResult]) -> None:
+        """初始化结果脚本与命令记录列表。"""
         super().__init__()
         self.results = list(results)
         self.commands: list[str] = []
@@ -324,6 +344,7 @@ class _ScriptedSandbox(_FakeSandbox):
         timeout: int | None = None,
         capture_limit: int | None = None,
     ) -> ExecResult:
+        """记录命令；探测命令返回预置探测输出，其余按脚本依次弹出结果。"""
         self.commands.append(command)
         if command.startswith("for f in"):
             return ExecResult(
@@ -332,10 +353,12 @@ class _ScriptedSandbox(_FakeSandbox):
         return self.results.pop(0)
 
     def pytest_commands(self) -> list[str]:
+        """返回已执行的 pytest 命令列表。"""
         return [c for c in self.commands if c.startswith("python3 -m pytest")]
 
 
 def _failed(command: str, test_id: str, message: str = "AssertionError: 1 == 2") -> ExecResult:
+    """构造一条失败测试结果的 ExecResult。"""
     return ExecResult(
         command=command,
         exit_code=1,
@@ -346,12 +369,14 @@ def _failed(command: str, test_id: str, message: str = "AssertionError: 1 == 2")
 
 
 def _passed(command: str) -> ExecResult:
+    """构造一条通过测试结果的 ExecResult。"""
     return ExecResult(
         command=command, exit_code=0, stdout="1 passed in 0.01s\n", stderr="", duration_ms=1
     )
 
 
 def test_repair_reruns_only_the_failed_test_and_detects_stagnation() -> None:
+    """修复轮只重跑上次失败用例；同一失败再次出现时停滞计数加一。"""
     test_id = "tests/test_discount.py::test_net"
     sandbox = _ScriptedSandbox(
         [_failed("full", test_id), _failed("selected", test_id)]
@@ -379,6 +404,7 @@ def test_repair_reruns_only_the_failed_test_and_detects_stagnation() -> None:
 
 
 def test_selected_pass_is_confirmed_by_a_full_run() -> None:
+    """选中用例通过后必须再跑一次全量确认，避免掩盖其他失败。"""
     first_test = "tests/test_discount.py::test_net"
     other_test = "tests/test_core.py::test_other"
     sandbox = _ScriptedSandbox(
@@ -434,6 +460,7 @@ def test_stagnation_survives_a_replan_that_clears_the_verification() -> None:
 
 
 def test_a_changed_failure_signature_resets_the_stagnation_counter() -> None:
+    """失败签名变化说明换了失败点，停滞计数归零。"""
     first_test = "tests/test_discount.py::test_net"
     other_test = "tests/test_core.py::test_other"
     sandbox = _ScriptedSandbox(

@@ -32,6 +32,8 @@ PatchReviewer = Callable[
 
 
 class PatchIssue(BaseModel):
+    """一条补丁审查意见；`blocking` 才会阻止合并。"""
+
     path: str = ""
     line: int = 0
     message: str = ""
@@ -39,6 +41,8 @@ class PatchIssue(BaseModel):
 
 
 class PatchReview(BaseModel):
+    """审查模型的结论：是否合并 + 意见列表。"""
+
     approve: bool = True
     issues: list[PatchIssue] = Field(default_factory=list)
 
@@ -76,6 +80,7 @@ _HIGH_RISK_PATTERNS = (
 
 
 def _changed_paths(record: dict[str, Any]) -> list[str]:
+    """worker 结果声明的改动路径，统一成 posix 分隔符并去掉空项。"""
     return [
         str(path).replace("\\", "/")
         for path in (record.get("files") or [])
@@ -96,6 +101,11 @@ def diff_line_count(patch_text: str) -> int:
 def is_high_risk_patch(
     record: dict[str, Any], patch_text: str, settings: Settings
 ) -> bool:
+    """是否需要花一次审查调用。
+
+    命中测试/配置/CI/安全路径，或增删行数超过阈值时视为高风险；审查关闭时
+    一律返回 False，普通小改动不付额外成本。
+    """
     if not bool(
         getattr(settings, "orchestrator_patch_review", True)
     ):
@@ -119,6 +129,7 @@ def is_high_risk_patch(
 
 
 def _normalize_path(path: str) -> str:
+    """去掉 `./`、`a/`/`b/` 前缀并规范化，与审查意见里的路径对齐。"""
     text = str(path or "").strip().replace("\\", "/")
     while text.startswith("./"):
         text = text[2:]
@@ -192,6 +203,7 @@ def validate_review_issues(
 
 
 def _task_view(record: dict[str, Any]) -> str:
+    """拼出审查提示里的任务目标与 worker 自述（最多 5 条）。"""
     goal = str(record.get("goal", "")).strip()
     findings = [
         str(item).strip()
@@ -207,7 +219,16 @@ def _task_view(record: dict[str, Any]) -> str:
 def make_patch_reviewer(
     llm: Any, settings: Settings
 ) -> PatchReviewer:
-    """构造合并前审查器；非高风险 / 关闭时直接放行。"""
+    """构造合并前审查器。
+
+    参数：
+        llm：用于审查的聊天模型。
+        settings：读取开关、阈值与最大 diff 字符数。
+
+    返回一个 `(record, patch_text, config) -> verdict` 协程；非高风险补丁、
+    空 diff、审查基础设施失败一律 fail-open（`approve=True, skipped=True`），
+    只有留下可核验的 `blocking` 意见才拒绝合并。
+    """
     structured = with_json_output(llm, PatchReview)
     max_chars = max(
         4_000,
@@ -222,6 +243,7 @@ def make_patch_reviewer(
         patch_text: str,
         config: RunnableConfig | None = None,
     ) -> dict[str, Any]:
+        """审查高风险补丁，返回是否通过、问题与被跳过的标记。"""
         if not patch_text.strip():
             return {"approve": True, "skipped": True, "issues": []}
         if not is_high_risk_patch(record, patch_text, settings):

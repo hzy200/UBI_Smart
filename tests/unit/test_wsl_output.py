@@ -9,20 +9,24 @@ EXPECTED = ["Ubuntu", "docker-desktop", "kali-linux"]
 
 
 def test_decodes_utf8_output() -> None:
+    """UTF-8 输出被正确解码并按行拆分。"""
     raw = b"Ubuntu\r\ndocker-desktop\r\nkali-linux\r\n"
     assert parse_distro_list(raw) == EXPECTED
 
 
 def test_decodes_utf16le_output() -> None:
+    """UTF-16LE 输出被正确解码。"""
     raw = "Ubuntu\r\ndocker-desktop\r\nkali-linux\r\n".encode("utf-16-le")
     assert parse_distro_list(raw) == EXPECTED
 
 
 def test_strips_bom_and_trailing_nulls() -> None:
+    """去除 BOM 与尾部空字节。"""
     raw = "\ufeffUbuntu\r\n\x00\r\n".encode("utf-16-le")
     assert parse_distro_list(raw) == ["Ubuntu"]
 
 
 def test_empty_output() -> None:
+    """空输出返回空列表。"""
     assert parse_distro_list(b"") == []
     assert parse_distro_list(b"\x00\x00") == []

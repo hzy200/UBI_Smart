@@ -6,6 +6,10 @@ Create Date: 2026-10-29
 
 Additive only. SQLite builds an FTS5 trigram table for substring search;
 MySQL uses the ordinary indexed row plus LIKE (there is no FTS5 there).
+
+新增：
+- `control_notifications`：站内通知，`(tenant, dedupe_key)` 唯一做幂等；
+- `control_session_search`：会话搜索行，保存标题与最多 20k 字符正文。
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ depends_on = None
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -33,6 +38,7 @@ def _set_version(value: str) -> None:
 
 
 def upgrade() -> None:
+    """按现状补建通知/搜索表；SQLite 另建 FTS5 trigram 虚表，版本号置 16。"""
     if op.get_context().as_sql:
         _set_version("16")
         return
@@ -47,6 +53,7 @@ def upgrade() -> None:
             sa.Column(
                 "tenant", sa.String(128), nullable=False, server_default=""
             ),
+            # 可空：部分通知不带去重键；非空时由唯一约束保证幂等。
             sa.Column("dedupe_key", sa.String(160), nullable=True),
             sa.Column(
                 "kind", sa.String(24), nullable=False, server_default="info"
@@ -109,6 +116,7 @@ def upgrade() -> None:
             ["tenant", "updated_at"],
         )
 
+    # MySQL 没有 FTS5；只有 SQLite 建 trigram 虚表支持任意子串检索。
     if bind.dialect.name == "sqlite":
         op.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS control_session_fts "
@@ -119,6 +127,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """删除 FTS 虚表与两张普通表，版本号回到 15。"""
     op.execute("DROP TABLE IF EXISTS control_session_fts")
     op.drop_table("control_session_search")
     op.drop_table("control_notifications")

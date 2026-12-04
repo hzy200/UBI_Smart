@@ -47,6 +47,7 @@ def _head_revision(url: str) -> str:
 
 
 def _reset_mysql(url: str) -> None:
+    """清空专用测试库的全部表与 alembic_version（调用方已校验库名含 test）。"""
     engine = create_engine(url, future=True)
     try:
         Base.metadata.drop_all(engine)
@@ -57,6 +58,10 @@ def _reset_mysql(url: str) -> None:
 
 
 def _drill(url: str, workdir: Path, *, reset=None) -> dict:
+    """对一个库执行完整迁移/备份/回滚/恢复演练，返回各步骤结果。
+
+    任一步骤断言失败抛 RuntimeError，由 `main` 统一转成 JSON 错误。
+    """
     if reset is not None:
         reset(url)
     expected = _head_revision(url)
@@ -106,6 +111,7 @@ def _drill(url: str, workdir: Path, *, reset=None) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """运行 SQLite（及可选 MySQL）演练；失败返回 1，成功返回 0。"""
     parser = argparse.ArgumentParser(description="Phase F 迁移/回滚演练")
     parser.add_argument("--mysql-url", default="")
     parser.add_argument("--keep", action="store_true")

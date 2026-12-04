@@ -1,20 +1,20 @@
 {
   "schema": 1,
-  "tests": 3606,
+  "tests": 3964,
   "coverage": {
-    "statements": 47850,
-    "missing": 7791,
-    "percent": 83.72,
+    "statements": 51973,
+    "missing": 8285,
+    "percent": 84.06,
     "modules": {
       "control/accounts.py": 87.25,
       "control/approvals.py": 98.25,
       "control/credentials.py": 95.83,
-      "control/mfa.py": 92.78,
+      "control/mfa.py": 92.93,
       "control/oidc.py": 99.18,
       "control/store/__init__.py": 100.0,
       "control/store/audit.py": 81.13,
-      "control/store/base.py": 93.02,
-      "control/store/notifications.py": 89.58,
+      "control/store/base.py": 93.18,
+      "control/store/notifications.py": 90.32,
       "control/store/search.py": 89.84,
       "control/store/sessions.py": 100.0,
       "control/store/usage.py": 100.0,
@@ -25,18 +25,23 @@
       "execution/service.py": 92.01,
       "graph/nodes/approve.py": 100.0,
       "host_broker/consent.py": 96.89,
+      "orchestrator/scheduler_budget.py": 92.96,
+      "orchestrator/scheduler_dispatch.py": 89.8,
+      "orchestrator/scheduler_exec.py": 83.93,
+      "orchestrator/scheduler_gates.py": 80.0,
+      "orchestrator/scheduler_merge.py": 83.22,
       "sandbox/fs.py": 95.4,
       "sandbox/fs_scripts.py": 95.83,
       "sandbox/pathguard.py": 100.0,
-      "sandbox/policy.py": 92.01,
-      "sandbox/snapshots.py": 76.79,
+      "sandbox/policy.py": 92.71,
+      "sandbox/snapshots.py": 76.43,
       "servers/agent_server_routes/workspace_import.py": 88.71,
       "tools/code_intel.py": 98.86,
-      "tools/files.py": 88.5,
+      "tools/files.py": 88.91,
       "tools/git.py": 96.0,
       "web/routes/admin.py": 90.75,
-      "web/routes/auth.py": 100.0,
-      "web/routes/runs.py": 86.45
+      "web/routes/auth.py": 99.47,
+      "web/routes/runs.py": 86.21
     }
   },
   "target": 85.0,
@@ -54,7 +59,7 @@
       "floor": 94.8
     },
     "control/mfa.py": {
-      "actual": 92.78,
+      "actual": 92.93,
       "floor": 91.8
     },
     "control/oidc.py": {
@@ -70,11 +75,11 @@
       "floor": 80.0
     },
     "control/store/base.py": {
-      "actual": 93.02,
+      "actual": 93.18,
       "floor": 92.0
     },
     "control/store/notifications.py": {
-      "actual": 89.58,
+      "actual": 90.32,
       "floor": 88.6
     },
     "control/store/search.py": {
@@ -117,6 +122,26 @@
       "actual": 96.89,
       "floor": 95.9
     },
+    "orchestrator/scheduler_budget.py": {
+      "actual": 92.96,
+      "floor": 92.0
+    },
+    "orchestrator/scheduler_dispatch.py": {
+      "actual": 89.8,
+      "floor": 88.8
+    },
+    "orchestrator/scheduler_exec.py": {
+      "actual": 83.93,
+      "floor": 82.9
+    },
+    "orchestrator/scheduler_gates.py": {
+      "actual": 80.0,
+      "floor": 79.0
+    },
+    "orchestrator/scheduler_merge.py": {
+      "actual": 83.22,
+      "floor": 82.2
+    },
     "sandbox/fs.py": {
       "actual": 95.4,
       "floor": 94.9
@@ -130,11 +155,11 @@
       "floor": 99.0
     },
     "sandbox/policy.py": {
-      "actual": 92.01,
+      "actual": 92.71,
       "floor": 91.0
     },
     "sandbox/snapshots.py": {
-      "actual": 76.79,
+      "actual": 76.43,
       "floor": 75.8
     },
     "servers/agent_server_routes/workspace_import.py": {
@@ -146,7 +171,7 @@
       "floor": 97.9
     },
     "tools/files.py": {
-      "actual": 88.5,
+      "actual": 88.91,
       "floor": 88.3
     },
     "tools/git.py": {
@@ -158,11 +183,11 @@
       "floor": 89.3
     },
     "web/routes/auth.py": {
-      "actual": 100.0,
+      "actual": 99.47,
       "floor": 99.0
     },
     "web/routes/runs.py": {
-      "actual": 86.45,
+      "actual": 86.21,
       "floor": 85.5
     }
   },

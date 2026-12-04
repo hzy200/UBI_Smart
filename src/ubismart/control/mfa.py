@@ -33,14 +33,19 @@ _TOTP_DIGITS = 6
 
 
 class MfaError(RuntimeError):
+    """MFA 配置、密钥解密或动态码校验失败。"""
+
     pass
 
 
 def generate_secret() -> str:
+    """生成 160 bit 随机 TOTP 密钥（Base32，去掉填充，符合 otpauth 约定）。"""
     return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
 
 
 def _totp(secret: str, counter: int) -> str:
+    """按 RFC 6238 计算指定时间步的动态码（HMAC-SHA1 + 动态截断）。"""
+    padded = secret + "=" * (-len(secret) % 8)
     padded = secret + "=" * (-len(secret) % 8)
     try:
         key = base64.b32decode(padded, casefold=True)
@@ -62,7 +67,12 @@ def verify_totp(
     last_step: int = 0,
     now: int | None = None,
 ) -> int | None:
-    """返回命中的时间步；失败/重放返回 None。"""
+    """返回命中的时间步；失败/重放返回 None。
+
+    `window` 允许前后偏移的时间步数以容忍时钟漂移；`last_step` 之前
+    （含）的步一律跳过，从而让同一动态码无法重放。比较用 `compare_digest`
+    防时序侧信道。
+    """
     text = str(code or "").replace(" ", "").strip()
     if len(text) != _TOTP_DIGITS or not text.isdigit():
         return None
@@ -76,6 +86,7 @@ def verify_totp(
 
 
 def otpauth_uri(issuer: str, account: str, secret: str) -> str:
+    """构造 otpauth:// URI，供前端渲染二维码录入验证器。"""
     label = f"{issuer}:{account}"
     from urllib.parse import quote
 
@@ -87,10 +98,13 @@ def otpauth_uri(issuer: str, account: str, secret: str) -> str:
 
 
 def _aad(tenant: str, user_id: str) -> bytes:
+    # AAD 绑定 (tenant, user)：密文被挪到别的账号解密会直接失败，防止跨用户拼接。
+    """构造绑定 (tenant, user) 的附加认证数据，防跨账号挪用密文。"""
     return f"mfa|{tenant}|{user_id}".encode()
 
 
 def _encrypt(key: bytes, tenant: str, user_id: str, secret: str) -> tuple[str, str]:
+    """用主密钥 AES-256-GCM 加密 TOTP 密钥，返回 `(ciphertext, nonce)` 的 Base64。"""
     nonce = secrets.token_bytes(12)
     cipher = AESGCM(key).encrypt(
         nonce, secret.encode("utf-8"), _aad(tenant, user_id)
@@ -104,6 +118,7 @@ def _encrypt(key: bytes, tenant: str, user_id: str, secret: str) -> tuple[str, s
 def _decrypt(
     key: bytes, tenant: str, user_id: str, ciphertext: str, nonce: str
 ) -> str:
+    """解密 TOTP 密钥；任何失败（密钥轮换/篡改/AAD 不符）都 fail closed。"""
     try:
         plain = AESGCM(key).decrypt(
             base64.b64decode(nonce),
@@ -116,27 +131,40 @@ def _decrypt(
 
 
 def hash_recovery_code(code: str) -> str:
+    """恢复码哈希：忽略大小写与空白，只存 SHA-256，库中不保留明文。"""
     return hashlib.sha256(str(code).strip().upper().encode("utf-8")).hexdigest()
 
 
 def generate_recovery_codes(count: int = 8) -> list[str]:
-    return [
-        "-".join(
-            secrets.token_hex(2).upper()
-            for _ in range(2)
-        )
-        for _ in range(max(1, int(count)))
-    ]
+    """每码 128 bit 熵；按 4 位十六进制分组，便于人工抄写。
+
+    旧实现每个码只有 4 字节（32 bit），对离线暴力枚举不够；这里保持
+    `hash_recovery_code` 的格式不变，只提升生成强度，已有恢复码仍可校验。
+    """
+    codes: list[str] = []
+    for _ in range(max(1, int(count))):
+        raw = secrets.token_hex(16).upper()  # 16 bytes = 128 bit
+        codes.append("-".join(raw[i : i + 4] for i in range(0, 32, 4)))
+    return codes
 
 
 class MfaStore:
+    """`control_user_mfa` 表的读写：TOTP 密钥加密、恢复码与启用状态。
+
+    密钥在 `enroll` 时生成并加密落库但 `enabled=False`；用户提交一次正确
+    动态码后由 `confirm` 启用并下发恢复码。主密钥缺失时构造即失败，
+    不允许以明文降级。
+    """
+
     def __init__(self, engine: Engine, key: bytes, *, key_version: int = 1) -> None:
+        """保存引擎、主密钥与密钥版本号。"""
         self.engine = engine
         self.key = key
         self.key_version = max(1, int(key_version or 1))
 
     @classmethod
     def from_settings(cls, engine: Engine, settings: Any) -> MfaStore:
+        """从 Settings 加载主密钥构造；未配置主密钥时抛 `MfaError`。"""
         key = load_master_key(
             getattr(settings, "secret_master_key", ""),
             getattr(settings, "secret_master_key_file", ""),
@@ -154,6 +182,7 @@ class MfaStore:
         )
 
     def status(self, user_id: str) -> dict[str, Any]:
+        """返回 `{enabled, recovery_codes}`；未注册用户也视为未启用。"""
         with Session(self.engine) as session:
             row = session.get(ControlUserMfa, str(user_id))
             if row is None:
@@ -168,6 +197,7 @@ class MfaStore:
             }
 
     def _row(self, session: Session, user_id: str) -> ControlUserMfa | None:
+        """按 user_id 读取 MFA 行，不存在返回 None。"""
         return session.get(ControlUserMfa, str(user_id))
 
     def enroll(self, *, tenant: str, user_id: str) -> str:
@@ -201,6 +231,10 @@ class MfaStore:
         code: str,
         window: int = 1,
     ) -> list[str]:
+        """确认待启用的 TOTP 密钥并返回一次性恢复码明文。
+
+        动态码正确才启用；返回的恢复码只在此刻可见，库里只有其哈希。
+        """
         with Session(self.engine) as session, session.begin():
             row = self._row(session, user_id)
             if row is None or not row.secret_ciphertext:
@@ -228,6 +262,11 @@ class MfaStore:
         code: str,
         window: int = 1,
     ) -> bool:
+        """校验登录动态码；成功后用条件 UPDATE 推进 `last_used_step`。
+
+        `last_used_step < step` 作为更新条件，保证同一时间步（含并发）
+        只能成功一次；更新行数为 0 即视为重放，返回 False。
+        """
         with Session(self.engine) as session, session.begin():
             row = self._row(session, user_id)
             if row is None or not row.enabled or not row.secret_ciphertext:
@@ -253,6 +292,7 @@ class MfaStore:
     def verify_recovery(
         self, *, user_id: str, code: str
     ) -> bool:
+        """校验并消费一个恢复码；命中后从库中移除，故每个码只能用一次。"""
         digest = hash_recovery_code(code)
         with Session(self.engine) as session, session.begin():
             row = self._row(session, user_id)
@@ -276,6 +316,7 @@ class MfaStore:
             return True
 
     def disable(self, user_id: str) -> None:
+        """关闭 MFA 并清空密文/恢复码；保留行以便下次重新注册。"""
         with Session(self.engine) as session, session.begin():
             row = self._row(session, user_id)
             if row is not None:
@@ -287,6 +328,7 @@ class MfaStore:
                 row.updated_at = str(int(time.time()))
 
     def reset(self, user_id: str) -> None:
+        """管理员重置：物理删除该用户的 MFA 行（例如丢失所有设备）。"""
         with Session(self.engine) as session, session.begin():
             session.execute(
                 delete(ControlUserMfa).where(
@@ -296,14 +338,23 @@ class MfaStore:
 
 
 class MfaChallengeStore:
+    """登录第二步的短时挑战 `control_mfa_challenges`。
+
+    只存 challenge token 的哈希，明文只在 `create` 时返回一次；失败次数
+    由 `fail` 累加，由调用方在超过上限后作废挑战，防止在线暴力枚举。
+    """
+
     def __init__(self, engine: Engine) -> None:
+        """保存数据库引擎。"""
         self.engine = engine
 
     @staticmethod
     def _hash(token: str) -> str:
+        """返回挑战 token 的 SHA-256 hex，库中不存明文。"""
         return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
 
     def create(self, user_id: str, *, ttl_s: int = 300) -> str:
+        """创建挑战并返回明文 token；TTL 至少 30 秒。"""
         token = secrets.token_urlsafe(32)
         now = int(time.time())
         with Session(self.engine) as session, session.begin():
@@ -319,6 +370,7 @@ class MfaChallengeStore:
         return token
 
     def get(self, token: str) -> dict[str, Any] | None:
+        """按明文 token 查挑战；不存在或已过期返回 None。"""
         now = int(time.time())
         with Session(self.engine) as session:
             row = session.get(
@@ -333,6 +385,7 @@ class MfaChallengeStore:
             }
 
     def fail(self, token: str) -> int:
+        """累加失败次数并返回最新计数；调用方据此决定是否作废挑战。"""
         digest = self._hash(token)
         with Session(self.engine) as session, session.begin():
             row = session.get(ControlMfaChallenge, digest)
@@ -343,6 +396,7 @@ class MfaChallengeStore:
             return row.attempts
 
     def delete(self, token: str) -> None:
+        """消费/作废一个挑战；配合 `create` 保证一次性。"""
         with Session(self.engine) as session, session.begin():
             session.execute(
                 delete(ControlMfaChallenge).where(
@@ -351,6 +405,7 @@ class MfaChallengeStore:
             )
 
     def purge_expired(self) -> int:
+        """回收过期挑战，返回删除行数；由登录路径顺带清理。"""
         now = int(time.time())
         with Session(self.engine) as session, session.begin():
             return int(

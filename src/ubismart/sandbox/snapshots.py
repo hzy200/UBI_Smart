@@ -57,6 +57,7 @@ _SNAPSHOT_ID_RE = re.compile(r"^\d{8}T\d{12}\d{3}-[0-9a-f]{6}$")
 
 
 def _snapshot_time(snapshot_id: str) -> datetime | None:
+    """从 id 前缀解析 UTC 时间；格式不合法返回 None（不抛异常）。"""
     try:
         return datetime.strptime(
             snapshot_id[:21], "%Y%m%dT%H%M%S%f"
@@ -80,12 +81,24 @@ def _new_snapshot_id() -> str:
 
 @dataclass(frozen=True, slots=True)
 class SnapshotEntry:
+    """一条“某文件在某次留底中的版本”记录。
+
+    `path` 是工作区相对路径；它既用于在备份目录里定位内容，也用于回滚时
+    还原到工作区对应位置。
+    """
+
     snapshot_id: str
     path: str  # 工作区相对路径
 
 
 @dataclass(slots=True)
 class RestoreResult:
+    """一次回滚的结果与可审计信息。
+
+    `undo_snapshot_id` 是回滚前为当前内容留下的新快照，可用于撤销这次
+    撤销；`added/removed/diff` 描述回滚造成的实际变化。
+    """
+
     ok: bool
     path: str = ""
     snapshot_id: str = ""
@@ -102,12 +115,22 @@ class SnapshotTamperedError(SandboxFsError):
 
 
 def _relpath(path: str, root: str) -> str:
+    """去掉 root 前缀得到相对路径；不在 root 下时原样返回。"""
     prefix = root.rstrip("/") + "/"
     return path[len(prefix) :] if path.startswith(prefix) else path
 
 
 class SnapshotStore:
-    """工作区内的文件快照，可选宿主侧校验和清单。"""
+    """工作区内的文件快照，可选宿主侧校验和清单。
+
+    留底写入 `<root>/.agent/backups/<snapshot_id>/<相对路径>`；新建文件的
+    快照额外带 `.absent` 标记，回滚时据此**删除**而不是还原成空文件。
+    清单落在工作区外（`manifest_root`），用于索引与 sha256 校验，但它只是
+    best-effort：清单写失败不会阻止留底（否则工作区只读时连写入都会失败）。
+
+    已知残余风险：快照本身在工作区内，工作区可写时 agent 能改自己的留底；
+    清单校验能发现篡改，但不能阻止篡改。
+    """
 
     def __init__(
         self,
@@ -117,6 +140,7 @@ class SnapshotStore:
         *,
         manifest_root: str | Path | None = None,
     ) -> None:
+        """绑定工作区根与可选的宿主侧清单目录。"""
         self._sandbox = sandbox
         self._fs = fs
         self.root = root
@@ -127,9 +151,11 @@ class SnapshotStore:
 
     @property
     def backup_root(self) -> str:
+        """工作区内快照根目录的绝对路径。"""
         return posixpath.join(self.root, BACKUP_DIRNAME)
 
     def _manifest_path(self, snapshot_id: str) -> Path | None:
+        """宿主侧清单路径；未配置 `manifest_root` 时返回 None。"""
         if self._manifest_root is None:
             return None
         return self._manifest_root / self._workspace_key / f"{snapshot_id}.json"
@@ -181,6 +207,7 @@ class SnapshotStore:
             )
 
     def _load_manifest(self, snapshot_id: str) -> dict[str, Any] | None:
+        """读取宿主清单；缺失/损坏/结构不对都返回 None，回退旧行为。"""
         path = self._manifest_path(snapshot_id)
         if path is None:
             return None
@@ -386,6 +413,7 @@ class SnapshotStore:
             return False
 
     def _write(self, snapshot_id: str, relpath: str, content: str) -> None:
+        """把内容写入指定快照目录下的相对路径。"""
         target = posixpath.join(self.backup_root, snapshot_id, relpath.lstrip("/"))
         self._fs.write_text(target, content)
 
@@ -430,6 +458,7 @@ class SnapshotStore:
         return None
 
     def find(self, snapshot_id: str, path: str | None = None) -> SnapshotEntry | None:
+        """按 id（可选再按路径）查找一条留底；不存在返回 None。"""
         for entry in self.list():
             if entry.snapshot_id != snapshot_id:
                 continue
@@ -481,6 +510,10 @@ class SnapshotStore:
         return removed
 
     def read(self, entry: SnapshotEntry) -> str:
+        """读取快照内容；有清单时校验 sha256。
+
+        校验失败抛 `SnapshotTamperedError`，而不是把可疑内容当成原文返回。
+        """
         target = posixpath.join(self.backup_root, entry.snapshot_id, entry.path)
         content = self._fs.read_text(
             target, max_bytes=MAX_OPERATIONAL_BYTES

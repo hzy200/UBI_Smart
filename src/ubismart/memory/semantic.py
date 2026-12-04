@@ -27,6 +27,7 @@ from ubismart.security.secrets import secret_kinds
 def _scope_memories(
     layered: LayeredMemory,
 ) -> list[tuple[str, LongTermMemory]]:
+    """按「项目优先、全局其次」列出可用作用域。"""
     result = [("project", layered.project)]
     if layered.global_memory is not None:
         result.append(("global", layered.global_memory))
@@ -34,6 +35,14 @@ def _scope_memories(
 
 
 class SemanticMemory:
+    """在 `LayeredMemory` 之上叠加可选的向量检索。
+
+    默认关闭（`memory_vector_enabled=false` 时 `embedder=None`），此时所有
+    读写与检索完全透传给底层 `LayeredMemory`。开启后词法用 BM25、向量用
+    `VectorStore`，检索用 RRF 融合；任何 embedding/索引失败都回退词法，
+    并记录到 `last_error`，不阻断一次运行。
+    """
+
     def __init__(
         self,
         layered: LayeredMemory,
@@ -42,6 +51,7 @@ class SemanticMemory:
         embedder: EmbeddingProvider | None = None,
         embedding_error: str = "",
     ) -> None:
+        """保存底层记忆与设置，并在未注入时构建 embedder。"""
         self.layered = layered
         self.settings = settings
         if embedder is None and not embedding_error:
@@ -58,42 +68,57 @@ class SemanticMemory:
 
     @property
     def path(self) -> str:
+        """底层记忆文件路径（透传）。"""
         return self.layered.path
 
     @property
     def meta_path(self) -> str:
+        """底层记忆元数据路径（透传）。"""
         return self.layered.meta_path
 
     @property
     def last_replaced(self) -> list[str]:
+        """最近一次被冲突替换的事实列表（透传）。"""
         return self.layered.last_replaced
 
     @property
     def last_related(self) -> list[str]:
+        """最近一次相关事实列表（透传）。"""
         return self.layered.last_related
 
     @property
     def last_removed(self) -> str:
+        """最近一次被删除的事实（透传）。"""
         return self.layered.last_removed
 
     @property
     def last_backup_id(self) -> str:
+        """最近一次写前快照 id（透传）。"""
         return self.layered.last_backup_id
 
     @property
     def last_unsafe(self) -> list[str]:
+        """最近一次被 secret 扫描拒绝的内容列表（透传）。"""
         return list(self.layered.last_unsafe)
 
+    @property
+    def last_injection(self) -> list[str]:
+        """最近一次被提示注入扫描拒绝的内容列表（透传）。"""
+        return list(self.layered.last_injection)
+
     def path_for(self, scope: str) -> str:
+        """返回指定作用域的记忆文件路径（透传）。"""
         return self.layered.path_for(scope)
 
     # ---------------- 向量索引 ----------------
 
     @property
     def enabled(self) -> bool:
+        """是否有可用的 embedder；False 表示完全透传词法行为。"""
         return self.embedder is not None
 
     def _store(self, memory: LongTermMemory) -> VectorStore | None:
+        """按 state_root 取/建该作用域的向量 sidecar；无 embedder 时返回 None。"""
         if self.embedder is None:
             return None
         key = memory.state_root
@@ -110,6 +135,7 @@ class SemanticMemory:
         return store
 
     def _embed(self, texts: list[str]) -> list[list[float]] | None:
+        """批量 embedding；任何异常或数量不符都返回 None（调用方回退词法）。"""
         if self.embedder is None or not texts:
             return None
         try:
@@ -126,6 +152,11 @@ class SemanticMemory:
         return vectors
 
     def _sync_scope(self, scope: str, *, force: bool = False) -> dict[str, int]:
+        """把某作用域的向量索引同步到当前事实集。
+
+        先剔除疑似密钥事实（不送 embedding），再 prune 掉已删事实的向量，
+        最后只对缺失项（`force=True` 时全量）补建，返回统计信息。
+        """
         memory = self.layered._target(scope)  # noqa: SLF001 - 同包协作
         store = self._store(memory)
         facts = memory.load()
@@ -156,6 +187,7 @@ class SemanticMemory:
     # ---------------- 读写 ----------------
 
     def load(self, *, scope: str | None = None) -> list[str]:
+        """读取事实（透传）；`scope=None` 时合并项目与全局。"""
         return self.layered.load(scope=scope)
 
     def add(
@@ -169,6 +201,7 @@ class SemanticMemory:
         thread_id: str = "",
         run_id: str = "",
     ) -> list[str]:
+        """新增事实后增量同步该作用域的向量索引。"""
         facts = self.layered.add(
             text,
             source=source,
@@ -182,11 +215,13 @@ class SemanticMemory:
         return facts
 
     def remove(self, index: int, *, scope: str = "project") -> list[str]:
+        """删除一条事实后同步向量索引。"""
         facts = self.layered.remove(index, scope=scope)
         self._sync_scope(scope)
         return facts
 
     def clear(self, *, scope: str = "project") -> list[str]:
+        """清空事实并强制重建（清空）该作用域向量。"""
         facts = self.layered.clear(scope=scope)
         self._sync_scope(scope, force=True)
         return facts
@@ -194,6 +229,7 @@ class SemanticMemory:
     def restore(
         self, backup_id: str, *, scope: str = "project"
     ) -> list[str]:
+        """恢复备份后同步向量索引。"""
         facts = self.layered.restore(backup_id, scope=scope)
         self._sync_scope(scope)
         return facts
@@ -201,21 +237,25 @@ class SemanticMemory:
     def set_pinned(
         self, index: int, pinned: bool, *, scope: str = "project"
     ) -> list[str]:
+        """设置 pinned（只影响排序权重，不重建向量）。"""
         return self.layered.set_pinned(index, pinned, scope=scope)
 
     def set_priority(
         self, index: int, priority: int, *, scope: str = "project"
     ) -> list[str]:
+        """设置优先级（只影响排序权重，不重建向量）。"""
         return self.layered.set_priority(index, priority, scope=scope)
 
     def history(
         self, limit: int = 20, *, scope: str = "project"
     ) -> list[dict[str, str]]:
+        """列出备份历史（透传）。"""
         return self.layered.history(limit, scope=scope)
 
     def conflicts(
         self, *, scope: str | None = None
     ) -> list[dict[str, object]]:
+        """列出相关/冲突事实（透传）。"""
         return self.layered.conflicts(scope=scope)
 
     # ---------------- 检索 ----------------
@@ -226,6 +266,7 @@ class SemanticMemory:
         query_vector: list[float],
         store: VectorStore,
     ) -> list[str]:
+        """按余弦相似度 × meta 权重排序，返回命中的事实原文列表。"""
         facts = memory.search("", 0)  # 全部安全事实，带 pinned/priority 顺序
         vectors = store.all(facts)
         weights = memory.meta_weights(facts)
@@ -243,6 +284,11 @@ class SemanticMemory:
         return [fact for _, _, fact in scored]
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """BM25 + 向量 RRF 融合检索；关闭/无查询/失败时透传词法结果。
+
+        远程 provider 遇到疑似密钥的查询会跳过 embedding，避免把敏感内容
+        发往远端；任何一步失败最终都回退到 `LayeredMemory.search`。
+        """
         if self.embedder is None or not str(query or "").strip():
             return self.layered.search(query, limit)
         if (
@@ -283,6 +329,7 @@ class SemanticMemory:
     def reindex(
         self, *, scope: str | None = None, force: bool = False
     ) -> dict[str, dict[str, int]]:
+        """重建向量索引；`force=True` 忽略已有向量全量重算。"""
         scopes = (
             [scope]
             if scope is not None
@@ -293,6 +340,7 @@ class SemanticMemory:
         }
 
     def status(self, *, scope: str | None = None) -> dict[str, Any]:
+        """给 doctor/管理命令：provider、维度、错误与各作用域向量覆盖情况。"""
         scopes = (
             [scope]
             if scope is not None
@@ -328,4 +376,5 @@ class SemanticMemory:
 
 
 def wrap_memory(layered: LayeredMemory, settings: Any) -> SemanticMemory:
+    """按配置把分层记忆包装成语义记忆（未启用向量时等价透传）。"""
     return SemanticMemory(layered, settings)

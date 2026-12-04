@@ -9,6 +9,7 @@ from ubismart.runtime import AgentRuntime
 
 
 def _settings(tmp_path) -> Settings:
+    """构造隔离的测试配置。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -19,6 +20,7 @@ def _settings(tmp_path) -> Settings:
 
 
 def test_read_only_disables_verify_and_orchestrator(tmp_path) -> None:
+    """只读模式关闭写、验证与编排。"""
     runtime = AgentRuntime(_settings(tmp_path), access_mode="read_only")
     try:
         assert runtime.allow_write is False
@@ -30,6 +32,7 @@ def test_read_only_disables_verify_and_orchestrator(tmp_path) -> None:
 
 
 def test_write_ask_exposes_tools_but_policy_asks(tmp_path) -> None:
+    """write_ask 暴露写工具但策略逐条询问。"""
     runtime = AgentRuntime(_settings(tmp_path), access_mode="write_ask")
     try:
         assert runtime.allow_write is True

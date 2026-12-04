@@ -18,12 +18,19 @@ _MAX_CACHE = 4_096
 
 
 def normalize_mode(value: str) -> str:
+    """把检索模式规范成 `lexical`/`vector`/`hybrid`；未知值一律退词法。"""
     mode = str(value or "lexical").strip().lower()
     return mode if mode in {"lexical", "vector", "hybrid"} else "lexical"
 
 
 def make_library_embedder(settings: Any) -> tuple[Any | None, str]:
-    """按资料库配置构造 provider；失败返回 `(None, error)`。"""
+    """按资料库配置构造 embedding provider。
+
+    仅当检索模式为 `vector`/`hybrid` 时才加载；provider 未显式配置时回退
+    `memory` 的设置，二者共享同一密钥与远程开关，避免第二套密钥体系。
+    返回 `(provider, error)`：不可用时 provider 为 None，`error` 供上层记录。
+    参数 `settings` 需支持 `model_copy(update=...)`，否则返回错误字符串而不抛出。
+    """
     mode = normalize_mode(
         str(getattr(settings, "library_search_mode", "lexical") or "lexical")
     )
@@ -54,6 +61,10 @@ def make_library_embedder(settings: Any) -> tuple[Any | None, str]:
 
 
 def _key(provider: Any, text: str) -> tuple[str, str]:
+    """缓存键：provider 身份（名/模型/维度）+ 文本 sha1。
+
+    把 provider 身份纳入键，切换模型或维度后不会误用旧缓存向量。
+    """
     name = ":".join(
         str(part)
         for part in (
@@ -68,6 +79,12 @@ def _key(provider: Any, text: str) -> tuple[str, str]:
 def embed_texts(
     provider: Any, texts: list[str]
 ) -> list[list[float]] | None:
+    """批量向量化，带进程内缓存；provider 不可用或失败返回 None。
+
+    只对缓存未命中的文本发起一次 `embed`，并按输入顺序返回向量（含重复
+    文本）。provider 为 None、抛异常或返回条数不符时返回 None，让调用方
+    回退词法而不是中断检索。缓存超过上限时整体清空，简单可控。
+    """
     if provider is None:
         return None
     missing: list[str] = []
@@ -92,6 +109,7 @@ def embed_texts(
 
 
 def cosine(left: list[float], right: list[float]) -> float:
+    """余弦相似度；维度不一致或含零向量时返回 0，不抛异常。"""
     if not left or not right or len(left) != len(right):
         return 0.0
     dot = sum(a * b for a, b in zip(left, right, strict=True))
@@ -103,6 +121,7 @@ def cosine(left: list[float], right: list[float]) -> float:
 
 
 def provider_header(provider: Any) -> dict[str, Any]:
+    """写入/校验 `vectors.json` 的 provider 头；不匹配则旧向量失效。"""
     return {
         "provider": str(getattr(provider, "name", type(provider).__name__)),
         "model": str(getattr(provider, "model", "")),

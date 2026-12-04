@@ -90,6 +90,7 @@ def normalize_wsl(path: str, cwd: str = "/") -> str:
 
 
 def _to_posix(path: str) -> str:
+    """把盘符路径转成 `/mnt/<drive>/...`；已是 POSIX 路径则原样返回。"""
     return win_to_wsl(path) if looks_like_windows_path(path) else path
 
 

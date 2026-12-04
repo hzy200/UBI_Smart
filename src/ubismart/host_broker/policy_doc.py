@@ -22,10 +22,15 @@ _ALLOWED_ATTESTATION = {"off", "auto", "require", "tpm"}
 
 
 class PolicyError(RuntimeError):
-    pass
+    """策略加载/验签/校验失败；一律 fail closed，不应用半成品策略。"""
 
 
 def _canonical(payload: dict[str, Any]) -> bytes:
+    """把 payload 规范化为可复现字节，签名与验签必须用同一序列化。
+
+    `sort_keys` + 紧凑分隔符保证不同进程得到相同字节，避免签名漂移。
+    """
+
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -35,6 +40,8 @@ def _canonical(payload: dict[str, Any]) -> bytes:
 
 
 def _parse_time(value: str) -> datetime | None:
+    """解析 ISO-8601 时间（含 `Z` 结尾）；空或不可解析返回 None。"""
+
     text = str(value or "").strip()
     if not text:
         return None
@@ -52,6 +59,8 @@ def _parse_time(value: str) -> datetime | None:
 
 
 def _raw_public_key(text: str) -> bytes | None:
+    """解析 hex/base64 的 32 字节 Ed25519 公钥；格式不符返回 None。"""
+
     stripped = text.strip()
     if not stripped:
         return None
@@ -69,6 +78,11 @@ def _raw_public_key(text: str) -> bytes | None:
 
 
 def load_public_key(source: str) -> Any:
+    """加载策略验签公钥：支持 PEM 文件、base64 或 hex。
+
+    只接受 Ed25519，其他算法直接拒绝；空配置或无法解析抛 `PolicyError`。
+    """
+
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PublicKey,
@@ -99,6 +113,8 @@ def load_public_key(source: str) -> Any:
 
 
 def load_private_key(path: str) -> Any:
+    """加载 Ed25519 签名私钥（PEM、无口令）；仅签名工具使用，绝不随 A2L 分发。"""
+
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PrivateKey,
@@ -116,6 +132,8 @@ def load_private_key(path: str) -> Any:
 
 
 def sign_payload(payload: dict[str, Any], private_key: Any) -> dict[str, Any]:
+    """对 payload 的规范字节签名，返回 `{payload, signature, key_id}` 信封。"""
+
     signature = private_key.sign(_canonical(payload))
     return {
         "payload": payload,
@@ -126,6 +144,12 @@ def sign_payload(payload: dict[str, Any], private_key: Any) -> dict[str, Any]:
 
 @dataclass(frozen=True, slots=True)
 class PolicyDocument:
+    """验签后的运行策略：约束写/exec/toolchain/作业限额与设备证明档。
+
+    它不是授权：只能收窄 A2L 行为，不能替代本地 grant 与用户同意；
+    `check` 只做 a2l 绑定、过期与限额范围校验，缺省字段表示“不额外约束”。
+    """
+
     version: int = POLICY_VERSION
     a2l_id: str = ""
     issued_at: str = ""
@@ -140,6 +164,8 @@ class PolicyDocument:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> PolicyDocument:
+        """从 payload 构造并做结构校验；版本/类型/枚举不符抛 `PolicyError`。"""
+
         if not isinstance(payload, dict):
             raise PolicyError("策略 payload 必须是对象")
         version = int(payload.get("version") or 0)
@@ -170,6 +196,8 @@ class PolicyDocument:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """导出可签名的 payload；省略空字符串与 None，保证规范化稳定。"""
+
         payload: dict[str, Any] = {
             "version": self.version,
             "toolchains": [dict(item) for item in self.toolchains],
@@ -191,6 +219,11 @@ class PolicyDocument:
         return payload
 
     def check(self, *, a2l_id: str, now: datetime | None = None) -> None:
+        """校验策略可用于当前 A2L：a2l_id 绑定、未过期、限额在合理区间。
+
+        任一项不满足抛 `PolicyError`；调用方必须据此拒绝应用策略。
+        """
+
         if self.a2l_id and self.a2l_id != str(a2l_id or ""):
             raise PolicyError("策略绑定的 a2l_id 不匹配")
         expires = _parse_time(self.expires_at)
@@ -207,6 +240,8 @@ class PolicyDocument:
 
 
 def _optional_bool(payload: dict[str, Any], key: str) -> bool | None:
+    """读取可选布尔字段；缺省返回 None，类型不符抛 `PolicyError`。"""
+
     if key not in payload or payload[key] is None:
         return None
     value = payload[key]
@@ -216,6 +251,8 @@ def _optional_bool(payload: dict[str, Any], key: str) -> bool | None:
 
 
 def _optional_int(payload: dict[str, Any], key: str) -> int | None:
+    """读取可选整数字段；缺省返回 None，不可转换抛 `PolicyError`。"""
+
     if key not in payload or payload[key] is None:
         return None
     try:
@@ -227,6 +264,12 @@ def _optional_int(payload: dict[str, Any], key: str) -> int | None:
 def load_signed_policy(
     path: str | Path, public_key_source: str
 ) -> PolicyDocument:
+    """读取签名策略文件并用固定公钥验签，成功后才解析为 `PolicyDocument`。
+
+    验签失败、缺 payload/signature、签名非 base64 都抛 `PolicyError`；
+    这是 T4 的关键控制：服务端静态改策略不能生效，除非能伪造签名。
+    """
+
     from cryptography.exceptions import InvalidSignature
 
     try:
@@ -255,6 +298,8 @@ def load_signed_policy(
 # CLI
 # ----------------------------------------------------------------------
 def _cmd_keygen(args: argparse.Namespace) -> int:
+    """生成 Ed25519 密钥对并写出 PEM；POSIX 下尽量设 0600 权限。"""
+
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PrivateKey,
@@ -288,6 +333,8 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
 
 
 def _cmd_sign(args: argparse.Namespace) -> int:
+    """校验并签名策略 JSON；输入已是信封时只取其中的 payload。"""
+
     try:
         payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -315,6 +362,8 @@ def _cmd_sign(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    """验签并可选校验 a2l_id 绑定与过期；成功打印规范化策略。"""
+
     try:
         document = load_signed_policy(args.file, args.public)
         if args.a2l_id:
@@ -331,6 +380,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """`python -m ubismart.host_broker.policy_doc` 入口：keygen/sign/verify。"""
+
     parser = argparse.ArgumentParser(
         description="UBISmart A2L 签名策略"
     )

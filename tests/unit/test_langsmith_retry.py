@@ -11,9 +11,11 @@ from langsmith_suite import run_with_retries  # noqa: E402
 
 
 def test_first_attempt_pass_does_not_retry() -> None:
+    """首轮通过即停止、不重试，attempts 记为 1。"""
     calls = 0
 
     def run_case():
+        """计数并返回通过结果。"""
         nonlocal calls
         calls += 1
         return {"passed": True}
@@ -28,9 +30,11 @@ def test_first_attempt_pass_does_not_retry() -> None:
 
 
 def test_failed_case_recovers_on_retry() -> None:
+    """首轮失败后第二轮通过，标记 recovered 并保留首轮结果。"""
     calls = 0
 
     def run_case():
+        """首次失败、第二次通过。"""
         nonlocal calls
         calls += 1
         return {
@@ -51,9 +55,11 @@ def test_failed_case_recovers_on_retry() -> None:
 
 
 def test_retries_are_bounded() -> None:
+    """一直失败时重试次数有上限（1 加 retries）。"""
     calls = 0
 
     def run_case():
+        """始终返回失败。"""
         nonlocal calls
         calls += 1
         return {"passed": False}

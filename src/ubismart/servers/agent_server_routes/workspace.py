@@ -14,7 +14,6 @@ from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 
 from ubismart.agent_protocol import AgentContext
 from ubismart.config import Settings
-from ubismart.execution.file_access import LocalFileAccess
 from ubismart.execution.host_file_access import HostFileAccess
 from ubismart.identity.project_env import probe_project
 from ubismart.servers.agent_server_models import DeleteUploadBody, RestoreBody
@@ -35,10 +34,13 @@ from ubismart.workspace.file_preview import (
     read_document,
     read_raw,
 )
+from ubismart.workspace.local_access import LocalFileAccess
 
 
 @dataclass(frozen=True)
 class WorkspaceDeps:
+    """工作区路由的依赖注入：上下文、runtime、运行态守卫与配置。"""
+
     context: Callable[[Request], AgentContext]
     new_runtime: Callable[[AgentContext], Any]
     close_runtime: Callable[[Any], Awaitable[None]]
@@ -47,11 +49,13 @@ class WorkspaceDeps:
 
 
 def _uploads_dir(context: AgentContext, thread_id: str) -> Path:
+    """会话上传收件箱：`<workspace>/.agent/uploads/<安全 thread>`。"""
     safe = re.sub(r"[^A-Za-z0-9_-]", "", thread_id)[:64] or "global"
     return Path(context.workspace) / ".agent" / "uploads" / safe
 
 
 def _host_access(app: FastAPI, context: AgentContext) -> HostFileAccess:
+    """构造 host 工作区的文件访问器；A2L 未启用/未连接返回 503。"""
     acceptor = getattr(app.state, "host_broker_acceptor", None)
     if acceptor is None:
         raise HTTPException(status_code=503, detail="A2L 未启用")
@@ -66,6 +70,7 @@ def _host_access(app: FastAPI, context: AgentContext) -> HostFileAccess:
 
 
 def _host_error(exc: Exception) -> HTTPException:
+    """把 A2L/宿主侧异常转成 502，避免把内部栈细节当 500 暴露。"""
     return HTTPException(
         status_code=502,
         detail=f"本机工作区读取失败：{type(exc).__name__}: {exc}",
@@ -73,14 +78,17 @@ def _host_error(exc: Exception) -> HTTPException:
 
 
 def _access(app: FastAPI, context: AgentContext):
+    """按工作区类型选择文件访问实现：host 走 A2L，sandbox 走本地文件系统。"""
     if context.workspace_kind == "host":
         return _host_access(app, context)
     return LocalFileAccess(context.workspace)
 
 
 def _register_files(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册目录列表路由：host 经 A2L、sandbox 走本地浏览。"""
     @app.get("/v1/files")
     async def files(request: Request, path: str = "") -> dict:
+        """列目录：host 经 A2L 读并返回 up to 200 项；sandbox 走本地浏览。"""
         context = deps.context(request)
         if context.workspace_kind == "host":
             access = _host_access(app, context)
@@ -119,8 +127,10 @@ def _register_files(app: FastAPI, deps: WorkspaceDeps) -> None:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 def _register_file_content(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册文本文件读取路由，受大小上限约束。"""
     @app.get("/v1/file")
     async def file_content(request: Request, path: str) -> dict:
+        """读取文件文本内容（受大小上限约束）；host/sandbox 两路分派。"""
         context = deps.context(request)
         if context.workspace_kind == "host":
             access = _host_access(app, context)
@@ -150,8 +160,10 @@ def _register_file_content(app: FastAPI, deps: WorkspaceDeps) -> None:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 def _register_file_raw(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册原始字节读取路由，支持 Range 与内联 MIME 白名单。"""
     @app.get("/v1/file/raw")
     async def file_raw(request: Request, path: str) -> Response:
+        """原始字节读取，支持单段 Range 与 ETag/304；仅放行内联 MIME 白名单。"""
         context = deps.context(request)
         access = _access(app, context)
         try:
@@ -182,10 +194,12 @@ def _register_file_raw(app: FastAPI, deps: WorkspaceDeps) -> None:
         )
 
 def _register_file_document(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册文档解析路由，把 PDF/Office 转成结构化模型。"""
     @app.get("/v1/file/document")
     async def file_document(
         request: Request, path: str, include_images: bool = False
     ) -> dict:
+        """解析 PDF/DOCX/PPTX/XLSX 等文档为结构化模型（页数/单元格/字符受限）。"""
         context = deps.context(request)
         access = _access(app, context)
         limits = DocumentLimits(
@@ -213,10 +227,12 @@ def _register_file_document(app: FastAPI, deps: WorkspaceDeps) -> None:
         return model.model_dump()
 
 def _register_search(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册工作区搜索路由：sandbox 检索内容，host 仅匹配路径。"""
     @app.get("/v1/search")
     async def search(
         request: Request, q: str = "", limit: int = 50
     ) -> dict:
+        """搜索工作区：sandbox 做内容检索，host 只做路径匹配（不读内容）。"""
         context = deps.context(request)
         text = q.strip()
         cap = max(1, min(int(limit), 100))
@@ -250,8 +266,10 @@ def _register_search(app: FastAPI, deps: WorkspaceDeps) -> None:
         return result
 
 def _register_git(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册只读 Git 摘要路由。"""
     @app.get("/v1/git")
     async def git(request: Request, diff: bool = False) -> dict:
+        """只读 Git 摘要（分支/改动/提交），可选附带 diff。"""
         context = deps.context(request)
         try:
             return await asyncio.to_thread(
@@ -261,8 +279,10 @@ def _register_git(app: FastAPI, deps: WorkspaceDeps) -> None:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 def _register_project(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册项目探测路由（Python/包管理器/测试命令）。"""
     @app.get("/v1/project")
     async def project(request: Request) -> dict:
+        """项目探测摘要（Python/包管理器/测试命令等），只读不安装。"""
         context = deps.context(request)
         result = await asyncio.to_thread(
             probe_project, context.workspace
@@ -271,10 +291,12 @@ def _register_project(app: FastAPI, deps: WorkspaceDeps) -> None:
         return result
 
 def _register_snapshots(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册快照列表路由，供回滚展示。"""
     @app.get("/v1/snapshots")
     async def snapshots(
         request: Request, thread_id: str, limit: int = 20
     ) -> dict:
+        """列出文件快照（写前内容），供接受/拒绝与回滚展示。"""
         context = deps.context(request)
         runtime = deps.new_runtime(context)
         try:
@@ -286,6 +308,7 @@ def _register_snapshots(app: FastAPI, deps: WorkspaceDeps) -> None:
         return {"snapshots": [asdict(entry) for entry in entries]}
 
 def _register_diff(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册 diff 路由，按路径或快照 id 生成差异文本。"""
     @app.get("/v1/diff")
     async def diff(
         request: Request,
@@ -293,6 +316,7 @@ def _register_diff(app: FastAPI, deps: WorkspaceDeps) -> None:
         path: str = "",
         snapshot_id: str = "",
     ) -> dict:
+        """按路径或快照 id 生成 diff 文本。"""
         context = deps.context(request)
         runtime = deps.new_runtime(context)
         try:
@@ -307,8 +331,10 @@ def _register_diff(app: FastAPI, deps: WorkspaceDeps) -> None:
         return {"diff": text}
 
 def _register_restore(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册回滚路由：按前缀批量或按路径/快照回滚。"""
     @app.post("/v1/restore")
     async def restore(body: RestoreBody, request: Request) -> dict:
+        """按前缀批量回滚或按路径/快照回滚文件内容；运行中拒绝。"""
         context = deps.context(request)
         deps.reject_active(context, body.thread_id)
         runtime = deps.new_runtime(context)
@@ -329,12 +355,17 @@ def _register_restore(app: FastAPI, deps: WorkspaceDeps) -> None:
             await deps.close_runtime(runtime)
 
 def _register_uploads(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册上传路由，校验配额后写入会话收件箱。"""
     @app.post("/v1/uploads/{thread_id}")
     async def uploads(
         thread_id: str,
         request: Request,
         files: Annotated[list[UploadFile], File()],
     ) -> dict:
+        """上传文件到会话收件箱：校验单文件/数量/工作区累计上限后落盘。
+
+        上传只写 `.agent/uploads`，不授予模型改源码能力；运行中拒绝。
+        """
         context = deps.context(request)
         settings = deps.settings
         if len(files) > max(1, int(settings.web_max_upload_files)):
@@ -392,8 +423,10 @@ def _register_uploads(app: FastAPI, deps: WorkspaceDeps) -> None:
         return {"uploads": uploaded}
 
 def _register_list_uploads(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册上传列表路由，返回已用字节与配额上限。"""
     @app.get("/v1/uploads/{thread_id}")
     async def list_uploads(thread_id: str, request: Request) -> dict:
+        """列出该会话已上传文件、已用字节与配额上限。"""
         context = deps.context(request)
         base = _uploads_dir(context, thread_id)
         rows: list[dict] = []
@@ -425,10 +458,12 @@ def _register_list_uploads(app: FastAPI, deps: WorkspaceDeps) -> None:
         }
 
 def _register_delete_upload(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """注册删除上传路由，限制在会话上传目录内。"""
     @app.delete("/v1/uploads/{thread_id}")
     async def delete_upload(
         thread_id: str, body: DeleteUploadBody, request: Request
     ) -> dict:
+        """删除收件箱内单个文件；路径必须落在该会话上传目录内。"""
         context = deps.context(request)
         base = _uploads_dir(context, thread_id)
         rel = body.path.strip().replace("\\", "/")
@@ -446,6 +481,7 @@ def _register_delete_upload(app: FastAPI, deps: WorkspaceDeps) -> None:
 
 
 def register_workspace_routes(app: FastAPI, deps: WorkspaceDeps) -> None:
+    """按组注册全部工作区/文件/快照/上传路由。"""
     _register_files(app, deps)
     _register_file_content(app, deps)
     _register_file_raw(app, deps)

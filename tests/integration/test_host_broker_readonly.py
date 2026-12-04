@@ -41,10 +41,14 @@ pytestmark = [
 
 
 class FakeSandbox:
+    """只读链路的占位沙箱：任何命令都返回失败，确保读取全部走 host 访问。"""
+
     def __init__(self, settings: Settings) -> None:
+        """保存设置对象，保持与真实沙箱相同的构造签名。"""
         self.settings = settings
 
     def run(self, command, *, cwd=None, timeout=None, capture_limit=None):
+        """始终返回退出码 1，证明文件读取没有落到本地 shell。"""
         return ExecResult(
             command=command,
             exit_code=1,
@@ -55,12 +59,18 @@ class FakeSandbox:
 
 
 class NoopBackend:
+    """无操作的执行后端，只实现 capabilities 供 ExecutionService 占位。"""
+
     def capabilities(self):
+        """回报最小的能力描述，不真正执行任何命令。"""
         return {"backend": "noop", "workspace": "/ws"}
 
 
 class BrokerThread:
+    """在后台线程里跑一个 TCP A2L broker，供 SyncHostCaller 主动连入。"""
+
     def __init__(self, ops, lifecycle, journal) -> None:
+        """保存 broker 依赖并在后台线程中启动独立事件循环。"""
         self.ops = ops
         self.lifecycle = lifecycle
         self.journal = journal
@@ -74,12 +84,16 @@ class BrokerThread:
         )
 
     def _run(self) -> None:
+        """线程入口：启动事件循环并常驻运行。"""
         asyncio.set_event_loop(self.loop)
         self.loop.run_until_complete(self._start())
         self.loop.run_forever()
 
     async def _start(self) -> None:
+        """启动 TCP 服务，记录端口后置位就绪事件。"""
+
         async def handler(transport) -> None:
+            """每接入一个连接就开一个 HostBrokerServer 处理。"""
             server = HostBrokerServer(
                 transport,
                 broker_id="b-e2e",
@@ -98,11 +112,15 @@ class BrokerThread:
         self._ready.set()
 
     def start(self) -> None:
+        """启动线程并等待服务就绪（最多 5 秒）。"""
         self._thread.start()
         assert self._ready.wait(5), "A2L TCP server 未就绪"
 
     def stop(self) -> None:
+        """关闭活跃连接与监听套接字，再停止事件循环并回收线程。"""
+
         async def _stop() -> None:
+            """在事件循环内关闭所有活跃 server 与监听套接字。"""
             for server in list(self._active):
                 await server.shutdown()
             if self._server is not None:
@@ -121,6 +139,7 @@ class A2LServerThread:
     """模拟 A2L 子进程：主动连出，然后跑 HostBrokerServer。"""
 
     def __init__(self, url, ops, grants, journal) -> None:
+        """保存连接地址与依赖，准备在后台线程连接 acceptor。"""
         self.url = url
         self.ops = ops
         self.grants = grants
@@ -132,11 +151,13 @@ class A2LServerThread:
         )
 
     def _run(self) -> None:
+        """线程入口：建立出连后常驻运行事件循环。"""
         asyncio.set_event_loop(self.loop)
         self.loop.run_until_complete(self._start())
         self.loop.run_forever()
 
     async def _start(self) -> None:
+        """主动连出到 acceptor，并以 AutoConsent 方式跑 HostBrokerServer。"""
         transport = await connect_tcp(self.url)
         self.server = HostBrokerServer(
             transport,
@@ -149,9 +170,11 @@ class A2LServerThread:
         await self.server.run()
 
     def start(self) -> None:
+        """启动后台线程。"""
         self._thread.start()
 
     def stop(self) -> None:
+        """关闭 server、停止事件循环并回收线程。"""
         if self.server is not None:
             try:
                 asyncio.run_coroutine_threadsafe(
@@ -165,6 +188,7 @@ class A2LServerThread:
 
 
 def _tools(tmp_path, access, settings, sandbox):
+    """构造只读文件工具 + 检索工具，并注入 host 文件访问后端。"""
     files = build_file_tools(
         settings, sandbox, allow_write=False, file_access=access
     )
@@ -173,6 +197,7 @@ def _tools(tmp_path, access, settings, sandbox):
 
 
 def test_windows_host_readonly_e2e(tmp_path) -> None:
+    """Windows 真机上经 TCP loopback 完成只读读取、列举与执行回执闭环。"""
     root = tmp_path / "project"
     root.mkdir()
     (root / "a.py").write_text("print('hello')\n", encoding="utf-8")
@@ -267,6 +292,7 @@ def test_windows_host_readonly_e2e(tmp_path) -> None:
 
 
 def test_acceptor_handshake_and_local_grant(tmp_path) -> None:
+    """acceptor 握手后按需签发本地 grant，随后读取成功。"""
     root = tmp_path / "project"
     root.mkdir()
     (root / "a.py").write_text("print('grant')\n", encoding="utf-8")

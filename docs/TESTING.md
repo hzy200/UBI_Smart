@@ -60,6 +60,13 @@ python ../../../../scripts/probe_frontend_csp.py   # pywebview 手工/本机探�
 冒烟失败说明“系统起不来”，应先于任何单点测试排查。它**不替代**集成测试：
 冒烟只证明入口通，不证明沙箱、并发、迁移等深层行为正确。
 
+> **手工冒烟注意 `.env` 优先级**：配置优先级是 `.env > 环境变量`，而
+> `agent web` 等入口会读取**当前目录**的 `.env`。因此临时改
+> `AGENT_CONTROL_DB_URL` 不一定会生效——做隔离冒烟时请在**不含 `.env`
+> 的临时目录**启动，或把测试配置写进目标目录的 `.env`。
+> `scripts/phase_d_smoke.py` 已在子进程里剥离宿主 DB/账号环境、注入
+> 本地 `src` 到 `PYTHONPATH`，并使用临时 cwd。
+
 ## 3. 增量测试选择
 
 `scripts/select_tests.py` 用 `git diff` 找出改动源文件，沿 AST 导入图计算
@@ -194,6 +201,15 @@ python tests/eval/runner.py --suite hard --repeat 2
 ```bash
 python tests/eval/runner.py --suite real --verify-seeds
 python tests/eval/runner.py --suite real --repeat 2
+```
+
+`reasoning` 套件（4 个）不测补丁，而测思维护栏：按需检索、低质证据、
+矛盾证据、错误前提。判定读取 agent 写出的 `answer.txt`；种子必定失败、
+参考解必定通过，可用 `--verify-seeds` 自检：
+
+```bash
+python tests/eval/runner.py --suite reasoning --verify-seeds
+python tests/eval/runner.py --suite reasoning --repeat 2
 ```
 
 `real_advanced` 进一步改变信息条件：11 个隐藏需求任务（可见测试全绿，

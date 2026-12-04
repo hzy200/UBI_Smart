@@ -1,4 +1,13 @@
-"""条件边。"""
+"""条件边：主图与编排子图的纯函数路由。
+
+这里的每个函数只读状态、返回下一个节点名：**无 I/O、无副作用、无时间依赖**，
+因而能逐分支单测（`tests/unit/test_routing.py`）。节点不认识彼此，三大机制靠
+这些纯函数正交地拼起来。
+
+一条隐含不变量：**每一跳只看自己那道关**（ARCHITECTURE 不变量 20）。例如
+`route_after_verify` 只看 verification、不看 review，`route_after_review` 反之；
+两边都看会让陈旧的审查阻断把刚通过的验证直接打回 repair，审查于是再不重跑。
+"""
 
 from __future__ import annotations
 
@@ -43,6 +52,7 @@ ORCHESTRATOR_FIX = "orchestrator_fix"
 
 
 def has_more_steps(state: AgentState) -> bool:
+    """advance 之前问：后面还有没有步骤（决定步进还是收尾）。"""
     plan = state.get("plan") or []
     return state.get("step_idx", 0) + 1 < len(plan)
 
@@ -62,8 +72,13 @@ def route_after_planner(state: AgentState) -> str:
     """planner 之后去哪。
 
     `plan_only` 只展示计划：直接进收尾节点，不执行 act、不调第二次模型。
+    计划里报出会阻断执行的歧义/错误前提时，也先收尾向用户澄清，不“先跑跑看”。
     """
-    return PLAN_PREVIEW if state.get("plan_only") else ACT
+    if state.get("plan_only"):
+        return PLAN_PREVIEW
+    if state.get("contract_unknowns"):
+        return RESPOND
+    return ACT
 
 
 def route_after_replan(state: AgentState) -> str:
@@ -83,24 +98,27 @@ def make_route_after_steering_final(
     """
 
     def route_after_steering_final(state: AgentState) -> str:
+        """根据计划与写脏状态决定收尾前是否补一次实现。"""
         if not allow_write:
             return RESPOND
         if state.get("steering_cancelled") or state.get("plan_only"):
             return RESPOND
-        if (
-            state.get("budget_exhausted")
-            or state.get("loop_abort")
-            or state.get("write_gate_nudged")
-        ):
+        if state.get("loop_abort") or state.get("write_gate_nudged"):
             return RESPOND
+        # budget_exhausted 不在这里硬停：它多半是“探索把本轮工具轮次吃光，
+        # 还没落笔”。ensure_write 会重置 tool_rounds 并清掉该标志，且只补一次；
+        # 这是最后一个有界实现机会，不能被 per-step 预算提前挡掉。
         # 契约待澄清/计划评审失败时先问用户，不能趁机写代码。
         if state.get("contract_unknowns") or state.get("plan_review_failed"):
             return RESPOND
-        file_dirty = state.get("file_dirty")
-        if file_dirty is None:
-            # 旧 checkpoint 没有该键时沿用旧的保守判定。
-            file_dirty = state.get("run_dirty", False)
-        if file_dirty:
+        code_dirty = state.get("code_dirty")
+        if code_dirty is None:
+            # 旧 checkpoint 没有 code_dirty 时，先退到 file_dirty；
+            # 再没有就沿用更旧的 run_dirty 保守判定。
+            code_dirty = state.get("file_dirty")
+        if code_dirty is None:
+            code_dirty = state.get("run_dirty", False)
+        if code_dirty:
             return RESPOND
         kinds = state.get("plan_kinds") or []
         # replan 可能把剩余 implement 步删掉；write_expected 记住“任务本来要写代码”，
@@ -220,6 +238,7 @@ def make_route_after_verify(
     """
 
     def route_after_verify(state: AgentState) -> str:
+        """仅按验证状态决定下一跳（repair/replan/respond）。"""
         verification_status = (state.get("verification") or {}).get("status")
         # 验证环境异常不是语义失败：repair 修不了坏掉的执行环境。
         # 如实收尾，让用户看到「没验证」而不是假装通过或反复重试。
@@ -269,6 +288,7 @@ def make_route_after_review(
     """
 
     def route_after_review(state: AgentState) -> str:
+        """仅按审查状态决定下一跳（repair/replan/respond）。"""
         if (state.get("review") or {}).get("status") == "blocked":
             # 同一个审查问题连续出现两次：继续 repair 只会重复同一类修改，
             # 直接换做法。用独立计数器，避免被「验证通过」清零。

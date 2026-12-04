@@ -14,27 +14,35 @@ from ubismart.servers.agent_context import AgentRuntimeFactory
 
 
 class FakeCaller:
+    """宿主能力调用存根：固定返回空结果。"""
     def call(self, kind, *, workspace, payload, grant_id=""):
+        """宿主能力调用桩：任何请求都返回空结果。"""
         return {}
 
 
 class FakeAcceptor:
+    """A2L 接受者存根：仅对 a2l-1 返回 caller。"""
     def __init__(self) -> None:
+        """准备固定的 FakeCaller，供 caller_for 返回。"""
         self.caller = FakeCaller()
 
     def caller_for(self, a2l_id):
+        """仅对 a2l-1 返回 caller，其余返回 None（模拟缺失）。"""
         return self.caller if a2l_id == "a2l-1" else None
 
 
 @dataclass
 class FakeRuntime:
+    """runtime 构建产物占位，用于断言注入参数。"""
     pass
 
 
 def _factory(tmp_path, *, profile: str = "local"):
+    """用注入的 build 闭包与假 acceptor 构造 runtime 工厂，并捕获注入参数。"""
     captured = {}
 
     def build(settings, **kwargs):
+        """记录注入参数并返回占位 runtime，供断言检查。"""
         captured.update(kwargs)
         return FakeRuntime()
 
@@ -50,6 +58,7 @@ def _factory(tmp_path, *, profile: str = "local"):
 
 
 def test_host_context_roundtrip() -> None:
+    """host 上下文字段经 header 往返保持不变。"""
     context = AgentContext(
         workspace="",
         workspace_id="ws-1",
@@ -64,6 +73,7 @@ def test_host_context_roundtrip() -> None:
 
 
 def test_factory_injects_host_file_access_and_write_tools(tmp_path) -> None:
+    """host 工作区注入 file_access/host_fs/快照与写工具。"""
     factory, captured = _factory(tmp_path)
     context = AgentContext(
         workspace="",
@@ -86,6 +96,7 @@ def test_factory_injects_host_file_access_and_write_tools(tmp_path) -> None:
 
 
 def test_factory_fails_closed_without_caller(tmp_path) -> None:
+    """缺少 A2L caller 时 fail closed。"""
     factory, _ = _factory(tmp_path)
     context = AgentContext(
         workspace="",
@@ -103,6 +114,7 @@ def test_factory_fails_closed_without_caller(tmp_path) -> None:
 
 
 def _library_factory(tmp_path, **settings_kwargs):
+    """构造不带 host acceptor 的 runtime 工厂，用于资料库根校验用例。"""
     settings = Settings(
         _env_file=None,
         AGENT_AGENT_DATA_ROOT=str(tmp_path),
@@ -112,6 +124,7 @@ def _library_factory(tmp_path, **settings_kwargs):
 
 
 def _library_context(tenant: str, root: str = "") -> AgentContext:
+    """构造指定租户与资料库根的 sandbox 上下文。"""
     return AgentContext(
         tenant=tenant,
         workspace=f"/srv/ws/{tenant}",
@@ -121,6 +134,7 @@ def _library_context(tenant: str, root: str = "") -> AgentContext:
 
 
 def test_library_root_is_derived_per_tenant(tmp_path) -> None:
+    """资料库根按租户派生到 base/tenant。"""
     factory = _library_factory(
         tmp_path, AGENT_WEB_LIBRARY_ROOT="/srv/library"
     )
@@ -131,6 +145,7 @@ def test_library_root_is_derived_per_tenant(tmp_path) -> None:
 
 
 def test_library_root_rejects_another_tenant(tmp_path) -> None:
+    """请求他人租户资料库根返回 403。"""
     factory = _library_factory(
         tmp_path, AGENT_WEB_LIBRARY_ROOT="/srv/library"
     )
@@ -143,6 +158,7 @@ def test_library_root_rejects_another_tenant(tmp_path) -> None:
 
 
 def test_library_root_rejects_path_outside_base(tmp_path) -> None:
+    """资料库根越出 base 返回 403。"""
     factory = _library_factory(
         tmp_path, AGENT_WEB_LIBRARY_ROOT="/srv/library"
     )
@@ -155,6 +171,7 @@ def test_library_root_rejects_path_outside_base(tmp_path) -> None:
 
 
 def test_library_root_fails_closed_without_base_for_tenant(tmp_path) -> None:
+    """未配置 base 且需校验时返回 400。"""
     factory = _library_factory(tmp_path)
     with pytest.raises(HTTPException) as caught:
         factory.tenant_settings(
@@ -164,6 +181,7 @@ def test_library_root_fails_closed_without_base_for_tenant(tmp_path) -> None:
 
 
 def test_library_root_accepts_default_tenant_path_without_base(tmp_path) -> None:
+    """无 base 时接受默认租户路径。"""
     factory = _library_factory(tmp_path)
     settings = factory.tenant_settings(
         _library_context("alice", "/home/u/agent-library/alice"),
@@ -173,6 +191,7 @@ def test_library_root_accepts_default_tenant_path_without_base(tmp_path) -> None
 
 
 def test_audit_dir_does_not_require_a_valid_library_root(tmp_path) -> None:
+    """审计目录不因资料库配置缺失而被拒。"""
     factory = _library_factory(tmp_path)
     # 审计路径只需要 tenant 目录；没有资料库配置时不能因此拒绝。
     settings = factory.tenant_settings(_library_context("alice"))
@@ -181,6 +200,7 @@ def test_audit_dir_does_not_require_a_valid_library_root(tmp_path) -> None:
 
 
 def test_untrusted_profile_rejects_host_workspace(tmp_path) -> None:
+    """untrusted profile 拒绝 host 工作区。"""
     factory, _ = _factory(tmp_path, profile="untrusted")
     context = AgentContext(
         workspace="",

@@ -9,12 +9,17 @@
     "默认值"
   ],
   "priority_note": "刻意偏离「环境变量 > .env」的通用约定：某些工具链会在进程启动时注入用户看不见也删不掉的陈旧值，导致改 .env 不生效。项目目录里的 .env 是显式写下、看得见、可编辑的意图，因此让它优先。",
-  "count": 451,
+  "count": 488,
   "env_vars": [
     "AGENT_AGENT_DATA_ROOT",
     "AGENT_ALLOW_GIT_CLONE",
     "AGENT_ALLOW_RULES",
+    "AGENT_ANSWER_JUDGE_ENABLED",
+    "AGENT_ANSWER_JUDGE_MAX_EVIDENCE_CHARS",
+    "AGENT_ANSWER_JUDGE_MIN_SCORE",
+    "AGENT_ANSWER_JUDGE_MODEL",
     "AGENT_ANSWER_MODEL",
+    "AGENT_ANSWER_STRICT_GROUNDING",
     "AGENT_APPROVAL_ACK_TIMEOUT_S",
     "AGENT_APPROVAL_DEFAULT_ACTION",
     "AGENT_APPROVAL_FOUR_EYES",
@@ -70,6 +75,8 @@
     "AGENT_CONTEXT_KEEP_RECENT",
     "AGENT_CONTEXT_MAX_CHARS",
     "AGENT_CONTEXT_MAX_TOKENS",
+    "AGENT_CONTEXT_REASONING_CHARS",
+    "AGENT_CONTEXT_RETRIEVAL_CHARS",
     "AGENT_CONTEXT_TOOL_CHARS",
     "AGENT_CONTROL_DB_AUTO_CREATE",
     "AGENT_CONTROL_DB_MIGRATE_URL",
@@ -174,6 +181,8 @@
     "AGENT_KNOWLEDGE_ARTIFACTS_ENABLED",
     "AGENT_KNOWLEDGE_EMBEDDING_DIM",
     "AGENT_KNOWLEDGE_EMBEDDING_PROVIDER",
+    "AGENT_KNOWLEDGE_SEARCH_MIN_RELATIVE",
+    "AGENT_KNOWLEDGE_SEARCH_MIN_SCORE",
     "AGENT_KNOWLEDGE_SEARCH_MODE",
     "AGENT_LIBRARY_CHUNK_CHARS",
     "AGENT_LIBRARY_CHUNK_OVERLAP",
@@ -190,12 +199,15 @@
     "AGENT_LIBRARY_RERANK_ENABLED",
     "AGENT_LIBRARY_ROOT",
     "AGENT_LIBRARY_SEARCH_MAX_CHARS",
+    "AGENT_LIBRARY_SEARCH_MIN_RELATIVE",
+    "AGENT_LIBRARY_SEARCH_MIN_SCORE",
     "AGENT_LIBRARY_SEARCH_MODE",
     "AGENT_LIBRARY_SEARCH_TOP_K",
     "AGENT_LIBRARY_VECTOR_BACKEND",
     "AGENT_LIBRARY_VECTOR_CANDIDATES",
     "AGENT_LLM_AIMD_MAX",
     "AGENT_LLM_AIMD_MIN",
+    "AGENT_LLM_EXTRA_BODY_JSON",
     "AGENT_LLM_FALLBACK_ON_ERROR",
     "AGENT_LLM_PROVIDERS",
     "AGENT_LLM_PROVIDER_MAX_WAIT_S",
@@ -239,6 +251,10 @@
     "AGENT_MFA_ISSUER",
     "AGENT_MFA_MAX_ATTEMPTS",
     "AGENT_MFA_WINDOW_STEPS",
+    "AGENT_NET_ALLOW_CAPTURE",
+    "AGENT_NET_ALLOW_CIDRS",
+    "AGENT_NET_ALLOW_PORTS",
+    "AGENT_NET_PROFILE",
     "AGENT_NUDGE_EMPTY_STEPS",
     "AGENT_OIDC_ALLOW_INSECURE_HTTP",
     "AGENT_OIDC_AUTO_CREATE_USERS",
@@ -325,6 +341,7 @@
     "AGENT_OTEL_ENDPOINT",
     "AGENT_OTEL_HEADERS",
     "AGENT_OTEL_SERVICE_NAME",
+    "AGENT_PATCH_REVIEW_MODEL",
     "AGENT_PDF_EXTRACT_ANNOTATIONS",
     "AGENT_PDF_EXTRACT_ATTACHMENTS",
     "AGENT_PDF_EXTRACT_FORMS",
@@ -334,15 +351,19 @@
     "AGENT_PDF_TEXT_ONLY",
     "AGENT_PERSISTENT_SHELL",
     "AGENT_PERSISTENT_SHELL_POOL",
+    "AGENT_PLANNER_MODEL",
     "AGENT_PROCESS_RUNNER_MAX_CONCURRENT",
     "AGENT_PROVIDER_PROBE_ALLOWED_HOSTS",
     "AGENT_PROVIDER_PROBE_ALLOW_PRIVATE_NETWORK",
+    "AGENT_QA_MODEL",
     "AGENT_QUOTA_RESERVATION_TTL_S",
     "AGENT_RATE_LIMIT_BACKEND",
     "AGENT_RATE_LIMIT_REDIS_URL",
     "AGENT_RATE_LIMIT_STATE_PATH",
     "AGENT_READ_CACHE_MAX_BYTES",
     "AGENT_READ_DENY_GLOBS",
+    "AGENT_REASONING_EFFORT",
+    "AGENT_REASONING_MAX_TOKENS",
     "AGENT_REGRESSION_CAPTURE",
     "AGENT_REPORT_ALLOW_ANY_PATH",
     "AGENT_REPORT_FONT_PATH",
@@ -359,6 +380,11 @@
     "AGENT_RUN_DEADLINE_S",
     "AGENT_RUN_LEASE_TTL_S",
     "AGENT_SANDBOX_MAX_CONCURRENT_COMMANDS",
+    "AGENT_SCENARIO_CONFIG",
+    "AGENT_SCENARIO_LLM_RESOLVE",
+    "AGENT_SCENARIO_PROFILE",
+    "AGENT_SCENARIO_PROMPTS_ENABLED",
+    "AGENT_SCENARIO_PROMPT_MIN_CONFIDENCE",
     "AGENT_SECRET_MASTER_KEY",
     "AGENT_SECRET_MASTER_KEY_FILE",
     "AGENT_SECRET_MASTER_KEY_VERSION",
@@ -374,6 +400,16 @@
     "AGENT_SHELL_NETWORK",
     "AGENT_SHELL_SANDBOX",
     "AGENT_SHELL_TIMEOUT",
+    "AGENT_SKILLS_ENABLED",
+    "AGENT_SKILLS_FILE_MAX_CHARS",
+    "AGENT_SKILLS_INDEX_MAX_CHARS",
+    "AGENT_SKILLS_MAX_FILES",
+    "AGENT_SKILLS_MAX_FILE_BYTES",
+    "AGENT_SKILLS_MAX_PACKAGE_BYTES",
+    "AGENT_SKILLS_MAX_SKILLS",
+    "AGENT_SKILLS_MAX_UNPACKED_BYTES",
+    "AGENT_SKILLS_REPO",
+    "AGENT_SKILLS_REQUIRE_FOUR_EYES",
     "AGENT_SMTP_FROM",
     "AGENT_SMTP_HOST",
     "AGENT_SMTP_PASSWORD",
@@ -433,6 +469,7 @@
     "AGENT_WORKER_JOURNAL_REQUIRE_CLEAN_GIT",
     "AGENT_WORKER_JOURNAL_REUSE_PARTIAL",
     "AGENT_WORKER_JOURNAL_ROLES",
+    "AGENT_WORKFLOW_OVERRIDE",
     "AGENT_WORKSPACE_ARCHIVE_ROOT",
     "AGENT_WORKSPACE_EXTRACT_MAX_RATIO",
     "AGENT_WORKSPACE_IMPORT_MODE",
@@ -489,12 +526,52 @@
       "doc": "持久放行规则，逗号分隔的 `tool:glob`，例如 `shell_exec:git status*,run_tests:*`。只覆盖原本会 ASK 的 L2。"
     },
     {
+      "name": "answer_judge_enabled",
+      "env": "AGENT_ANSWER_JUDGE_ENABLED",
+      "type": "bool",
+      "default": false,
+      "section": "通用",
+      "doc": "---- 最终答复的可选语义核对（RFC-0013 P3 / ADR-0047）---- 默认关闭：只在最终答复上多一次结构化调用，异常退化为“没有核对结果”。"
+    },
+    {
+      "name": "answer_judge_max_evidence_chars",
+      "env": "AGENT_ANSWER_JUDGE_MAX_EVIDENCE_CHARS",
+      "type": "int",
+      "default": 6000,
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "answer_judge_min_score",
+      "env": "AGENT_ANSWER_JUDGE_MIN_SCORE",
+      "type": "int",
+      "default": 0,
+      "section": "通用",
+      "doc": "核对分数下限；0 = 只看 unsupported/contradicted 列表。用 `scripts/calibrate_answer_judge.py` 在标注集上校准后写入。"
+    },
+    {
+      "name": "answer_judge_model",
+      "env": "AGENT_ANSWER_JUDGE_MODEL",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "核对专用模型；空串 = 沿用答复模型。建议指向非 thinking 或更便宜的模型： 核对是“对照证据”，不需要长推理，用 reasoning 模型只会增加延迟与成本。"
+    },
+    {
       "name": "answer_model",
       "env": "AGENT_ANSWER_MODEL",
       "type": "str",
       "default": "",
       "section": "通用",
       "doc": "问答收尾专用模型；空串 = 沿用主模型。解释/对比/原理类问答可用更强的 模型换取深度，代价是额外一次调用与更高延迟。"
+    },
+    {
+      "name": "answer_strict_grounding",
+      "env": "AGENT_ANSWER_STRICT_GROUNDING",
+      "type": "bool",
+      "default": false,
+      "section": "通用",
+      "doc": "严格证据模式：发现无证据引用时**重写一次**答复；仍不做无限重试。"
     },
     {
       "name": "approval_ack_timeout_s",
@@ -935,6 +1012,22 @@
       "default": 80000,
       "section": "通用",
       "doc": "token 上限默认开启作安全网：字符预算仍是主口径，这一层兜住 token 密度高（中文/代码）导致字符预算低估的情况。"
+    },
+    {
+      "name": "context_reasoning_chars",
+      "env": "AGENT_CONTEXT_REASONING_CHARS",
+      "type": "int",
+      "default": 8000,
+      "section": "通用",
+      "doc": "最近一条 assistant 的推理内容上限；历史推理在发送副本里降为占位符。 0 = 不裁剪推理。thinking 模型的长推理同样占输入 token，必须有上限。"
+    },
+    {
+      "name": "context_retrieval_chars",
+      "env": "AGENT_CONTEXT_RETRIEVAL_CHARS",
+      "type": "int",
+      "default": 4000,
+      "section": "通用",
+      "doc": "检索类工具结果（search/library/knowledge/memory）的字符上限；0 = 沿用 `context_tool_chars`。检索一次可能返回数千字证据，按普通工具压到 1.5k 会把支持结论的片段截掉。"
     },
     {
       "name": "context_tool_chars",
@@ -1382,7 +1475,7 @@
       "type": "bool",
       "default": false,
       "section": "通用",
-      "doc": ""
+      "doc": "客户端 grant 机制（路径前缀 × 动词，带 TTL、可撤销）；默认关闭， 关闭时 host 写路径不可用。服务端只持有 grant_id，不持有 scope。"
     },
     {
       "name": "host_a2l_id",
@@ -1622,7 +1715,7 @@
       "type": "str",
       "default": "",
       "section": "通用",
-      "doc": ""
+      "doc": "ZX 绝对禁止根（系统目录/其他用户/凭据/浏览器 profile）；Deny 优先于 任何 grant，仍需 OS ACL 兜底。"
     },
     {
       "name": "host_root_handle",
@@ -1638,7 +1731,7 @@
       "type": "str",
       "default": "local_ntfs_only",
       "section": "通用",
-      "doc": ""
+      "doc": "host 工作区根策略，默认 local_ntfs_only：拒绝 OneDrive/云占位、网络/ 映射盘、UNC、reparse 与设备路径，只允许本地固定 NTFS。"
     },
     {
       "name": "host_sensitive_roots",
@@ -1646,7 +1739,7 @@
       "type": "str",
       "default": "",
       "section": "通用",
-      "doc": ""
+      "doc": "敏感根（Documents/Desktop/OneDrive/.ssh 等）；需逐次本地确认， 不允许长 TTL 宽 scope。"
     },
     {
       "name": "host_snapshot_dir",
@@ -1662,7 +1755,7 @@
       "type": "str",
       "default": "",
       "section": "通用",
-      "doc": ""
+      "doc": "允许探测工具链的根；模型只看到 ToolchainRef 摘要，不暴露绝对路径。"
     },
     {
       "name": "host_workspace_id",
@@ -1767,6 +1860,22 @@
       "default": "",
       "section": "通用",
       "doc": "空串 = 继承 memory_embedding_provider；支持 hash/local/remote/none。 remote 仍受 memory_allow_remote_embeddings + base_url/key 双重门禁。"
+    },
+    {
+      "name": "knowledge_search_min_relative",
+      "env": "AGENT_KNOWLEDGE_SEARCH_MIN_RELATIVE",
+      "type": "float",
+      "default": 0.1,
+      "section": "通用",
+      "doc": "相对分数下限：低于本次最高分的该比例不注入（0 = 不启用）。 默认 0.1 用来挡掉“只沾到一个常见字”的低相关片段。"
+    },
+    {
+      "name": "knowledge_search_min_score",
+      "env": "AGENT_KNOWLEDGE_SEARCH_MIN_SCORE",
+      "type": "float",
+      "default": 0.0,
+      "section": "通用",
+      "doc": "绝对分数下限：低于它不注入（0 = 不过滤绝对分）。"
     },
     {
       "name": "knowledge_search_mode",
@@ -1897,6 +2006,22 @@
       "doc": ""
     },
     {
+      "name": "library_search_min_relative",
+      "env": "AGENT_LIBRARY_SEARCH_MIN_RELATIVE",
+      "type": "float",
+      "default": 0.1,
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "library_search_min_score",
+      "env": "AGENT_LIBRARY_SEARCH_MIN_SCORE",
+      "type": "float",
+      "default": 0.0,
+      "section": "通用",
+      "doc": "绝对/相对分数下限；语义同 knowledge（0 = 不启用该维度）。"
+    },
+    {
       "name": "library_search_mode",
       "env": "AGENT_LIBRARY_SEARCH_MODE",
       "type": "str",
@@ -1943,6 +2068,14 @@
       "default": 1,
       "section": "通用",
       "doc": "LLM 每个 provider 的自适应并发范围。"
+    },
+    {
+      "name": "llm_extra_body",
+      "env": "AGENT_LLM_EXTRA_BODY_JSON",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "额外请求体 JSON（对象），与上面的推理参数合并进 extra_body。 用于 provider 特有的推理开关，例如 {\"thinking\": {\"type\": \"enabled\"}}。"
     },
     {
       "name": "llm_fallback_on_error",
@@ -2062,7 +2195,7 @@
       "type": "int",
       "default": 2000000,
       "section": "通用",
-      "doc": ""
+      "doc": "单次文件读取上限（字节）；必须在读取前生效，避免先把超大文件整份拉进内存。"
     },
     {
       "name": "max_output_chars",
@@ -2070,7 +2203,7 @@
       "type": "int",
       "default": 20000,
       "section": "通用",
-      "doc": ""
+      "doc": "回灌给模型的工具输出文本上限（字符）；捕获阶段的字节上限另见 max_capture_bytes，二者作用在不同阶段。"
     },
     {
       "name": "max_plan_steps",
@@ -2287,6 +2420,38 @@
       "default": 1,
       "section": "通用",
       "doc": ""
+    },
+    {
+      "name": "net_allow_capture",
+      "env": "AGENT_NET_ALLOW_CAPTURE",
+      "type": "bool",
+      "default": false,
+      "section": "通用",
+      "doc": "抓包默认关闭；开启后仍只允许 stdout，禁止 -w/-r。"
+    },
+    {
+      "name": "net_allow_cidrs",
+      "env": "AGENT_NET_ALLOW_CIDRS",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "net_allow_ports",
+      "env": "AGENT_NET_ALLOW_PORTS",
+      "type": "str",
+      "default": "53,80,443",
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "net_profile",
+      "env": "AGENT_NET_PROFILE",
+      "type": "str",
+      "default": "default",
+      "section": "通用",
+      "doc": "---- 显式网络实验档（RFC-0013 P3 / ADR-0046）---- default = 原策略；lab = 仅把少数实验命令在显式 CIDR 内降到 L2。 lab 必须同时配置 AGENT_NET_ALLOW_CIDRS，否则启动时报错。"
     },
     {
       "name": "nudge_empty_steps",
@@ -2548,9 +2713,9 @@
       "name": "orchestrator_estimation_min_samples",
       "env": "AGENT_ORCHESTRATOR_ESTIMATION_MIN_SAMPLES",
       "type": "int",
-      "default": 5,
+      "default": 10,
       "section": "通用",
-      "doc": ""
+      "doc": "历史分桶需要的最小样本数。5 条样本的 p90 几乎是最大值，噪声大； 默认 10 条，避免一次偶发长任务触发模型升级。"
     },
     {
       "name": "orchestrator_explore_model",
@@ -2977,6 +3142,14 @@
       "doc": ""
     },
     {
+      "name": "patch_review_model",
+      "env": "AGENT_PATCH_REVIEW_MODEL",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "补丁审查专用模型；空串 = 沿用 review worker 模型。审查只读 diff， 可指向更便宜/非 thinking 的模型，避免合并尾部每次都长思考。"
+    },
+    {
       "name": "pdf_extract_annotations",
       "env": "AGENT_PDF_EXTRACT_ANNOTATIONS",
       "type": "bool",
@@ -3049,6 +3222,14 @@
       "doc": ""
     },
     {
+      "name": "planner_model",
+      "env": "AGENT_PLANNER_MODEL",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "主图 planner 专用模型；空串 = 沿用主模型。规划只需要结构化 JSON， 简单任务可指向非 thinking 模型，避免每个小请求都长思考。"
+    },
+    {
       "name": "process_runner_max_concurrent",
       "env": "AGENT_PROCESS_RUNNER_MAX_CONCURRENT",
       "type": "int",
@@ -3071,6 +3252,14 @@
       "default": false,
       "section": "通用",
       "doc": "---------- 服务端外连守卫（SSRF） ---------- provider 连通性探测会带上真实 API Key，目标必须过 security/netguard.py 的解析后 IP 判定。默认拒绝回环 / 内网 / 保留地址； 链路本地（169.254.169.254 等云元数据）**永远**拒绝，不受此开关影响。 本机或内网 OpenAI-compatible 端点显式打开它。"
+    },
+    {
+      "name": "qa_model",
+      "env": "AGENT_QA_MODEL",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "单步问答（plan 只有一步且不要求改动）专用模型；空串 = 沿用主模型。 用来把“解释/概念/改写”这类请求挡在 thinking 模型之外。"
     },
     {
       "name": "quota_reservation_ttl_s",
@@ -3119,6 +3308,22 @@
       "default": "DEFAULT_READ_DENY_GLOBS",
       "section": "通用",
       "doc": "秘密文件读保护 glob（逗号分隔）；.env.example 等模板自动放行。"
+    },
+    {
+      "name": "reasoning_effort",
+      "env": "AGENT_REASONING_EFFORT",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "可选推理参数：provider 支持时才透传。空串/0 = 不发送，保持默认行为。 `reasoning_effort` 通常接受 low/medium/high；`reasoning_max_tokens` 会放进 extra_body.max_reasoning_tokens（具体键名因 provider 而异）。"
+    },
+    {
+      "name": "reasoning_max_tokens",
+      "env": "AGENT_REASONING_MAX_TOKENS",
+      "type": "int",
+      "default": 0,
+      "section": "通用",
+      "doc": ""
     },
     {
       "name": "regression_capture_enabled",
@@ -3249,6 +3454,46 @@
       "doc": "同时启动的 wsl.exe 进程上限。并发 worker 会各自调用沙箱，没有这层 背压时 4 个 worker 的一次工具轮次就能同时拉起十几个 WSL 进程。"
     },
     {
+      "name": "scenario_config_path",
+      "env": "AGENT_SCENARIO_CONFIG",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "可选 JSON 覆盖文件；只允许覆盖内置 profile 字段，不允许新增 id。"
+    },
+    {
+      "name": "scenario_llm_resolve",
+      "env": "AGENT_SCENARIO_LLM_RESOLVE",
+      "type": "bool",
+      "default": false,
+      "section": "通用",
+      "doc": "规则不确定时的一次结构化 LLM 兜底；P0 默认关，后续阶段再启用。"
+    },
+    {
+      "name": "scenario_profile",
+      "env": "AGENT_SCENARIO_PROFILE",
+      "type": "str",
+      "default": "auto",
+      "section": "通用",
+      "doc": "---------- 场景画像（RFC-0013 / ADR-0044）---------- auto = 确定性规则解析；显式值必须在内置 profile 内，非法值回退 general 并留痕（不中断运行、不扩大权限）。P0 只用于观测，不改变路径选择。"
+    },
+    {
+      "name": "scenario_prompts_enabled",
+      "env": "AGENT_SCENARIO_PROMPTS_ENABLED",
+      "type": "bool",
+      "default": true,
+      "section": "通用",
+      "doc": "场景提示模块：显式场景始终注入；规则命中需达到下面的置信度。"
+    },
+    {
+      "name": "scenario_prompt_min_confidence",
+      "env": "AGENT_SCENARIO_PROMPT_MIN_CONFIDENCE",
+      "type": "float",
+      "default": 0.8,
+      "section": "通用",
+      "doc": ""
+    },
+    {
       "name": "secret_master_key",
       "env": "AGENT_SECRET_MASTER_KEY",
       "type": "str",
@@ -3366,7 +3611,87 @@
       "type": "int",
       "default": 60,
       "section": "通用",
+      "doc": "单条 shell 命令的默认超时（秒）；自动验证用独立的 verify_timeout。"
+    },
+    {
+      "name": "skills_enabled",
+      "env": "AGENT_SKILLS_ENABLED",
+      "type": "bool",
+      "default": false,
+      "section": "通用",
+      "doc": "---------- 技能包（RFC-0012） ---------- 管理员在 A2 上传/审批/激活；A3 只读共享卷。默认关闭，灰度上线。"
+    },
+    {
+      "name": "skills_file_max_chars",
+      "env": "AGENT_SKILLS_FILE_MAX_CHARS",
+      "type": "int",
+      "default": 16000,
+      "section": "通用",
       "doc": ""
+    },
+    {
+      "name": "skills_index_max_chars",
+      "env": "AGENT_SKILLS_INDEX_MAX_CHARS",
+      "type": "int",
+      "default": 4000,
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "skills_max_files",
+      "env": "AGENT_SKILLS_MAX_FILES",
+      "type": "int",
+      "default": 256,
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "skills_max_file_bytes",
+      "env": "AGENT_SKILLS_MAX_FILE_BYTES",
+      "type": "int",
+      "default": 2097152,
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "skills_max_package_bytes",
+      "env": "AGENT_SKILLS_MAX_PACKAGE_BYTES",
+      "type": "int",
+      "default": 5242880,
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "skills_max_skills",
+      "env": "AGENT_SKILLS_MAX_SKILLS",
+      "type": "int",
+      "default": 32,
+      "section": "通用",
+      "doc": "提示词索引只放名称/描述/when_to_use；正文由 skill_read 按需读取。"
+    },
+    {
+      "name": "skills_max_unpacked_bytes",
+      "env": "AGENT_SKILLS_MAX_UNPACKED_BYTES",
+      "type": "int",
+      "default": 20971520,
+      "section": "通用",
+      "doc": ""
+    },
+    {
+      "name": "skills_repo",
+      "env": "AGENT_SKILLS_REPO",
+      "type": "str",
+      "default": "",
+      "section": "通用",
+      "doc": "A2 可写、A3/A4 只读挂载的技能仓库根目录；空 = 未配置，管理端不可用。"
+    },
+    {
+      "name": "skills_require_four_eyes",
+      "env": "AGENT_SKILLS_REQUIRE_FOUR_EYES",
+      "type": "bool",
+      "default": true,
+      "section": "通用",
+      "doc": "激活必须由非上传者的 approver 批准。"
     },
     {
       "name": "smtp_from",
@@ -3841,6 +4166,14 @@
       "doc": "允许复用/落盘的角色，逗号分隔。test 默认排除：结果依赖当时环境。"
     },
     {
+      "name": "workflow_override",
+      "env": "AGENT_WORKFLOW_OVERRIDE",
+      "type": "str",
+      "default": "auto",
+      "section": "通用",
+      "doc": "用户显式覆盖执行路径：auto（默认）/ direct / orchestrated。 orchestrated 仍受 orchestrator_enabled、只读档与 plan_only 约束。"
+    },
+    {
       "name": "workspace_archive_root",
       "env": "AGENT_WORKSPACE_ARCHIVE_ROOT",
       "type": "str",
@@ -3990,7 +4323,7 @@
       "type": "str",
       "default": "Ubuntu",
       "section": "通用",
-      "doc": "---------- WSL2 沙箱 ----------"
+      "doc": "---------- WSL2 沙箱 ---------- 专用 WSL2 发行版名（默认 Ubuntu）；应非 root 且 appendWindowsPath=false， 这是 T2/T3 威胁模型下默认隔离面的前提（见 ARCHITECTURE §14）。"
     },
     {
       "name": "wsl_health_check_enabled",
@@ -4030,7 +4363,7 @@
       "type": "str",
       "default": "",
       "section": "通用",
-      "doc": "---------- DeepSeek ----------"
+      "doc": "---------- DeepSeek ---------- 上游 DeepSeek Key；默认空 = 该 provider 不可用。密钥只进内存/密钥环， 不写审计也不回灌前端。优先从 `.env` 读取（见模块 docstring 的优先级）。"
     },
     {
       "name": "deepseek_base_url",
@@ -4038,7 +4371,7 @@
       "type": "str",
       "default": "https://api.deepseek.com",
       "section": "通用",
-      "doc": ""
+      "doc": "OpenAI 兼容的 API 根，默认官方端点；指向自建网关时保持 https。"
     },
     {
       "name": "deepseek_model",
@@ -4046,7 +4379,7 @@
       "type": "str",
       "default": "deepseek-chat",
       "section": "通用",
-      "doc": ""
+      "doc": "主模型名，默认 deepseek-chat；orchestrator 各角色可再覆盖（见下方 *_model）。"
     },
     {
       "name": "langsmith_api_key",
@@ -4054,7 +4387,7 @@
       "type": "str",
       "default": "",
       "section": "通用",
-      "doc": ""
+      "doc": "追踪 Key；不落审计、不回灌前端。"
     },
     {
       "name": "langsmith_project",
@@ -4062,7 +4395,7 @@
       "type": "str",
       "default": "coding-agent",
       "section": "通用",
-      "doc": ""
+      "doc": "追踪项目名，默认 coding-agent（见 `apply_tracing_env` 回写）。"
     },
     {
       "name": "langsmith_tracing",
@@ -4070,7 +4403,7 @@
       "type": "bool",
       "default": false,
       "section": "通用",
-      "doc": "---------- LangSmith ----------"
+      "doc": "---------- LangSmith ---------- 追踪导出默认关闭：开启会把提示词/工具参数发往外部 SaaS，仅在确认 可外发敏感内容后启用。"
     }
   ]
 }

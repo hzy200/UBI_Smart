@@ -20,28 +20,37 @@ from ubismart.web.routes import workspace as workspace_routes
 
 
 class FakeRuntime:
+    """覆盖 GUI 所需全部方法的假运行时，避免真实图与 WSL。"""
+
     def __init__(self, *args, **kwargs) -> None:
+        """初始化假运行时，记录构造参数、关闭状态与 steer 调用。"""
         self.kwargs = kwargs
         self.closed = False
         self.steered: list[tuple[str, str]] = []
 
     async def run(self, prompt: str, *, thread_id: str):
+        """按 GUI 契约产出开始与结束事件，答案直接回显提示词。"""
         yield RunStarted(thread_id=thread_id)
         yield RunFinished(thread_id=thread_id, answer=prompt)
 
     async def resume(self, thread_id: str, decisions: dict[str, bool]):
+        """模拟恢复已暂停的运行，并返回完成事件。"""
         yield RunFinished(thread_id=thread_id, answer="resumed")
 
     async def resume_steering(self, thread_id: str):
+        """模拟继续被 steer 暂停的运行，并返回完成事件。"""
         yield RunFinished(thread_id=thread_id, answer="resumed")
 
     def steer(self, thread_id: str, action: str, **kwargs) -> None:
+        """记录一次 steer 调用，供接口接线断言。"""
         self.steered.append((thread_id, action))
 
     def is_paused(self, thread_id: str) -> bool:
+        """假运行时始终不在暂停态。"""
         return False
 
     async def pending_approvals(self, thread_id: str):
+        """返回一条待审批请求，覆盖审批读取接口。"""
         return [
             ApprovalRequested(
                 request_id="c1",
@@ -52,30 +61,39 @@ class FakeRuntime:
         ]
 
     async def history(self, thread_id: str, *, limit=None, offset=0):
+        """返回一条用户历史，覆盖历史读取接口。"""
         return [HistoryMessage("user", "hi")]
 
     def list_snapshots(self, *, limit: int = 20):
+        """返回一条快照，覆盖快照列表接口。"""
         return [SnapshotEntry("20260101T000000-a1", "a.py")]
 
     def diff_snapshot(self, *, path=None, snapshot_id=None) -> str:
+        """返回固定 diff 文本，覆盖差异接口。"""
         return "--- a/a.py\n+++ b/a.py\n"
 
     def restore(self, *, path=None, snapshot_id=None):
+        """返回成功的恢复结果，并回填路径与快照 id。"""
         return RestoreResult(ok=True, path=path or "", snapshot_id=snapshot_id or "")
 
     def restore_since(self, prefix: str, *, dry_run: bool = False):
+        """返回一条成功的批量恢复结果。"""
         return [RestoreResult(ok=True, path="a.py", snapshot_id="s1")]
 
     def last_run_started_at(self, thread_id: str | None = None) -> str:
+        """返回固定时间戳，覆盖最近运行时间接口。"""
         return "20260101T000000"
 
     async def checkpoints(self, thread_id: str, *, limit: int = 20):
+        """返回一条 checkpoint 摘要，覆盖检查点接口。"""
         return [{"checkpoint_id": "c1", "step": 0, "preview": "hi"}]
 
     async def fork(self, thread_id: str, *, checkpoint_id: str = "", new_thread_id: str = ""):
+        """返回派生 thread 的 id，覆盖 fork 接口。"""
         return f"{thread_id}-fork"
 
     async def rewind(self, thread_id: str, *, checkpoint_id: str = "", steps: int = 1):
+        """返回回退后的 checkpoint id，覆盖 rewind 接口。"""
         return "c0"
 
     async def compact_thread(
@@ -85,27 +103,35 @@ class FakeRuntime:
         keep_recent: int = 6,
         new_thread_id: str = "",
     ):
+        """返回压缩后的新 thread id，覆盖压缩接口。"""
         return f"{thread_id}-compact"
 
     def memories(self, *, scope=None):
+        """返回一条记忆，覆盖记忆列表接口。"""
         return ["项目使用 pytest"]
 
     def remember(self, text: str, *, thread_id="", scope="project"):
+        """把写入内容原样回显，覆盖记忆写入接口。"""
         return [text]
 
     def forget(self, index: int, *, thread_id="", scope="project"):
+        """返回空记忆列表，覆盖删除接口。"""
         return []
 
     def clear_memory(self, *, thread_id="", scope="project"):
+        """返回空记忆列表，覆盖清空接口。"""
         return []
 
     def pin_memory(self, index: int, *, pinned: bool, thread_id="", scope="project"):
+        """返回空记忆列表，覆盖置顶接口。"""
         return []
 
     def set_memory_priority(self, index: int, priority: int, *, thread_id="", scope="project"):
+        """返回空记忆列表，覆盖优先级接口。"""
         return []
 
     def store_upload(self, filename: str, data: bytes, *, thread_id="", max_bytes=0):
+        """返回符合约定的上传结果，记录文件名与字节数。"""
         return {
             "path": f"/tmp/ws/.agent/uploads/{filename}",
             "relative_path": f".agent/uploads/{filename}",
@@ -113,11 +139,13 @@ class FakeRuntime:
         }
 
     async def aclose(self) -> None:
+        """标记运行时已关闭，供生命周期断言。"""
         self.closed = True
 
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
+    """Web GUI 测试用的最小配置。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -129,9 +157,11 @@ def settings(tmp_path) -> Settings:
 
 @pytest.fixture
 def runtime(monkeypatch) -> SimpleNamespace:
+    """把 AgentRuntime 替换成工厂，记录最近一次构造参数与所有实例。"""
     state = SimpleNamespace(kwargs=None, instances=[])
 
     def factory(*args, **kwargs):
+        """记录构造参数与实例，并用假运行时替换真实 AgentRuntime。"""
         instance = FakeRuntime(*args, **kwargs)
         state.kwargs = kwargs
         state.instances.append(instance)
@@ -144,9 +174,11 @@ def runtime(monkeypatch) -> SimpleNamespace:
 def test_project_endpoint_resolves_workspace_and_reports_desktop_mode(
     settings, runtime, monkeypatch
 ) -> None:
+    """`/api/project` 探测工作区并回报桌面模式；capabilities 也带该标记。"""
     seen: list[str] = []
 
     def fake_probe(target: str) -> dict:
+        """记录探测目标并返回固定项目信息，验证路由传参。"""
         seen.append(target)
         return {
             "workspace": target,
@@ -184,6 +216,7 @@ def test_project_endpoint_resolves_workspace_and_reports_desktop_mode(
 
 
 def test_session_binds_workspace_and_access_mode(settings, runtime) -> None:
+    """创建会话把 workspace/access_mode 绑定到 thread，运行时按此构造。"""
     client = TestClient(web.create_app(settings))
     created = client.post(
         "/api/sessions",
@@ -205,6 +238,7 @@ def test_session_binds_workspace_and_access_mode(settings, runtime) -> None:
 
 
 def test_session_config_survives_app_restart(settings, runtime) -> None:
+    """会话配置持久化到审计目录，重启后仍能恢复。"""
     created = TestClient(web.create_app(settings)).post(
         "/api/sessions",
         json={"workspace": "/tmp/ws", "access_mode": "read_only"},
@@ -219,6 +253,7 @@ def test_session_config_survives_app_restart(settings, runtime) -> None:
 
 
 def test_legacy_session_uses_audit_workspace(settings, runtime) -> None:
+    """旧会话没有配置记录时，从审计记录的 workspace 回填。"""
     from ubismart.audit import AuditLogger, AuditRecord
 
     AuditLogger(settings.resolved_audit_dir).write(
@@ -242,6 +277,7 @@ def test_legacy_session_uses_audit_workspace(settings, runtime) -> None:
 def test_created_session_is_visible_before_its_first_run(
     settings, runtime
 ) -> None:
+    """新建会话在首次运行前就出现在会话列表里。"""
     client = TestClient(web.create_app(settings))
     created = client.post(
         "/api/sessions",
@@ -252,6 +288,7 @@ def test_created_session_is_visible_before_its_first_run(
 
 
 def test_unknown_provider_is_rejected(settings, runtime) -> None:
+    """指定不存在的 provider 时创建会话失败，返回 422。"""
     client = TestClient(web.create_app(settings))
     response = client.post(
         "/api/sessions",
@@ -267,6 +304,7 @@ def test_unknown_provider_is_rejected(settings, runtime) -> None:
 def test_persisted_write_mode_cannot_bypass_readonly_server(
     settings, runtime
 ) -> None:
+    """即使会话持久化为写模式，只读服务实例仍强制降为 read_only。"""
     writer = TestClient(web.create_app(settings, allow_write=True))
     created = writer.post(
         "/api/sessions",
@@ -284,6 +322,7 @@ def test_persisted_write_mode_cannot_bypass_readonly_server(
 
 
 def test_write_mode_requires_server_write_flag(settings, runtime) -> None:
+    """服务未开写开关时会话只能只读，写模式请求返回 403。"""
     client = TestClient(web.create_app(settings))
     denied = client.post(
         "/api/sessions",
@@ -301,6 +340,7 @@ def test_write_mode_requires_server_write_flag(settings, runtime) -> None:
 
 
 def test_model_switch_is_idle_only_and_reaches_runtime(settings, runtime) -> None:
+    """切换模型后，下一次运行把 provider/model 覆盖传给运行时。"""
     client = TestClient(web.create_app(settings))
     created = client.post(
         "/api/sessions",
@@ -319,6 +359,7 @@ def test_model_switch_is_idle_only_and_reaches_runtime(settings, runtime) -> Non
 
 
 def test_pending_approvals_and_snapshots(settings, runtime) -> None:
+    """审批读取、快照列表/diff/回滚、checkpoint 与 fork 等接口的接线。"""
     client = TestClient(web.create_app(settings))
     created = client.post(
         "/api/sessions",
@@ -349,6 +390,7 @@ def test_pending_approvals_and_snapshots(settings, runtime) -> None:
 
 
 def test_compact_creates_a_new_session(settings, runtime) -> None:
+    """压缩生成新 thread，并为其绑定相同的 workspace 配置。"""
     client = TestClient(web.create_app(settings))
     created = client.post(
         "/api/sessions",
@@ -369,6 +411,7 @@ def test_compact_creates_a_new_session(settings, runtime) -> None:
 
 
 def test_upload_goes_to_agent_uploads(settings, runtime) -> None:
+    """上传落在 `.agent/uploads` 下，返回相对路径与字节数。"""
     client = TestClient(web.create_app(settings))
     created = client.post(
         "/api/sessions",
@@ -389,6 +432,7 @@ def test_upload_goes_to_agent_uploads(settings, runtime) -> None:
 def test_upload_file_limit_reports_stable_code_and_details(
     settings, runtime
 ) -> None:
+    """单文件超限返回 413，并带稳定的错误码与请求 id。"""
     settings = settings.model_copy(update={"web_max_upload_bytes": 4})
     client = TestClient(web.create_app(settings))
     thread = client.post(
@@ -410,6 +454,7 @@ def test_upload_file_limit_reports_stable_code_and_details(
 
 
 def test_upload_file_count_limit(settings, runtime) -> None:
+    """单次上传文件数超限返回 413，错误码为 too_many_files。"""
     settings = settings.model_copy(update={"web_max_upload_files": 1})
     client = TestClient(web.create_app(settings))
     thread = client.post(
@@ -432,6 +477,7 @@ def test_upload_file_count_limit(settings, runtime) -> None:
 def test_session_upload_is_idempotent_with_control_db(
     settings, runtime, tmp_path
 ) -> None:
+    """同一 Idempotency-Key 重放上传返回首次结果，不同 key 则重新处理。"""
     settings = settings.model_copy(
         update={
             "control_db_url": (
@@ -475,22 +521,29 @@ def test_session_upload_is_idempotent_with_control_db(
 def test_health_uses_the_same_secret_store_as_runtime(
     settings, monkeypatch
 ) -> None:
+    """健康检查与运行时共用同一密钥存储，密钥只从 store 读取。"""
     class FakeStore:
+        """内存密钥存储桩，按 service 区分命名空间。"""
         data = {("coding-agent", "deepseek"): "sk-from-store"}
 
         def __init__(self, service: str = "coding-agent") -> None:
+            """记录服务名，作为密钥命名空间。"""
             self.service = service
 
         def get(self, name: str) -> str:
+            """按服务名与键读取密钥，缺失时返回空串。"""
             return self.data.get((self.service, name), "")
 
         def has(self, name: str) -> bool:
+            """判断指定键是否存在。"""
             return bool(self.get(name))
 
         def set(self, name: str, value: str) -> None:
+            """按服务名与键写入密钥。"""
             self.data[(self.service, name)] = value
 
         def delete(self, name: str) -> None:
+            """按服务名与键删除密钥。"""
             self.data.pop((self.service, name), None)
 
     monkeypatch.setattr(web_services, "SecretStore", FakeStore)
@@ -502,6 +555,7 @@ def test_health_uses_the_same_secret_store_as_runtime(
 
 
 def test_health_reports_broken_provider_config(settings) -> None:
+    """provider 配置非法时健康检查仍返回 200，但标记不可达并带错误。"""
     settings = settings.model_copy(
         update={"llm_providers": "{not-json"}
     )
@@ -513,22 +567,29 @@ def test_health_reports_broken_provider_config(settings) -> None:
 
 
 def test_provider_connection_probe(settings, runtime, monkeypatch) -> None:
+    """连接探测走解析后的固定 IP + SNI/Host，且不读环境代理。"""
     seen: dict[str, str] = {}
 
     class FakeResponse:
+        """仅提供 200 状态码的 HTTP 响应桩。"""
         status_code = 200
 
     class FakeClient:
+        """httpx.AsyncClient 桩，记录 trust_env 与探测请求参数。"""
         def __init__(self, *args, **kwargs) -> None:
+            """记录 trust_env 配置，验证探测禁用环境代理。"""
             seen["trust_env"] = kwargs.get("trust_env")
 
         async def __aenter__(self):
+            """进入异步上下文时返回自身。"""
             return self
 
         async def __aexit__(self, *args):
+            """退出异步上下文，不抑制异常。"""
             return False
 
         async def get(self, url, headers=None, extensions=None):
+            """记录 URL、Host、SNI 与鉴权头，并返回成功响应。"""
             seen["url"] = url
             seen["auth"] = (headers or {}).get("Authorization", "")
             seen["host"] = (headers or {}).get("Host", "")
@@ -558,6 +619,7 @@ def test_provider_connection_probe(settings, runtime, monkeypatch) -> None:
 
 
 def test_provider_connection_probe_requires_key(settings, runtime) -> None:
+    """没有可用密钥时探测被拒绝，返回 422。"""
     settings = settings.model_copy(update={"deepseek_api_key": ""})
     client = TestClient(web.create_app(settings))
     response = client.post(
@@ -567,22 +629,29 @@ def test_provider_connection_probe_requires_key(settings, runtime) -> None:
 
 
 def test_multi_user_keys_are_stored_per_user(settings, runtime, monkeypatch) -> None:
+    """多用户模式下密钥按 namespace 隔离，用户之间互不可见。"""
     class FakeStore:
+        """按用户命名空间存密钥的内存存储桩。"""
         data: dict[tuple[str, str], str] = {}
 
         def __init__(self, service: str = "coding-agent") -> None:
+            """记录服务名，作为密钥命名空间。"""
             self.service = service
 
         def get(self, name: str) -> str:
+            """按服务名与键读取密钥，缺失时返回空串。"""
             return self.data.get((self.service, name), "")
 
         def set(self, name: str, value: str) -> None:
+            """按服务名与键写入密钥。"""
             self.data[(self.service, name)] = value
 
         def delete(self, name: str) -> None:
+            """按服务名与键删除密钥。"""
             self.data.pop((self.service, name), None)
 
         def has(self, name: str) -> bool:
+            """判断指定键是否存在。"""
             return bool(self.get(name))
 
     FakeStore.data = {}
@@ -616,6 +685,7 @@ def test_multi_user_keys_are_stored_per_user(settings, runtime, monkeypatch) -> 
 
 
 def test_upload_total_quota(settings, runtime) -> None:
+    """会话累计配额耗尽后，同工作区的新会话也不能绕过。"""
     settings = settings.model_copy(
         update={"web_max_upload_total_bytes": 6}
     )
@@ -650,6 +720,7 @@ def test_upload_total_quota(settings, runtime) -> None:
 
 
 def test_memory_endpoints(settings, runtime) -> None:
+    """记忆读取与 remember 写入的接口契约。"""
     client = TestClient(web.create_app(settings))
     assert client.get("/api/memory").json()["facts"] == ["项目使用 pytest"]
     added = client.post(

@@ -66,6 +66,12 @@ class AuditMixin:
         finished: ToolCallFinished,
         thread_id: str,
     ) -> None:
+        """把一次工具调用落成审计记录。
+
+        合并 `ToolCallStarted`（参数与等级）与 `ToolCallFinished`（结果/耗时）；
+        参数经 `sanitize_args` 脱敏。`skipped`/`interrupted` 记 `ok=None`，避免
+        “未执行/结果未知”污染成功率统计。
+        """
         if finished.decision == DENIED:
             decision = audit_models.DECISION_DENIED
         elif finished.decision == APPROVED:
@@ -143,6 +149,7 @@ class AuditMixin:
             )
 
     def _audit_file_change(self, changed: FileChanged, thread_id: str) -> None:
+        """记录一次文件改动（路径、动作、增删行、快照 id），供回滚与对账。"""
         self._audit(
             AuditRecord(
                 ts=now_iso(),

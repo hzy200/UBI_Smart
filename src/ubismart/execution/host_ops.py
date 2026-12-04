@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+# 唯一合法的宿主执行来源标记；模型可控路径不得伪造该值。
 HOST_ORIGIN = "host"
 
 # kind -> 允许的命令前缀。前缀是第二道校验：光声明 kind 不能执行任意命令。
@@ -64,6 +65,7 @@ class HostExecutionDenied(PermissionError):
 
 
 def check_host_origin(origin: str) -> None:
+    """校验调用来源必须是宿主自身；其他来源一律拒绝（fail-closed）。"""
     if origin != HOST_ORIGIN:
         raise HostExecutionDenied(
             f"拒绝宿主执行：origin={origin!r}，只允许 {HOST_ORIGIN!r}"
@@ -95,7 +97,12 @@ def host_run(
     kind: str,
     cwd: str,
 ) -> Any:
-    """执行一条宿主侧内部命令；未知 origin/kind 或命令不匹配一律拒绝。"""
+    """执行一条宿主侧内部命令；未知 origin/kind 或命令不匹配一律拒绝。
+
+    这是宿主内部 git/合并/worktree 操作绕过命令分级的唯一出口，因此做
+    三重校验：来源必须是宿主、kind 必须在白名单、命令前缀必须与 kind
+    匹配。任一不满足都抛 `HostExecutionDenied`，绝不回退到普通 sandbox.run。
+    """
     check_host_origin(origin)
     prefixes = HOST_KINDS.get(kind)
     if prefixes is None:

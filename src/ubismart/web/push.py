@@ -18,7 +18,15 @@ _TASKS: set[asyncio.Task] = set()
 
 
 class PushService:
+    """Web Push 发送器：VAPID 签名 + payload 加密，按用户订阅群发。
+
+    属于可选能力：`pywebpush` 未安装、未配置密钥或没有 control store 时
+    `enabled=False`，前端自动退回站内通知，不影响主流程。私钥只在服务端，
+    `config()` 只暴露公钥。
+    """
+
     def __init__(self, settings: Any, store: Any | None) -> None:
+        """保存推送设置与订阅存储，延迟加载推送模块。"""
         self.settings = settings
         self.store = store
         self._module: Any = None
@@ -26,24 +34,28 @@ class PushService:
 
     @property
     def public_key(self) -> str:
+        """VAPID 公钥；可公开给前端用于订阅。"""
         return str(
             getattr(self.settings, "webpush_public_key", "") or ""
         ).strip()
 
     @property
     def private_key(self) -> str:
+        """VAPID 私钥；仅服务端使用，绝不返回给前端。"""
         return str(
             getattr(self.settings, "webpush_private_key", "") or ""
         ).strip()
 
     @property
     def subject(self) -> str:
+        """VAPID `sub` 声明（联系方式，通常 mailto:）。"""
         return str(
             getattr(self.settings, "webpush_subject", "")
             or "mailto:admin@localhost"
         ).strip()
 
     def _load_module(self) -> Any:
+        """惰性导入 `pywebpush`；结果缓存（含“不可用”），避免重复尝试。"""
         if not self._checked:
             self._checked = True
             try:
@@ -56,6 +68,7 @@ class PushService:
 
     @property
     def enabled(self) -> bool:
+        """三项前置（store/密钥/可选依赖）齐备才启用。"""
         return bool(
             self.store is not None
             and self.public_key
@@ -64,6 +77,7 @@ class PushService:
         )
 
     def config(self) -> dict[str, Any]:
+        """返回给前端的配置；未启用时公钥置空，避免误订阅。"""
         return {
             "enabled": self.enabled,
             "public_key": self.public_key if self.enabled else "",

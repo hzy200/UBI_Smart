@@ -17,6 +17,7 @@ class _Fs:
     def __init__(
         self, files: dict[str, str], *, discover_error: bool = False
     ) -> None:
+        """保存文件表、发现错误开关与调用记录。"""
         self.files = files
         self.discover_error = discover_error
         self.calls: list[tuple] = []
@@ -29,6 +30,7 @@ class _Fs:
         exclude_dirs=(),
         limit: int = 200,
     ) -> list[str]:
+        """按文件名匹配并排序返回；discover_error 时抛错以测回退。"""
         self.calls.append(("find_files", tuple(names), max_depth))
         if self.discover_error:
             raise SandboxFsError("find 不可用")
@@ -40,6 +42,7 @@ class _Fs:
         return sorted(found)[:limit]
 
     def stat(self, path: str) -> FileStat:
+        """返回基于文件表的存在性/大小/路径信息。"""
         return FileStat(
             exists=path in self.files,
             is_file=True,
@@ -48,12 +51,14 @@ class _Fs:
         )
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """读取文件内容；不存在时抛 SandboxFsError。"""
         if path not in self.files:
             raise SandboxFsError("not found")
         return self.files[path]
 
 
 def _patch(monkeypatch, fs: _Fs) -> _Fs:
+    """把 instructions 模块的 SandboxFs 换成给定假 fs 并返回它。"""
     monkeypatch.setattr(
         instructions, "SandboxFs", lambda _sandbox, _root: fs
     )
@@ -61,6 +66,7 @@ def _patch(monkeypatch, fs: _Fs) -> _Fs:
 
 
 def test_discover_orders_shallow_before_deep(monkeypatch) -> None:
+    """发现顺序按路径深度由浅到深，且使用默认 MAX_DEPTH。"""
     fs = _patch(
         monkeypatch,
         _Fs(
@@ -77,6 +83,7 @@ def test_discover_orders_shallow_before_deep(monkeypatch) -> None:
 
 
 def test_discover_ignores_unrelated_files(monkeypatch) -> None:
+    """非指令文件（README/docs）不被当作指令。"""
     _patch(monkeypatch, _Fs({"README.md": "", "docs/guide.md": ""}))
     assert instructions.discover_instruction_paths(object(), "/work") == []
 
@@ -92,6 +99,7 @@ def test_discover_falls_back_to_root_when_scan_fails(monkeypatch) -> None:
 
 
 def test_untrusted_repo_instructions_are_not_loaded(monkeypatch) -> None:
+    """不可信仓库不加载指令，连发现都不执行。"""
     fs = _patch(monkeypatch, _Fs({"AGENTS.md": "根规则"}))
 
     text = instructions.load_project_instructions(
@@ -103,6 +111,7 @@ def test_untrusted_repo_instructions_are_not_loaded(monkeypatch) -> None:
 
 
 def test_load_merges_files_with_headers(monkeypatch) -> None:
+    """合并多份指令并加路径标题，子目录指令排在后面。"""
     _patch(
         monkeypatch,
         _Fs({"CLAUDE.md": "根目录规则", "src/AGENTS.md": "子目录规则"}),
@@ -115,11 +124,13 @@ def test_load_merges_files_with_headers(monkeypatch) -> None:
 
 
 def test_no_instruction_files_returns_empty(monkeypatch) -> None:
+    """没有任何指令文件时返回空串。"""
     _patch(monkeypatch, _Fs({}))
     assert instructions.load_project_instructions(object(), "/work") == ""
 
 
 def test_filtered_instructions_keep_root_and_ancestors(monkeypatch) -> None:
+    """给定目标文件时保留根与祖先目录指令，过滤无关目录。"""
     _patch(
         monkeypatch,
         _Fs(
@@ -143,6 +154,7 @@ def test_filtered_instructions_keep_root_and_ancestors(monkeypatch) -> None:
 
 
 def test_filtered_instructions_without_paths_keep_root_only(monkeypatch) -> None:
+    """paths 为空时只保留根指令。"""
     _patch(
         monkeypatch,
         _Fs({"AGENTS.md": "根规则", "src/AGENTS.md": "src规则"}),

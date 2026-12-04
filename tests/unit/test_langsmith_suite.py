@@ -18,12 +18,14 @@ import langsmith_suite as suite  # noqa: E402
 
 
 def test_case_count_exceeds_hundred() -> None:
+    """全量 case 数过百且 ID 唯一，否则这把“全量尺子”的样本量不够。"""
     cases = suite._case_ids("all")
     assert len(cases) > 100, f"全量用例只有 {len(cases)} 个"
     assert len(set(cases)) == len(cases), "case id 有重复"
 
 
 def test_every_kind_is_represented() -> None:
+    """机制、agent、capability、hard 各类都必须有足够样本，避免某类被悄悄清空。"""
     assert suite.MECHANISMS
     assert suite.AGENT_CASES
     assert len(suite.CAPABILITY_IDS) >= 100
@@ -40,6 +42,7 @@ def test_hard_suite_is_separate_from_the_full_dataset() -> None:
 
 
 def test_real_suite_is_separate_from_the_full_dataset() -> None:
+    """real 套件有独立 ID 集，不能混入 `--kinds all` 的高成本全量。"""
     real_ids = suite._case_ids("real")
     assert len(real_ids) >= 5
     assert real_ids == list(suite.REAL_IDS)
@@ -49,6 +52,7 @@ def test_real_suite_is_separate_from_the_full_dataset() -> None:
 
 
 def test_real_advanced_suite_is_separate() -> None:
+    """real_advanced（隐藏需求/多回归）同样是独立套件，且 ID 都能映射到任务。"""
     ids = suite._case_ids("real_advanced")
     assert len(ids) >= 6
     assert ids == list(suite.REAL_ADVANCED_IDS)
@@ -58,6 +62,7 @@ def test_real_advanced_suite_is_separate() -> None:
 
 
 def test_blind_suite_is_separate() -> None:
+    """blind 套件（只见症状、靠隐藏测试判定）独立且 ID 可解析到任务。"""
     ids = suite._case_ids("blind")
     assert len(ids) >= 5
     assert ids == list(suite.BLIND_IDS)
@@ -67,6 +72,7 @@ def test_blind_suite_is_separate() -> None:
 
 
 def test_agent_cases_point_to_existing_tasks() -> None:
+    """每条 agent case 引用的 task_id 都必须真实存在，且 kind 标为 agent。"""
     tasks = suite._tasks_by_id()
     for case_id, spec in suite.AGENT_CASES.items():
         assert spec["task_id"] in tasks, f"{case_id} 指向不存在的任务"
@@ -74,6 +80,7 @@ def test_agent_cases_point_to_existing_tasks() -> None:
 
 
 def test_capability_checks_point_to_existing_tasks() -> None:
+    """capability 检查必须指向真实任务并声明期望 workflow，否则无法判机制。"""
     tasks = suite._tasks_by_id()
     for case_id, spec in suite.CAPABILITY_CHECKS.items():
         assert case_id in tasks, f"{case_id} 不是 capability 任务"
@@ -86,6 +93,7 @@ def test_capability_case_fails_when_workflow_does_not_match(monkeypatch) -> None
     from harness import TaskResult
 
     async def fake_run_task(*args, **kwargs):
+        """返回 workflow 不符的任务结果。"""
         return TaskResult(
             task_id="long/parallel_modules",
             category="cross_file",
@@ -107,9 +115,11 @@ def test_capability_case_fails_when_workflow_does_not_match(monkeypatch) -> None
 
 
 def test_capability_case_passes_when_checks_hold(monkeypatch) -> None:
+    """workflow 与 worker 数都符合预期时，capability case 才整体通过。"""
     from harness import TaskResult
 
     async def fake_run_task(*args, **kwargs):
+        """返回符合 workflow 与 worker 期望的结果。"""
         return TaskResult(
             task_id="long/parallel_modules",
             category="cross_file",
@@ -131,6 +141,7 @@ def test_capability_case_passes_when_checks_hold(monkeypatch) -> None:
 
 
 def test_subagent_case_disables_orchestration_and_requires_delegation() -> None:
+    """子智能体用例关闭编排、开启 explore 并强制委派，才能单独验证委派能力。"""
     spec = suite.AGENT_CASES["agent/subagent_explore"]
     assert spec["settings"]["orchestrator_enabled"] is False
     assert spec["settings"]["explore_enabled"] is True
@@ -147,6 +158,7 @@ def test_agent_case_applies_prompt_prefix(monkeypatch) -> None:
     seen: dict[str, str] = {}
 
     async def fake_run_task(task, *args, **kwargs):
+        """记录收到的 prompt 并返回通过结果。"""
         seen["prompt"] = task.prompt
         return TaskResult(
             task_id=task.id,
@@ -176,7 +188,9 @@ def test_agent_case_applies_prompt_prefix(monkeypatch) -> None:
 
 
 def test_mechanism_checks_combine_workflow_and_worker_assertions() -> None:
+    """机制判定把 workflow、worker 数与合并数分开核对，任一不符都应不通过。"""
     class _Result:
+        """提供机制判定所需的 workflow/worker 字段。"""
         workflow = "direct"
         workers = 1
         worker_merged = 0

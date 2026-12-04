@@ -1,3 +1,11 @@
+"""主图的节点集合与对外导出。
+
+每个节点都是 `(state, config) -> dict` 形式的纯函数（部分为 async），
+只读取图状态、返回状态增量，不直接发事件、不写审计（事件与审计由 runtime
+负责，唯一例外是 scheduler 的 custom stream）。这里集中 re-export，让
+`build.py` 只依赖一个稳定的导入面，节点文件的具体布局可以独立演进。
+"""
+
 from ubismart.graph.nodes.act import make_act_node
 from ubismart.graph.nodes.advance import advance
 from ubismart.graph.nodes.approve import make_approval_gate_node, tool_level

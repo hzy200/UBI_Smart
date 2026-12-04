@@ -34,12 +34,14 @@ def _sandbox_with_run(monkeypatch, stdout: str = "", exit_code: int = 0):
         timeout: int | None = None,
         capture_limit: int | None = None,
     ):
+        """记录命令与 cwd 的假 run，不启动真实 wsl.exe。"""
         calls.append((command, cwd))
         return ExecResult(
             command=command, exit_code=exit_code, stdout=stdout, stderr="", duration_ms=1
         )
 
     def fake_exec(script: str, **_kwargs):  # noqa: ANN003
+        """记录脚本的假 _exec，用于绕过 bwrap 的 $HOME 探测。"""
         calls.append((script, None))
         return ExecResult(
             command=script, exit_code=exit_code, stdout=stdout, stderr="", duration_ms=1
@@ -150,6 +152,7 @@ def test_pytest_probe_uses_an_isolated_interpreter(monkeypatch) -> None:
 
 
 def test_test_command_is_probed_once_per_workspace(monkeypatch) -> None:
+    """同一工作区只探测一次命令，换工作区必须重新探测。"""
     sandbox, calls = _sandbox_with_run(monkeypatch, stdout=_PYTEST_HINTS)
 
     assert detect_test_command(sandbox, "/ws/a") == "python3 -m pytest -q"

@@ -3,7 +3,8 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: './tests/e2e',
   timeout: 30_000,
-  expect: { timeout: 8_000 },
+  // Windows 冷启动（Chrome + 版本握手）可能超过 8s；放宽只影响等待，不放宽断言。
+  expect: { timeout: 15_000 },
   fullyParallel: false,
   reporter: 'list',
   use: {

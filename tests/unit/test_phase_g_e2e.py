@@ -11,6 +11,11 @@ SCRIPT = ROOT / "scripts" / "phase_g_e2e.py"
 
 
 def test_help() -> None:
+    """冒烟校验 Phase G 脚本入口：子进程跑 --help 应成功并列出关键参数。
+
+    只验证 CLI 契约（退出码与选项字符串），不真正启动 WSL，
+    因此可以在没有沙箱的 CI 上稳定运行。
+    """
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--help"],
         capture_output=True,

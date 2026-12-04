@@ -86,6 +86,7 @@ def aged_priority(base: int, waited_s: float) -> int:
 
 
 def task_priority(task: dict[str, Any]) -> int:
+    """任务优先级：显式 `priority` 夹到 [0,100]，否则取角色默认值。"""
     raw = task.get("priority")
     if raw is None:
         return ROLE_PRIORITY.get(str(task.get("role", "")), 10)
@@ -96,6 +97,7 @@ def task_priority(task: dict[str, Any]) -> int:
 
 
 def task_token_reserve(task: dict[str, Any]) -> int:
+    """派发前为任务预留的 token：优先显式 `max_tokens`，否则角色默认值。"""
     raw = task.get("max_tokens")
     if raw is not None:
         try:
@@ -108,6 +110,7 @@ def task_token_reserve(task: dict[str, Any]) -> int:
 
 
 def is_rate_limited(record: dict[str, Any]) -> bool:
+    """结果摘要/错误里是否出现限流特征（429、rate limit、quota 等）。"""
     text = (
         f"{record.get('summary', '')} {record.get('error', '')}"
     ).lower()
@@ -127,6 +130,7 @@ def is_retryable(record: Mapping[str, Any]) -> bool:
 
 
 def usage_tokens(record: dict[str, Any]) -> int:
+    """一条结果的输入+输出 token 总量（统一口径，供预算记账复用）。"""
     return int(record.get("input_tokens") or 0) + int(
         record.get("output_tokens") or 0
     )
@@ -188,6 +192,7 @@ class RateLimitState:
     """
 
     def __init__(self, *, max_limit: int, backoff_base: float) -> None:
+        """初始化并发上限、退避基数与冷却状态。"""
         self.max_limit = max(1, int(max_limit))
         self.current_limit = self.max_limit
         self.backoff_base = max(float(backoff_base), 0.01)
@@ -223,10 +228,12 @@ class RateLimitState:
         self.not_before = max(self.not_before, now + seconds)
 
     def can_launch(self, now: float | None = None) -> bool:
+        """当前是否已过冷却截止时间。"""
         now = time.monotonic() if now is None else now
         return now >= self.not_before
 
     def wait_remaining(self, now: float | None = None) -> float:
+        """返回距离可再次派发还需等待的秒数。"""
         now = time.monotonic() if now is None else now
         return max(0.0, self.not_before - now)
 
@@ -244,6 +251,7 @@ class RateLimitState:
         }
 
     def restore(self, data: Mapping[str, Any] | None) -> None:
+        """从 checkpoint 数据恢复并发上限、连续计数与冷却截止。"""
         if not isinstance(data, Mapping):
             return
         try:
@@ -271,6 +279,7 @@ class TokenBudget:
     def __init__(
         self, limit: int, results: Iterable[dict[str, Any]] = ()
     ) -> None:
+        """保存预算上限并按已有结果汇总已用 token。"""
         self.limit = max(0, int(limit or 0))
         self.spent = sum(usage_tokens(result) for result in results)
         self.reserved = 0
@@ -278,14 +287,17 @@ class TokenBudget:
 
     @property
     def enabled(self) -> bool:
+        """`limit>0` 才真正限额；否则视为不限制、只做统计。"""
         return self.limit > 0
 
     def can_reserve(self, amount: int) -> bool:
+        """已用 + 已预留 + 本笔预留是否仍在上限内；不限额时恒为真。"""
         if not self.enabled:
             return True
         return self.spent + self.reserved + max(0, int(amount)) <= self.limit
 
     def reserve(self, task_id: str, amount: int) -> bool:
+        """为任务预留 token；超额返回 False 且不改变状态。"""
         amount = max(0, int(amount))
         if not self.can_reserve(amount):
             return False
@@ -294,6 +306,7 @@ class TokenBudget:
         return True
 
     def release(self, task_id: str) -> int:
+        """释放某任务的全部预留，返回释放量（未预约为 0）。"""
         amount = self._reserved_by_task.pop(task_id, 0)
         self.reserved = max(0, self.reserved - amount)
         return amount

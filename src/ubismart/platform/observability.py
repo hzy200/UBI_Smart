@@ -24,6 +24,7 @@ from typing import Any
 
 from ubismart.platform.request_context import current_request_id
 
+# 进程内注册表；`_LOCK` 保护计数值的更新与导出，模块加载后键集合即固定。
 _LOCK = threading.Lock()
 _COUNTERS: dict[str, dict[tuple[tuple[str, str], ...], float]] = {}
 _GAUGES: dict[str, dict[tuple[tuple[str, str], ...], float]] = {}
@@ -99,6 +100,30 @@ _METRIC_SPEC: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
         "事件循环 lag 超过阈值的次数",
         "",
         (),
+    ),
+    "control_reconcile_total": (
+        "counter",
+        "控制面启动对账清理的遗留状态数量",
+        "",
+        ("kind",),
+    ),
+    "control_idempotency_running_active": (
+        "gauge",
+        "启动对账时仍处于 running 的幂等键数量（可能属于其他实例）",
+        "",
+        (),
+    ),
+    "skill_index_errors_total": (
+        "counter",
+        "技能索引/包校验失败次数",
+        "",
+        ("reason",),
+    ),
+    "skill_read_total": (
+        "counter",
+        "skill_read 调用次数",
+        "",
+        ("skill", "outcome"),
     ),
     "agent_invalid_step_ratio": (
         "gauge",
@@ -264,6 +289,7 @@ for _name, (_kind, _help, _unit, _labels) in _METRIC_SPEC.items():
 
 
 def _clean(value: Any) -> str:
+    """转义标签值，保证生成的 text exposition 不会被引号/换行破坏。"""
     text = str(value)
     return (
         text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
@@ -271,6 +297,10 @@ def _clean(value: Any) -> str:
 
 
 def _key(name: str, labels: dict[str, Any] | None) -> tuple[tuple[str, str], ...]:
+    """按指标声明的标签顺序构造稳定键；缺失标签填空串，多余标签忽略。
+
+    固定顺序 + 忽略未声明标签，可防止调用方无意引入高基数维度。
+    """
     spec = _LABELS.get(name)
     if not spec:
         return ()
@@ -288,6 +318,7 @@ def inc(name: str, labels: dict[str, Any] | None = None, value: float = 1) -> No
 
 
 def set_gauge(name: str, value: float, labels: dict[str, Any] | None = None) -> None:
+    """gauge 置为绝对值；未登记的 gauge 直接抛错（同 `inc` 的防拼写错误策略）。"""
     if name not in _GAUGES:
         raise KeyError(f"未登记的 gauge：{name}")
     with _LOCK:
@@ -310,7 +341,7 @@ def note_silent_failure(site: str) -> None:
     inc("agent_silent_failures_total", {"site": site})
 
 
-_LOOP_WATCHDOGS: dict[int, asyncio.Task] = {}
+_LOOP_WATCHDOGS: dict[int, asyncio.Task[Any]] = {}
 
 
 async def _watch_event_loop_lag(
@@ -319,6 +350,7 @@ async def _watch_event_loop_lag(
     interval_s: float,
     threshold_ms: float,
 ) -> None:
+    """常驻协程：按固定间隔测量实际 sleep 超出预期的时间，即事件循环 lag。"""
     interval = max(0.1, float(interval_s))
     while True:
         started = loop.time()
@@ -331,7 +363,7 @@ async def _watch_event_loop_lag(
 
 def ensure_event_loop_lag_watchdog(
     *, interval_s: float = 1.0, threshold_ms: float = 500.0
-) -> asyncio.Task | None:
+) -> asyncio.Task[Any] | None:
     """每个事件循环只启动一个 lag watchdog。
 
     这不是独立的监控线程：它在循环里 sleep，恢复后比较实际经过时间与
@@ -360,6 +392,7 @@ _TRACER: Any = None
 
 
 def _parse_otel_headers(raw: str) -> dict[str, str]:
+    """把 `k=v,k2=v2` 形式的 OTLP 头解析为字典。"""
     headers: dict[str, str] = {}
     for item in str(raw or "").split(","):
         name, sep, value = item.partition("=")
@@ -390,7 +423,7 @@ def configure_tracing(settings: Any, *, exporter: Any = None) -> Any:
         ) from exc
     if exporter is None:
         try:
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (  # type: ignore[import-not-found]
                 OTLPSpanExporter,
             )
         except ImportError as exc:  # pragma: no cover - 依赖缺失
@@ -420,6 +453,7 @@ def configure_tracing(settings: Any, *, exporter: Any = None) -> Any:
 
 
 def tracer() -> Any:
+    """返回 `configure_tracing` 初始化的 tracer；未配置时为 `None`。"""
     return _TRACER
 
 
@@ -427,6 +461,7 @@ class JsonFormatter(logging.Formatter):
     """稳定字段的 JSON 日志；不记录请求体、提示词或密钥。"""
 
     def format(self, record: logging.LogRecord) -> str:
+        """把日志记录序列化为稳定字段的 JSON 行。"""
         payload: dict[str, Any] = {
             "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
             "level": record.levelname,

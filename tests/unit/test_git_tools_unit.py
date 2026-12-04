@@ -17,6 +17,7 @@ from ubismart.tools.git import (
 
 
 class _Result:
+    """模拟命令执行结果的最小对象。"""
     def __init__(
         self,
         *,
@@ -25,6 +26,7 @@ class _Result:
         exit_code: int = 0,
         timed_out: bool = False,
     ) -> None:
+        """保存成功、stdout、退出码与超时标志。"""
         self.ok = ok
         self.stdout = stdout
         self.exit_code = exit_code
@@ -32,15 +34,19 @@ class _Result:
         self.duration_ms = 12
 
     def render(self, _limit: int) -> str:
+        """返回 stdout 或默认的 ok 文本。"""
         return self.stdout or "ok"
 
 
 class _Sandbox:
+    """记录命令并回放预置输出的假沙箱。"""
     def __init__(self) -> None:
+        """初始化调用记录与暂存区内容。"""
         self.calls: list[tuple[str, str]] = []
         self.staged = ""
 
     def run(self, command: str, cwd: str) -> _Result:
+        """记录命令，按命令返回预置输出。"""
         self.calls.append((command, cwd))
         if command == "git diff --cached --name-only":
             return _Result(stdout=self.staged)
@@ -48,6 +54,7 @@ class _Sandbox:
 
 
 def _tools() -> tuple[dict[str, Any], _Sandbox]:
+    """构建 git 工具集并返回其假沙箱。"""
     sandbox = _Sandbox()
     settings = Settings(
         _env_file=None,
@@ -60,11 +67,13 @@ def _tools() -> tuple[dict[str, Any], _Sandbox]:
 
 
 def _invoke(tool, **args) -> tuple[str, ShellArtifact]:
+    """调用工具并拆包出文本与 ShellArtifact。"""
     text, artifact = unpack(tool.invoke(args))
     return text, ShellArtifact.model_validate(artifact)
 
 
 def test_read_only_commands_and_cwd_escape() -> None:
+    """只读命令拼出预期参数；cwd 越界时拒绝而不执行。"""
     tools, sandbox = _tools()
     text, artifact = _invoke(tools[GIT_STATUS], reason="看状态")
     assert artifact.ok and "done" in text
@@ -85,6 +94,7 @@ def test_read_only_commands_and_cwd_escape() -> None:
 
 
 def test_invalid_diff_path_is_rejected() -> None:
+    """diff 的目标路径越界（绝对路径）时拒绝。"""
     tools, _ = _tools()
     text, artifact = _invoke(
         tools[GIT_DIFF], reason="越界", path="/etc/passwd"
@@ -93,6 +103,7 @@ def test_invalid_diff_path_is_rejected() -> None:
 
 
 def test_add_rejects_empty_escape_and_agent_state() -> None:
+    """git add 拒绝空路径、越界路径与 `.agent/`（含 `.` 展开）等状态目录。"""
     tools, _ = _tools()
     text, artifact = _invoke(tools[GIT_ADD], reason="空", paths=[])
     assert artifact.rejected and "paths 不能为空" in text
@@ -113,6 +124,7 @@ def test_add_rejects_empty_escape_and_agent_state() -> None:
 
 
 def test_commit_rejects_blank_and_staged_agent_state() -> None:
+    """提交信息为空或暂存区含 `.agent/` 时拒绝；正常信息按预期拼命令。"""
     tools, sandbox = _tools()
     text, artifact = _invoke(tools[GIT_COMMIT], reason="空", message="  ")
     assert artifact.rejected and "提交信息不能为空" in text
@@ -129,12 +141,15 @@ def test_commit_rejects_blank_and_staged_agent_state() -> None:
 
 
 def test_add_success_and_sandbox_failure_are_reported() -> None:
+    """成功时路径正确拼接；底层命令失败时把退出码与 stderr 回传给模型。"""
     tools, sandbox = _tools()
     _invoke(tools[GIT_ADD], reason="正常", paths=["src/a.py"])
     assert sandbox.calls[-1][0] == "git add -- /tmp/ws/src/a.py"
 
     class _Broken(_Sandbox):
+        """总是返回失败结果的假沙箱。"""
         def run(self, command: str, cwd: str) -> _Result:
+            """返回失败结果以模拟底层命令出错。"""
             return _Result(ok=False, stdout="fatal: not a repo", exit_code=128)
 
     settings = Settings(
@@ -153,10 +168,12 @@ class _Scripted(_Sandbox):
     """按命令返回固定输出，用来构造"输出里带秘密"的场景。"""
 
     def __init__(self, stdout: str) -> None:
+        """保存固定输出并初始化父类。"""
         super().__init__()
         self.output = stdout
 
     def run(self, command: str, cwd: str) -> _Result:
+        """按命令返回暂存区或固定输出。"""
         self.calls.append((command, cwd))
         if command == "git diff --cached --name-only":
             return _Result(stdout=self.staged)
@@ -164,6 +181,7 @@ class _Scripted(_Sandbox):
 
 
 def _scripted(output: str) -> tuple[dict[str, Any], _Scripted]:
+    """用固定输出的假沙箱构建 git 工具集。"""
     sandbox = _Scripted(output)
     settings = Settings(
         _env_file=None, wsl_workspace="/tmp/ws", max_output_chars=2000
@@ -229,6 +247,7 @@ def test_log_body_lines_are_not_mistaken_for_paths() -> None:
 
 
 def test_rename_of_a_protected_file_is_rejected() -> None:
+    """输出里出现受保护文件的改名记录时，整段输出被拒。"""
     tools, _ = _scripted("rename from .env\nrename to .env.bak\n")
     text, artifact = _invoke(tools[GIT_LOG], reason="看历史")
     assert artifact.rejected

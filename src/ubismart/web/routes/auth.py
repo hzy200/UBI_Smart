@@ -1,4 +1,21 @@
-"""企业账号登录、登出与当前用户信息。"""
+"""企业账号认证：登录/登出、会话管理、自助密码重置、OIDC 与 TOTP MFA。
+
+请求/响应与安全边界：
+
+- 登录成功下发两个 Cookie：`ca_session`（HttpOnly，真正的会话凭证）与
+  `ca_csrf`（非 HttpOnly，双提交 CSRF 令牌）；响应体另回 `csrf_token`。
+- 会话只存 token 的 sha256；`/api/auth/sessions` 只回时间与“当前会话”标记，
+  绝不回 token/哈希。
+- CSRF 与来源校验由 `UserDep` 的 `current_user` 对每个已认证请求强制；
+  登录、自助重置、发起 OIDC 等匿名入口各自限流（回调由一次性 state 兜底）。
+- 登录按来源 IP 与账号双重限流，并按账号做 10 次/15 分钟失败锁定，
+  防止换 IP 继续撞库。
+- 密码重置与 OIDC 失败统一返回固定结果/固定错误码，不区分“账号不存在/
+  无邮箱/发送失败”，避免账号枚举；不回显 IdP 原始错误描述。
+
+状态码约定：未启用后端 503；凭据错误/挑战失效 401；限流/锁定 429；
+自助重置令牌无效 400。错误体带稳定 `code` 便于前端分支。
+"""
 
 from __future__ import annotations
 
@@ -31,39 +48,59 @@ _LOGIN_LOCKOUT_WINDOW_S = 900
 
 
 class LoginRequest(BaseModel):
+    """账号密码登录请求体。"""
+
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=200)
 
 
 class MfaVerifyRequest(BaseModel):
+    """MFA 二次验证：`mfa_token` 来自登录响应的挑战，`code` 为动态码/恢复码。"""
+
     mfa_token: str = Field(min_length=1, max_length=200)
     code: str = Field(min_length=1, max_length=64)
 
 
 class MfaEnrollRequest(BaseModel):
+    """启用 MFA 前需重新核对密码；SSO 账号的 MFA 由 IdP 负责。"""
+
     password: str = Field(min_length=1, max_length=200)
 
 
 class MfaConfirmRequest(BaseModel):
+    """确认 MFA 绑定：`code` 为验证器当前的动态码。"""
+
     code: str = Field(min_length=1, max_length=64)
 
 
 class MfaDisableRequest(BaseModel):
+    """关闭 MFA 需同时提供密码与有效动态码/恢复码，防止会话被劫持后直接关闭。"""
+
     password: str = Field(min_length=1, max_length=200)
     code: str = Field(min_length=1, max_length=64)
 
 
 class PasswordResetRequest(BaseModel):
+    """自助密码重置请求：`identifier` 可为用户名或邮箱。"""
+
     identifier: str = Field(min_length=1, max_length=255)
 
 
 class PasswordResetConfirm(BaseModel):
+    """用一次性 token 设置新密码；成功后吊销该用户全部会话。"""
+
     token: str = Field(min_length=1, max_length=200)
     new_password: str = Field(min_length=8, max_length=200)
 
 
 @dataclass(frozen=True)
 class AuthRouteDeps:
+    """认证路由注入依赖；可选后端为 `None` 表示该能力未启用。
+
+    `rate_limit` 与 `login_rate_limit` 分别按账号/来源 IP 限流；`auth_events`
+    为登录安全事件后端（缺失时不阻断认证）。
+    """
+
     settings: Settings
     auth: AuthConfig
     accounts: Any | None
@@ -89,10 +126,16 @@ class AuthRouteDeps:
 
 
 def _today() -> str:
+    """返回 UTC 当日日期字符串（`YYYY-MM-DD`），用于用量查询。"""
     return datetime.now(UTC).date().isoformat()
 
 
 def _quota_payload(deps: AuthRouteDeps, user: AuthUser) -> dict[str, Any]:
+    """汇总当前用户额度与今日用量。
+
+    控制面缺失或查询异常时回退到全零结构，保证 `/api/me` 不因报表失败而报错；
+    返回的用量已附带展示货币字段。
+    """
     empty_quota = {
         "daily_tokens": 0,
         "daily_cost_cny": 0.0,
@@ -137,6 +180,12 @@ def _set_auth_cookies(
     deps: AuthRouteDeps,
     session: dict[str, str],
 ) -> None:
+    """下发会话与 CSRF Cookie。
+
+    `ca_session` 必须 HttpOnly，页面脚本读不到；`ca_csrf` 故意可读，供前端
+    回填 `X-CSRF-Token` 做双提交。Secure/SameSite 由部署形态（是否 HTTPS、
+    是否跨源）决定，见函数内注释。
+    """
     secure = bool(deps.settings.web_cookie_secure)
     # 跨源独立部署必须 Secure + SameSite=None；同源反代用 Lax 即可。
     samesite = "none" if secure else "lax"
@@ -190,10 +239,12 @@ def _oidc_role(claims: dict[str, Any], settings: Settings) -> str:
 
 
 def _client_ip(request: Request) -> str:
+    """取请求来源 IP 用于登录限流；无 client 信息时返回空串。"""
     return request.client.host if request.client else ""
 
 
 def _request_id(request: Request) -> str:
+    """取请求 ID：优先中间件写入的 `state`，其次透传的请求头。"""
     return str(
         getattr(request.state, "request_id", "")
         or request.headers.get("X-Request-ID", "")
@@ -201,12 +252,19 @@ def _request_id(request: Request) -> str:
 
 
 def _oidc_error(code: str) -> RedirectResponse:
+    """OIDC 失败统一 303 重定向到首页，只带固定错误码。
+
+    不回显 IdP 的原始 error_description，避免把内部细节带到前端。
+    """
     # 不回显 IdP 的原始 error_description，避免把内部细节带到前端。
     return RedirectResponse(url=f"/?auth_error={code}", status_code=303)
 
 
 def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
+    """把全部 `/api/auth/*` 与 `/api/me*` 路由挂到 app（安全边界见模块说明）。"""
+
     def _auth_event(kind: str, username: str, request: Request) -> None:
+        """写认证安全事件并计数；事件后端失败只记 warning，不阻断认证。"""
         inc("agent_auth_events_total", {"kind": kind})
         if deps.auth_events is None:
             return
@@ -221,6 +279,10 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
             _LOG.warning("认证事件写入失败", exc_info=True)
 
     def _mfa_challenge_payload(row: dict[str, Any]) -> dict | None:
+        """账号启用了 MFA 时创建一次性挑战并返回；否则返回 `None`。
+
+        MFA 已开启但后端缺失时 503，宁可拒绝登录也不静默跳过第二因子。
+        """
         if not deps.mfa_enabled:
             return None
         if deps.mfa_store is None or deps.mfa_challenges is None:
@@ -245,6 +307,12 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
 
     @app.post("/api/auth/login")
     async def login(payload: LoginRequest, request: Request, response: Response) -> dict:
+        """账号密码登录。
+
+        先做 IP 限流与账号级失败锁定；认证失败统一 401（不泄露账号是否存在）。
+        启用 MFA 时返回挑战而非直接建会话。成功时下发会话/CSRF Cookie 并回
+        `csrf_token`。
+        """
         if deps.accounts is None or deps.sessions is None:
             raise HTTPException(
                 status_code=503,
@@ -256,6 +324,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
         ip = request.client.host if request.client else ""
 
         def _event(kind: str, username: str) -> None:
+            """在当前请求上下文里记录登录安全事件。"""
             _auth_event(kind, username, request)
 
         try:
@@ -313,6 +382,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def logout(
         response: Response, request: Request, user: UserDep
     ) -> dict:
+        """注销当前会话：吊销服务端 token 并清除两个 Cookie。"""
         token = str(getattr(request.state, "session_token", "") or "")
         if deps.sessions is not None and token:
             deps.sessions.revoke(token)
@@ -334,6 +404,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
 
     @app.get("/api/auth/sessions")
     async def list_sessions(request: Request, user: UserDep) -> dict:
+        """列出当前用户的会话元数据；不含 token/哈希，仅时间与当前标记。"""
         if deps.sessions is None:
             raise HTTPException(status_code=503, detail="会话后端未启用")
         if not user.user_id:
@@ -349,6 +420,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def revoke_other_sessions(
         request: Request, user: UserDep
     ) -> dict:
+        """吊销当前用户除本会话外的全部会话（改密/丢失设备后的收口）。"""
         if deps.sessions is None:
             raise HTTPException(status_code=503, detail="会话后端未启用")
         if not user.user_id:
@@ -366,6 +438,11 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def request_password_reset(
         payload: PasswordResetRequest, request: Request
     ) -> dict:
+        """申请密码重置链接。
+
+        无论账号是否存在、是否有邮箱、邮件是否发送成功，都返回同一 `{"ok":
+        True}`，避免账号枚举。令牌只存 sha256，经邮件投递。
+        """
         deps.login_rate_limit(_client_ip(request))
         generic = {"ok": True}
         if deps.accounts is None or deps.password_resets is None:
@@ -400,6 +477,10 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def confirm_password_reset(
         payload: PasswordResetConfirm, request: Request
     ) -> dict:
+        """消费一次性重置令牌并设置新密码；无效/过期 400。
+
+        成功后吊销该用户全部会话，强制用新密码重新登录。
+        """
         if deps.password_resets is None:
             raise HTTPException(status_code=503, detail="密码重置未启用")
         user_id = await asyncio.to_thread(
@@ -424,6 +505,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
 
     @app.get("/api/auth/oidc/status")
     async def oidc_status() -> dict:
+        """报告 OIDC 是否可用；匿名可访问，仅回布尔值。"""
         return {
             "enabled": bool(
                 deps.oidc_enabled and deps.oidc_client is not None
@@ -435,6 +517,11 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
         request: Request,
         return_to: str = Query(default="/", max_length=512),
     ) -> dict:
+        """发起 OIDC 授权码 + PKCE 流程。
+
+        `return_to` 只接受站内绝对路径（以 `/` 开头且非 `//`），防止开放重定向。
+        state/nonce/verifier 一次性落库；IdP 不可用时 503。
+        """
         if (
             not deps.oidc_enabled
             or deps.oidc_client is None
@@ -493,6 +580,11 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
         state: str = Query(default=""),
         error: str = Query(default=""),
     ) -> Response:
+        """OIDC 回调：消费 state、换码、验签 ID token、建会话。
+
+        任何失败都重定向到首页并只带固定错误码；不泄露 IdP 原始错误。
+        成功后 303 跳回 `return_to`（同样经过站内路径校验）。
+        """
         if error:
             _auth_event("oidc_login_failed", "", request)
             return _oidc_error("oidc_denied")
@@ -569,6 +661,11 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def mfa_verify(
         payload: MfaVerifyRequest, request: Request, response: Response
     ) -> dict:
+        """完成 MFA 第二因子校验并建立会话。
+
+        挑战有尝试上限（超限 429 并删除）；6 位纯数字按 TOTP、其余按恢复码。
+        失败会计入账号锁定。
+        """
         if (
             deps.mfa_store is None
             or deps.mfa_challenges is None
@@ -616,6 +713,27 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
                     "message": "账号不可用",
                 },
             )
+        if deps.auth_events is not None:
+            try:
+                failures = await asyncio.to_thread(
+                    deps.auth_events.recent_failures,
+                    row["username"],
+                    window_s=_LOGIN_LOCKOUT_WINDOW_S,
+                )
+            except Exception:  # noqa: BLE001 - 审计后端异常不阻断登录
+                failures = 0
+            if failures >= _LOGIN_MAX_FAILURES:
+                _auth_event("login_locked", row["username"], request)
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "code": "auth.login_locked",
+                        "message": "登录失败次数过多，请稍后再试",
+                    },
+                    headers={
+                        "Retry-After": str(_LOGIN_LOCKOUT_WINDOW_S)
+                    },
+                )
         code = payload.code.strip()
         if len(code) == 6 and code.isdigit():
             ok = await asyncio.to_thread(
@@ -670,6 +788,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
 
     @app.get("/api/auth/mfa/status")
     async def mfa_status(user: UserDep) -> dict:
+        """返回当前用户 MFA 开关与剩余恢复码数量。"""
         if deps.mfa_store is None:
             return {"enabled": False, "recovery_codes": 0}
         return deps.mfa_store.status(user.user_id)
@@ -678,6 +797,10 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def mfa_enroll(
         payload: MfaEnrollRequest, request: Request, user: UserDep
     ) -> dict:
+        """生成 TOTP 密钥与 otpauth URI；需先核对密码。
+
+        密码错误 403（SSO 账号由 IdP 管理 MFA）；密钥仅本次返回，由客户端扫码。
+        """
         if (
             deps.mfa_store is None
             or deps.accounts is None
@@ -713,6 +836,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def mfa_confirm(
         payload: MfaConfirmRequest, user: UserDep
     ) -> dict:
+        """确认绑定的动态码并启用 MFA，返回一次性恢复码（只显示一次）。"""
         if deps.mfa_store is None or not user.user_id:
             raise HTTPException(
                 status_code=503,
@@ -742,6 +866,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
     async def mfa_disable(
         payload: MfaDisableRequest, user: UserDep
     ) -> dict:
+        """关闭 MFA：需密码 + 动态码/恢复码，缺一即 401/403。"""
         if (
             deps.mfa_store is None
             or deps.accounts is None
@@ -784,6 +909,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
 
     @app.get("/api/me")
     async def me(user: UserDep) -> dict:
+        """返回当前用户资料、额度与今日用量；资料缺失时用最小结构兜底。"""
         quota = _quota_payload(deps, user)
         profile = None
         if deps.accounts is not None and user.user_id:
@@ -811,6 +937,7 @@ def register_auth_routes(app: FastAPI, deps: AuthRouteDeps) -> None:
         from_day: str = Query(alias="from"),
         to_day: str = Query(alias="to"),
     ) -> dict:
+        """当前用户的用量报表；控制面缺失时回空表。"""
         if deps.control_store is None:
             return {"rows": [], "totals": {}}
         return deps.control_store.usage_report(

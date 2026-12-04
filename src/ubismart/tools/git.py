@@ -94,32 +94,50 @@ def _protected_paths(output: str, extra_globs: str) -> list[str]:
 
 
 class _GitInput(BaseModel):
+    """Git 工具公共参数：意图说明与可选仓库目录。"""
+
     reason: str = Field(description="这次 git 操作的意图，一句话说明")
     cwd: str | None = Field(default=None, description=CWD_DESCRIPTION)
 
 
 class GitStatusInput(_GitInput):
+    """git_status 参数（只读）。"""
+
     pass
 
 
 class GitDiffInput(_GitInput):
+    """git_diff 参数（只读）；可按路径过滤或查看暂存区。"""
+
     path: str | None = Field(default=None, description="只看某个文件或目录的改动")
     staged: bool = Field(default=False, description="是否查看已暂存（--cached）的改动")
 
 
 class GitLogInput(_GitInput):
+    """git_log 参数（只读）；limit 限制返回的提交条数。"""
+
     limit: int = Field(default=10, ge=1, le=100, description="显示多少条提交")
 
 
 class GitAddInput(_GitInput):
+    """git_add 参数；路径必须明确，拒绝空列表与 `.agent/`。"""
+
     paths: list[str] = Field(description="要暂存的文件或目录，工作区内路径")
 
 
 class GitCommitInput(_GitInput):
+    """git_commit 参数；提交信息不能为空。"""
+
     message: str = Field(description="提交信息，一句话说明这次改动做了什么")
 
 
 def build_git_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
+    """构造结构化 Git 工具（status/diff/log/add/commit）。
+
+    所有参数由宿主 `shlex.quote` 后拼成单条命令，模型无法注入第二条命令；
+    `cwd` 与路径参数都经 `ensure_inside` 限定在工作区内。输出回灌前做路径级
+    秘密文件检查与内容级脱敏；`.agent/` 禁止被暂存/提交。
+    """
     workspace = resolve_workspace(settings, sandbox)
     agent_state = posixpath.join(workspace, AGENT_STATE_DIRNAME)
 
@@ -136,6 +154,7 @@ def build_git_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         return is_within(path, agent_state) or is_within(agent_state, path)
 
     def _reject(message: str, level: CommandLevel) -> str:
+        """被策略/路径/秘密检查拒绝：命令不执行，产物标 `rejected`。"""
         return pack(
             message,
             ShellArtifact(
@@ -148,6 +167,7 @@ def build_git_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         )
 
     def _invoke(args: list[str], reason: str, cwd: str | None) -> str:
+        """校验工作目录、拼接并执行 git，随后做秘密文件检查与脱敏。"""
         level = _SUBCOMMAND_LEVELS.get(args[0], CommandLevel.MUTATE)
         try:
             workdir = ensure_inside(cwd, workspace) if cwd else workspace
@@ -189,11 +209,13 @@ def build_git_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         return pack(text, artifact)
 
     def _status(reason: str, cwd: str | None = None) -> str:
+        """只读：当前分支与改动概况。"""
         return _invoke(["status", "--short", "--branch"], reason, cwd)
 
     def _diff(
         reason: str, path: str | None = None, staged: bool = False, cwd: str | None = None
     ) -> str:
+        """只读：查看工作区/暂存区改动；显式指定受保护路径时直接拒绝。"""
         args = ["diff"]
         if staged:
             args.append("--cached")
@@ -210,11 +232,13 @@ def build_git_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         return _invoke(args, reason, cwd)
 
     def _log(reason: str, limit: int = 10, cwd: str | None = None) -> str:
+        """只读：最近提交历史（单行 + 装饰）。"""
         return _invoke(
             ["log", f"--max-count={int(limit)}", "--oneline", "--decorate"], reason, cwd
         )
 
     def _add(reason: str, paths: list[str], cwd: str | None = None) -> str:
+        """暂存指定路径；拒绝空列表与 `.agent/` 及其祖先目录。"""
         if not paths:
             return _reject("paths 不能为空：请明确要暂存哪些文件。", CommandLevel.LOW_WRITE)
         try:
@@ -246,6 +270,7 @@ def build_git_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         ]
 
     def _commit(reason: str, message: str, cwd: str | None = None) -> str:
+        """提交已暂存改动；提交前最后检查暂存区是否混入 `.agent/`。"""
         if not message.strip():
             return _reject("提交信息不能为空。", CommandLevel.MUTATE)
 

@@ -22,6 +22,10 @@ class LibraryMixin:
     """资料库方法集；只被 `AgentRuntime` 继承。"""
 
     def _library_store(self) -> LibraryStore:
+        """按当前设置为本次调用构造 `LibraryStore`（根目录/分块/检索参数）。
+
+        每次现建而不缓存，确保 root 与 embedder 跟随配置；资料库根在 WSL 侧。
+        """
         # 资料库根是 WSL 路径。host 工作区的 runtime 会把 _sandbox 换成
         # 走 A2L 的执行代理，用它访问 WSL 目录会被宿主策略拒绝；这里改用
         # 未包装的本地沙箱（A3 本身运行在 WSL）。
@@ -46,6 +50,8 @@ class LibraryMixin:
             rerank_boost=self.settings.library_rerank_boost,
             vector_backend=self.settings.library_vector_backend,
             vector_candidates=self.settings.library_vector_candidates,
+            min_score=self.settings.library_search_min_score,
+            min_relative=self.settings.library_search_min_relative,
         )
 
     def _audit_library(
@@ -57,6 +63,7 @@ class LibraryMixin:
         detail: str = "",
         added: int = 0,
     ) -> None:
+        """写一条资料库审计记录（动作、条目、结果、详情与新增字节数）。"""
         self._audit(
             AuditRecord(
                 ts=now_iso(),
@@ -71,6 +78,7 @@ class LibraryMixin:
         )
 
     def _audit_library_job(self, job: dict[str, Any]) -> None:
+        """把异步资料任务的状态落成审计；仅 `status == ready` 视为成功。"""
         action = str(job.get("action", "reindex"))
         item_id = str(job.get("item_id") or job.get("job_id") or "")
         status = str(job.get("status", ""))
@@ -95,6 +103,12 @@ class LibraryMixin:
         *,
         content_type: str = "",
     ) -> dict[str, Any]:
+        """把一份资料写入收件箱并排入解析/索引任务。
+
+        参数：`name` 原始文件名，`data` 内容字节，`content_type` MIME 类型。
+        返回 `{"item": ..., "job": ...}`；`duplicate` 表示内容已存在。
+        `LibraryError` 先记失败审计再原样抛出。
+        """
         try:
             started = self._library_store().start_ingest(
                 name, data, content_type=content_type
@@ -120,25 +134,30 @@ class LibraryMixin:
         return started
 
     def library_process_job(self, job_id: str) -> dict[str, Any]:
+        """处理指定资料任务，回写其结果与审计。"""
         job = self._library_store().process_job(job_id)
         self._audit_library_job(job)
         return job
 
     def library_fail_job(self, job_id: str, error: str) -> dict[str, Any]:
+        """把指定资料任务标记为失败，并记录错误原因与审计。"""
         job = self._library_store().fail_job(job_id, error)
         self._audit_library_job(job)
         return job
 
     def library_get_job(self, job_id: str) -> dict[str, Any]:
+        """读取资料任务；不存在时抛 `LibraryNotFound`。"""
         job = self._library_store().get_job(job_id)
         if job is None:
             raise LibraryNotFound("资料任务不存在")
         return job
 
     def library_list_jobs(self, *, limit: int = 50) -> dict[str, Any]:
+        """列出资料任务（按 `limit` 截断），返回 `{"jobs": [...]}`。"""
         return {"jobs": self._library_store().list_jobs(limit=limit)}
 
     def library_cancel_job(self, job_id: str) -> dict[str, Any]:
+        """取消指定资料任务并写审计。"""
         job = self._library_store().cancel_job(job_id)
         self._audit_library(
             "cancel",
@@ -149,6 +168,7 @@ class LibraryMixin:
         return job
 
     def library_start_reindex(self, item_id: str) -> dict[str, Any]:
+        """为单条资料排入重建索引任务并写审计。"""
         started = self._library_store().start_reindex(item_id)
         job = started.get("job") or {}
         self._audit_library(
@@ -160,6 +180,7 @@ class LibraryMixin:
         return started
 
     def library_start_reindex_all(self) -> dict[str, Any]:
+        """为全部资料排入重建索引任务并写审计。"""
         started = self._library_store().start_reindex_all()
         job = started.get("job") or {}
         self._audit_library(
@@ -171,6 +192,7 @@ class LibraryMixin:
         return started
 
     def library_reindex_all(self) -> dict[str, Any]:
+        """同步重建全部资料索引并记录任务审计。"""
         job = self._library_store().reindex_all()
         self._audit_library_job(job)
         return job
@@ -182,6 +204,7 @@ class LibraryMixin:
         *,
         content_type: str = "",
     ) -> dict[str, Any]:
+        """同步摄取一份资料并返回条目；失败先记审计再原样抛出。"""
         try:
             item = self._library_store().ingest(
                 name, data, content_type=content_type
@@ -210,6 +233,7 @@ class LibraryMixin:
         tag: str = "",
         q: str = "",
     ) -> dict[str, Any]:
+        """分页列出资料条目，并附带存储用量统计。"""
         store = self._library_store()
         page = store.list_page(
             limit=limit,
@@ -221,6 +245,7 @@ class LibraryMixin:
         return {**page, "usage": store.stats()}
 
     def library_get(self, item_id: str) -> dict[str, Any]:
+        """读取单条资料元数据；不存在时抛 `LibraryNotFound`。"""
         item = self._library_store().get(item_id)
         if item is None:
             raise LibraryNotFound("资料条目不存在")
@@ -229,6 +254,7 @@ class LibraryMixin:
     def library_detail(
         self, item_id: str, *, chunk_limit: int = 20
     ) -> dict[str, Any]:
+        """读取单条资料详情（含前 `chunk_limit` 个分块）。"""
         detail = self._library_store().get_detail(
             item_id, chunk_limit=chunk_limit
         )
@@ -239,6 +265,7 @@ class LibraryMixin:
     def library_set_tags(
         self, item_id: str, tags: list[str]
     ) -> dict[str, Any]:
+        """覆盖设置条目标签并写审计。"""
         item = self._library_store().set_tags(item_id, tags)
         self._audit_library(
             "tags",
@@ -251,6 +278,7 @@ class LibraryMixin:
     def library_delete(
         self, item_id: str, *, purge: bool = False
     ) -> dict[str, Any]:
+        """删除条目；`purge=True` 为物理清除，否则只做软删。"""
         item = self._library_store().delete(item_id, purge=purge)
         self._audit_library(
             "delete",
@@ -261,6 +289,7 @@ class LibraryMixin:
         return item
 
     def library_reindex(self, item_id: str) -> dict[str, Any]:
+        """同步重建单条资料索引并写审计。"""
         item = self._library_store().reindex(item_id)
         self._audit_library(
             "reindex",
@@ -279,6 +308,10 @@ class LibraryMixin:
         mode: str = "",
         tags: list[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """按 `query` 检索资料库，返回前 `top_k` 条命中。
+
+        `mode` 为空时用配置默认检索方式；`tags` 用于按标签过滤。
+        """
         return self._library_store().search(
             query, top_k=top_k, mode=mode, tags=tags
         )

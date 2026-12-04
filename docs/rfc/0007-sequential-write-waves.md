@@ -146,7 +146,7 @@ tests: tests/unit/test_orchestrator.py::test_same_stage_overlap_still_rejected
 
 验收锚点写入
 [`../acceptance/acceptance-criteria.yaml`](../acceptance/acceptance-criteria.yaml)
-的 `REQ-226` / `REQ-227`（当前 `status: planned`）。
+的 `REQ-226` / `REQ-227`（`status: implemented`，已补上 `tests:`）。
 
 ## 9. 替代方案与代价
 

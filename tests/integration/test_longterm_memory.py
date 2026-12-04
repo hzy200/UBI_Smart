@@ -19,6 +19,7 @@ pytestmark = pytest.mark.wsl
 
 @pytest.fixture
 def workdir(require_wsl: WslSandbox) -> str:
+    """在沙箱内建一个临时工作目录，用例结束后删除。"""
     root = f"{resolve_workspace(require_wsl.settings, require_wsl)}-mem-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {shlex.quote(root)}")
     yield root
@@ -27,21 +28,25 @@ def workdir(require_wsl: WslSandbox) -> str:
 
 @pytest.fixture
 def memory(require_wsl, workdir) -> LongTermMemory:
+    """把长期记忆挂到临时工作区上（走 SandboxFs，路径守卫同样生效）。"""
     return LongTermMemory(SandboxFs(require_wsl, workdir), workdir)
 
 
 def _raw(require_wsl, workdir) -> str:
+    """直接读取磁盘上的记忆文件原文，用于校验落盘格式。"""
     return require_wsl.run(f"cat -- {shlex.quote(workdir + '/.agent/memory.md')}").stdout
 
 
 # ---------------- 基本增删查 ----------------
 
 def test_starts_empty(memory) -> None:
+    """初始没有事实时，加载为空列表、渲染为空串。"""
     assert memory.load() == []
     assert memory.render() == ""
 
 
 def test_add_and_load(memory, require_wsl, workdir) -> None:
+    """新增的事实能被加载回来，并真正写进 .agent/memory.md。"""
     memory.add("这个仓库用 pytest 跑测试")
     assert memory.load() == ["这个仓库用 pytest 跑测试"]
     assert "pytest" in _raw(require_wsl, workdir)
@@ -61,12 +66,14 @@ def test_add_normalizes_to_single_line(memory) -> None:
 
 
 def test_add_rejects_empty(memory) -> None:
+    """空白、纯空格、纯换行等空事实被拒绝。"""
     for bad in ("", "   ", "\n\n"):
         with pytest.raises(MemoryError):
             memory.add(bad)
 
 
 def test_add_truncates_long_facts(memory) -> None:
+    """超长事实被截断到 300 字符以内。"""
     memory.add("x" * 1000)
     assert len(memory.load()[0]) <= 300
 
@@ -90,6 +97,7 @@ def test_facts_are_capped(memory, require_wsl, workdir) -> None:
 
 
 def test_remove_by_one_based_index(memory) -> None:
+    """删除按从 1 开始的序号定位，返回剩余列表。"""
     memory.add("第一条")
     memory.add("第二条")
     memory.add("第三条")
@@ -100,12 +108,14 @@ def test_remove_by_one_based_index(memory) -> None:
 
 @pytest.mark.parametrize("index", [0, -1, 5])
 def test_remove_out_of_range(memory, index: int) -> None:
+    """序号越界（0、负数、超出范围）时报错，不误删。"""
     memory.add("只有一条")
     with pytest.raises(MemoryError, match="序号超出范围"):
         memory.remove(index)
 
 
 def test_clear(memory) -> None:
+    """清空后加载与渲染都回到空状态。"""
     memory.add("a")
     memory.add("b")
     assert memory.clear() == []
@@ -134,6 +144,7 @@ def test_handwritten_file_is_parsed(memory, require_wsl, workdir) -> None:
 
 
 def test_rewrite_preserves_header(memory, require_wsl, workdir) -> None:
+    """重写记忆文件时保留文件头标题，便于人工识别。"""
     memory.add("第一条")
     raw = _raw(require_wsl, workdir)
     assert raw.startswith("# 项目记忆")
@@ -143,6 +154,7 @@ def test_rewrite_preserves_header(memory, require_wsl, workdir) -> None:
 # ---------------- 提示词渲染 ----------------
 
 def test_render_lists_facts(memory) -> None:
+    """渲染给提示词时每条事实以 `- ` 列表项呈现。"""
     memory.add("用 pytest")
     memory.add("别动 legacy/")
     rendered = memory.render()
@@ -151,4 +163,5 @@ def test_render_lists_facts(memory) -> None:
 
 
 def test_render_empty_when_no_facts(memory) -> None:
+    """没有事实时不渲染任何内容，避免注入空标题。"""
     assert memory.render() == ""

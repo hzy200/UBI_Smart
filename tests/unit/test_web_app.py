@@ -42,6 +42,7 @@ class FakeRuntime:
 
     def __init__(self, *, events=None, error: Exception | None = None,
                  history=None, workspace: str = "/mnt/d/proj") -> None:
+        """保存回放脚本、错误、历史与工作区，并初始化各类记录。"""
         self._events = events if events is not None else SCRIPT
         self._error = error
         self._history = history or []
@@ -54,6 +55,7 @@ class FakeRuntime:
         self.closed = False
 
     async def run(self, prompt: str, *, thread_id: str):
+        """按脚本回放事件；配置了错误时先抛出，供错误事件流用例。"""
         self.ran.append((prompt, thread_id))
         if self._error is not None:
             raise self._error
@@ -63,19 +65,23 @@ class FakeRuntime:
             yield event
 
     def steer(self, thread_id: str, action: str, **kwargs) -> None:
+        """记录干预动作；pause 动作同时置位暂停标记。"""
         self.steered.append((thread_id, action))
         if action == "pause":
             self.paused = True
 
     def is_paused(self, thread_id: str) -> bool:
+        """返回当前暂停状态。"""
         return self.paused
 
     async def resume(self, thread_id: str, decisions: dict[str, bool]):
+        """记录审批决策、清除暂停并回放一条结束事件。"""
         self.resumed.append((thread_id, decisions))
         self.paused = False
         yield RunFinished(thread_id=thread_id, answer="resumed")
 
     async def resume_steering(self, thread_id: str):
+        """累计干预恢复次数、清除暂停并回放一条结束事件。"""
         self.steering_resumed += 1
         self.paused = False
         yield RunFinished(thread_id=thread_id, answer="resumed")
@@ -87,14 +93,17 @@ class FakeRuntime:
         limit: int | None = None,
         offset: int = 0,
     ):
+        """返回预置的历史消息列表。"""
         return self._history
 
     async def aclose(self) -> None:
+        """标记运行时已关闭。"""
         self.closed = True
 
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
+    """临时审计与数据目录 + 显式 workspace，避免去探测 WSL 的 $HOME。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -117,6 +126,7 @@ def _client(monkeypatch, settings: Settings, runtime: object | None = None) -> T
 
 
 def _frames(text: str) -> list[dict]:
+    """把 SSE 响应体按空行切成帧，并解析出其中的 data JSON。"""
     out = []
     for frame in text.split("\n\n"):
         payload = frame.removeprefix("data: ").strip()
@@ -128,6 +138,7 @@ def _frames(text: str) -> list[dict]:
 # ---------------- 页面与联通测试 ----------------
 
 def test_index_page_is_served(settings) -> None:
+    """根路径返回 HTML 页面（含产品名），而不是事件流。"""
     resp = TestClient(web.create_app(settings)).get("/")
     assert resp.status_code == 200
     assert "UBISmart" in resp.text
@@ -153,6 +164,7 @@ def test_index_has_no_build_chain(settings) -> None:
 
 
 def test_desktop_endpoints_reject_browser_mode(settings) -> None:
+    """浏览器模式下桌面专用端点返回 403 和 desktop.unavailable。"""
     client = TestClient(web.create_app(settings))
     for path in ("/api/desktop/cancel_all", "/api/desktop/shutdown"):
         response = client.post(path)
@@ -161,6 +173,7 @@ def test_desktop_endpoints_reject_browser_mode(settings) -> None:
 
 
 def test_runtime_config_is_public_and_same_origin(settings) -> None:
+    """运行时配置公开可读、同源、禁缓存，且不含任何凭证字段。"""
     response = TestClient(web.create_app(settings)).get("/config.json")
     assert response.status_code == 200
     data = response.json()
@@ -181,6 +194,7 @@ def test_runtime_config_is_public_and_same_origin(settings) -> None:
 
 
 def test_runtime_config_marks_desktop_mode(settings) -> None:
+    """桌面模式下配置标记 authMode=desktop-token，且仍是同源。"""
     client = TestClient(web.create_app(settings, desktop_mode=True))
     data = client.get("/config.json").json()
     assert data["authMode"] == "desktop-token"
@@ -205,6 +219,7 @@ def test_runtime_config_prefers_accounts_over_desktop_token(
 
 
 def test_runtime_config_stays_public_when_auth_is_enabled(settings) -> None:
+    """开启鉴权后配置仍公开（登录前需要），但受保护端点要求鉴权。"""
     locked = settings.model_copy(
         update={"web_auth_tokens": '{"secret-token": "alice"}'}
     )
@@ -214,6 +229,7 @@ def test_runtime_config_stays_public_when_auth_is_enabled(settings) -> None:
 
 
 def test_healthz_reports_frontend_version_contract(settings) -> None:
+    """healthz 暴露版本握手契约，且鉴权开启时仍可在登录前访问。"""
     client = TestClient(web.create_app(settings))
     data = client.get("/healthz").json()
     assert data["api_version"] == "v1"
@@ -229,11 +245,13 @@ def test_healthz_reports_frontend_version_contract(settings) -> None:
 
 
 def test_capabilities_reports_capabilities_version(settings) -> None:
+    """能力端点返回 capabilities_version 供前端做兼容判断。"""
     data = TestClient(web.create_app(settings)).get("/api/capabilities").json()
     assert data["capabilities_version"] == 1
 
 
 def test_health_reports_configuration(settings) -> None:
+    """健康检查反映 API key 已配置、可连通、模型名与 tracing 字段。"""
     data = TestClient(web.create_app(settings)).get("/api/health").json()
     assert data["api_key"] is True
     assert data["reachable"] is True
@@ -242,6 +260,7 @@ def test_health_reports_configuration(settings) -> None:
 
 
 def test_health_without_api_key(settings) -> None:
+    """没有 API key 时健康检查报告不可达，并提示缺少的变量名。"""
     bare = settings.model_copy(update={"deepseek_api_key": ""})
     data = TestClient(web.create_app(bare)).get("/api/health").json()
     assert data["reachable"] is False
@@ -251,17 +270,23 @@ def test_health_without_api_key(settings) -> None:
 def test_health_survives_broken_sandbox(monkeypatch, settings) -> None:
     """沙箱不可用时也要给出可读的错误，而不是 500。"""
     class _Broken:
+        """构造成功但访问 workspace 即抛错的运行时，模拟 WSL 不可用。"""
+
         def __init__(self, *a, **k) -> None:
+            """构造成功但后续访问 workspace 会失败，模拟不可用沙箱。"""
             pass
 
         @property
         def workspace(self) -> str:
+            """访问工作区即抛错，触发健康检查的错误分支。"""
             raise RuntimeError("WSL 不可用")
 
         async def aclose(self) -> None:
+            """关闭桩：无需清理。"""
             pass
 
     def _broken(_self, _user):
+        """替换 TenantManager.for_user，让租户初始化即失败。"""
         raise RuntimeError("WSL 不可用")
 
     monkeypatch.setattr(web.app.TenantManager, "for_user", _broken)
@@ -274,6 +299,7 @@ def test_health_survives_broken_sandbox(monkeypatch, settings) -> None:
 # ---------------- 会话列表 ----------------
 
 def test_sessions_are_listed(settings, tmp_path) -> None:
+    """从审计记录聚合会话列表：标题取首个提示、统计提示数与工具调用数。"""
     from ubismart.audit import AuditLogger, AuditRecord
 
     logger = AuditLogger(settings.resolved_audit_dir)
@@ -292,6 +318,7 @@ def test_sessions_are_listed(settings, tmp_path) -> None:
 
 
 def test_sessions_empty(settings) -> None:
+    """没有会话时返回空列表与 total=0。"""
     assert TestClient(web.create_app(settings)).get("/api/sessions").json() == {
         "sessions": [],
         "total": 0,
@@ -299,6 +326,7 @@ def test_sessions_empty(settings) -> None:
 
 
 def test_sessions_respects_limit(settings, monkeypatch) -> None:
+    """limit 限制返回条数（按时间倒序取最新），total 仍是全部数量。"""
     from ubismart.audit import AuditLogger, AuditRecord
 
     logger = AuditLogger(settings.resolved_audit_dir)
@@ -337,6 +365,7 @@ def test_sessions_archive_filter_is_independent_of_limit(monkeypatch, settings) 
 # ---------------- 流式执行 ----------------
 
 def test_run_streams_domain_events(monkeypatch, settings) -> None:
+    """运行接口以 SSE 流依次推送领域事件：run_started 开头、run_finished 结尾。"""
     client = _client(monkeypatch, settings)
     resp = client.post("/api/run", json={"prompt": "看看目录"})
 
@@ -349,6 +378,7 @@ def test_run_streams_domain_events(monkeypatch, settings) -> None:
 
 
 def test_run_assigns_a_thread_id_when_missing(monkeypatch, settings) -> None:
+    """请求未给 thread_id 时服务端生成一个（长度在 8–64 之间）并回吐到响应头。"""
     client = _client(monkeypatch, settings)
     resp = client.post("/api/run", json={"prompt": "hi"})
     assert resp.headers["x-thread-id"]
@@ -356,6 +386,7 @@ def test_run_assigns_a_thread_id_when_missing(monkeypatch, settings) -> None:
 
 
 def test_run_reuses_given_thread_id(monkeypatch, settings) -> None:
+    """请求带了 thread_id 时原样传给 runtime，不另行生成。"""
     runtime = FakeRuntime()
     monkeypatch.setattr(local_runtime, "AgentRuntime", lambda *a, **k: runtime)
 
@@ -386,6 +417,7 @@ def test_run_closes_the_runtime(monkeypatch, settings) -> None:
 
 
 def test_run_rejects_empty_prompt(monkeypatch, settings) -> None:
+    """空提示词返回 422，且错误体是 problem+json，带 request_id 与细节。"""
     client = _client(monkeypatch, settings)
     response = client.post("/api/run", json={"prompt": ""})
     assert response.status_code == 422
@@ -396,6 +428,7 @@ def test_run_rejects_empty_prompt(monkeypatch, settings) -> None:
 
 
 def test_http_errors_use_problem_json_and_request_id(settings) -> None:
+    """错误统一为 problem+json：含 type/code/status/retryable/instance 与 request_id。"""
     locked = settings.model_copy(
         update={"web_auth_tokens": '{"secret-token": "alice"}'}
     )
@@ -422,6 +455,7 @@ def test_http_errors_use_problem_json_and_request_id(settings) -> None:
 
 
 def test_old_or_invalid_frontend_version_is_rejected(settings) -> None:
+    """过旧或非法的前端版本返回 426 并带最低/收到版本；healthz 不受版本门拦截。"""
     client = TestClient(web.create_app(settings))
 
     ok = client.get(
@@ -454,6 +488,7 @@ def test_old_or_invalid_frontend_version_is_rejected(settings) -> None:
 
 
 def test_request_id_is_echoed_only_when_valid(settings) -> None:
+    """合法的客户端 request_id 原样回显；非法则改生成 32 字符的新 id。"""
     client = TestClient(web.create_app(settings))
     valid = client.get(
         "/healthz", headers={"X-Request-ID": "client-request-123456"}
@@ -468,6 +503,7 @@ def test_request_id_is_echoed_only_when_valid(settings) -> None:
 
 
 def test_security_headers_are_present(monkeypatch, settings) -> None:
+    """响应带 nosniff、DENY frame 与限定 self 的 CSP。"""
     client = _client(monkeypatch, settings)
     response = client.get("/")
 
@@ -477,6 +513,7 @@ def test_security_headers_are_present(monkeypatch, settings) -> None:
 
 
 def test_cors_headers_are_present_on_sse(monkeypatch, settings) -> None:
+    """SSE 流带正确 CORS 头与防缓冲/长连接头，避免代理缓冲破坏流式。"""
     settings = settings.model_copy(
         update={"web_cors_allowed_origins": "https://app.example.com"}
     )
@@ -502,6 +539,7 @@ def test_cors_headers_are_present_on_sse(monkeypatch, settings) -> None:
 
 
 def test_chunked_body_is_rejected(settings) -> None:
+    """分块传输不要求 Content-Length，返回 411 与 request.length_required。"""
     client = TestClient(web.create_app(settings))
     response = client.post(
         "/api/run",
@@ -517,6 +555,7 @@ def test_chunked_body_is_rejected(settings) -> None:
 
 
 def test_oversized_body_is_rejected(monkeypatch, settings) -> None:
+    """请求体超过上限返回 413，details 带 limit_bytes 与 scope。"""
     settings = settings.model_copy(update={"web_max_body_bytes": 32})
     client = _client(monkeypatch, settings)
 
@@ -533,6 +572,7 @@ def test_oversized_body_is_rejected(monkeypatch, settings) -> None:
 
 
 def test_rate_limit_is_per_user(monkeypatch, settings) -> None:
+    """超过每分钟限流返回 429，带 retry-after、rate.limited 与 retryable=True。"""
     settings = settings.model_copy(update={"web_rate_limit_per_min": 1})
     client = _client(monkeypatch, settings)
 
@@ -548,9 +588,11 @@ def test_rate_limit_is_per_user(monkeypatch, settings) -> None:
 
 
 def test_run_uses_ask_mode_so_approvals_can_resume(monkeypatch, settings) -> None:
+    """Web 运行固定用 ask 审批模式，否则挂起后无法被审批端点恢复。"""
     seen: list[str] = []
 
     def _capture(*args, **kwargs):
+        """捕获构造运行时传入的审批模式并返回假运行时。"""
         seen.append(kwargs.get("approval_mode", ""))
         return FakeRuntime()
 
@@ -564,6 +606,7 @@ def test_run_uses_ask_mode_so_approvals_can_resume(monkeypatch, settings) -> Non
 def test_steering_and_resume_share_the_suspended_runtime(
     monkeypatch, settings
 ) -> None:
+    """steering 暂停后复用同一 runtime：可追加干预、查询状态、恢复并最终关闭。"""
     runtime = FakeRuntime(
         events=[
             RunStarted(thread_id="t"),
@@ -596,6 +639,7 @@ def test_steering_and_resume_share_the_suspended_runtime(
 def test_resume_approval_rejects_a_steering_pause(
     monkeypatch, settings
 ) -> None:
+    """steering 处于暂停时，审批恢复端点拒绝（409），不误用错误的恢复通道。"""
     runtime = FakeRuntime(
         events=[
             RunStarted(thread_id="t"),
@@ -632,6 +676,7 @@ def test_resume_steering_rejects_a_non_paused_session(
 
 
 def test_approval_resume_endpoint(monkeypatch, settings) -> None:
+    """审批挂起后 runtime 保持打开；带决策恢复时回放 run_finished 并关闭。"""
     runtime = FakeRuntime(
         events=[
             RunStarted(thread_id="t"),
@@ -657,6 +702,7 @@ def test_approval_resume_endpoint(monkeypatch, settings) -> None:
 # ---------------- 历史 ----------------
 
 def test_thread_history(monkeypatch, settings) -> None:
+    """线程历史按 role/text 结构返回 runtime 给出的消息。"""
     runtime = FakeRuntime(history=[
         HistoryMessage("user", "之前问的"),
         HistoryMessage("assistant", "之前的回答"),
@@ -671,6 +717,7 @@ def test_thread_history(monkeypatch, settings) -> None:
 
 
 def test_client_error_report_is_appended(settings) -> None:
+    """前端错误上报追加到 audit 下的 client-errors.jsonl；缺 message 返回 422。"""
     from pathlib import Path
 
     client = TestClient(web.create_app(settings))
@@ -689,6 +736,7 @@ def test_client_error_report_is_appended(settings) -> None:
 
 
 def test_thread_history_empty(monkeypatch, settings) -> None:
+    """无历史时返回空 messages/transcript，并标记无可翻页。"""
     client = _client(monkeypatch, settings)
     assert client.get("/api/thread/none").json() == {
         "messages": [],
@@ -725,6 +773,8 @@ def test_thread_history_reports_unavailable(monkeypatch, settings) -> None:
     """历史拿不到要给 503 与原因，而不是空列表让前端以为没记录。"""
 
     class _Broken(FakeRuntime):
+        """history 读取抛异常的运行时，用于验证 503 与错误原因透出。"""
+
         async def history(
             self,
             thread_id: str,
@@ -732,6 +782,7 @@ def test_thread_history_reports_unavailable(monkeypatch, settings) -> None:
             limit: int | None = None,
             offset: int = 0,
         ):
+            """history 读取抛错，用于验证 503 与错误透出。"""
             raise RuntimeError("checkpoint 打不开")
 
     monkeypatch.setattr(local_runtime, "AgentRuntime", lambda *a, **k: _Broken())
@@ -904,6 +955,7 @@ def test_transcript_updates_session_preview_and_unread(settings) -> None:
 
 
 def test_api_v1_aliases_v0_with_deprecation(settings) -> None:
+    """v1 与 v0 路径返回一致内容；v0 标注 deprecation、v1 不标。"""
     client = TestClient(web.create_app(settings))
     v1 = client.get("/api/v1/sessions")
     v0 = client.get("/api/sessions")
@@ -918,6 +970,7 @@ def test_api_v1_aliases_v0_with_deprecation(settings) -> None:
 
 
 def test_api_v1_keeps_query_and_unknown_paths(settings) -> None:
+    """v1 前缀不吞查询参数，未知路径仍按 404 处理。"""
     client = TestClient(web.create_app(settings))
     assert client.get("/api/v1/sessions?limit=1").status_code == 200
     assert client.get("/api/v1/does-not-exist").status_code == 404
@@ -963,6 +1016,7 @@ def test_local_run_writes_server_notification(monkeypatch, tmp_path) -> None:
 
 
 def test_openapi_is_opt_in(settings) -> None:
+    """默认不暴露 openapi；显式启用后才挂载 /openapi.json。"""
     app = web.create_app(settings)
     assert app.openapi_url is None
     assert TestClient(app).get("/openapi.json").status_code == 404

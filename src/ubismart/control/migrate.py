@@ -33,6 +33,7 @@ BASELINE_REVISION = "0001_control_schema"
 
 
 def alembic_config(url: str) -> Config:
+    """构造 Alembic 配置：脚本目录与数据库 URL 显式注入，不依赖工作目录。"""
     config = Config(str(_INI))
     config.set_main_option("script_location", str(_MIGRATIONS))
     config.set_main_option("sqlalchemy.url", str(url))
@@ -40,10 +41,13 @@ def alembic_config(url: str) -> Config:
 
 
 def _connect(url: str):
+    # NullPool：探测/迁移用完即断，避免 CLI 进程残留连接池。
+    """创建使用 NullPool 的数据库引擎，用完即断，避免 CLI 残留连接池。"""
     return create_engine(url, poolclass=pool.NullPool, future=True)
 
 
 def has_table(url: str, name: str) -> bool:
+    """判断数据库里是否存在某张表（只读探测，不影响 schema）。"""
     engine = _connect(url)
     try:
         return bool(inspect(engine).has_table(name))
@@ -52,6 +56,7 @@ def has_table(url: str, name: str) -> bool:
 
 
 def has_column(url: str, table: str, column: str) -> bool:
+    """判断表是否存在且包含指定列；表不存在返回 False。"""
     engine = _connect(url)
     try:
         inspector = inspect(engine)
@@ -105,6 +110,7 @@ def _latest_unversioned_revision(url: str) -> str:
 
 
 def current_revision(url: str) -> str | None:
+    """读取 `alembic_version`；库未纳管（无该表）时返回 None。"""
     engine = _connect(url)
     try:
         if not inspect(engine).has_table("alembic_version"):
@@ -193,6 +199,7 @@ def metadata() -> Any:
 
 
 def _main() -> int:
+    """CLI 入口：读取 URL 后执行 upgrade / downgrade / current，JSON 输出结果。"""
     import argparse
     import json
 

@@ -3,11 +3,21 @@
 判定权完全在宿主，不依赖 LLM 的自我申报。复合命令按段分类取最高级别；
 解析失败或无法识别的一律降级为 MUTATE（需要人工确认），而不是放行。
 
+命令 L0–L4 语义（当前实现 L0–L3，L4 环境变更仍在规划）：
+
+- **L0 只读**：自动执行；
+- **L1 低风险写**：需 `--write` 一次性授权，之后自动执行并审计；
+- **L2 变更性**：默认挂起等人工确认，`approval_mode=approve` 可自动放行；
+- **L3 危险**：始终人工确认，`approve` 与 `AGENT_ALLOW_RULES` 都不能覆盖；
+- **L4 环境变更**（规划）：安装、写系统目录、改 PATH、注册服务、UAC 提权，
+  永不被自动批准规则放行。
+
 除了「命令名」的风险，还要看「参数是否越界」：`cat` 是只读命令，但
 `cat ~/.ssh/id_rsa` 会把工作区外的私钥读走。因此对本来会直接放行（L0/L1）
 的命令再查一层，出现命令替换/变量展开、工作区外路径、或 `find -exec`
-就升级到 L2，交人工确认。这是**词法级 best-effort 防线，不是内核级隔离** ——
-要做真正的隔离得靠 mount namespace（bwrap），当前不在范围内。
+就升级到 L2/L3，交人工确认。这是**词法级 best-effort 防线，不是内核级隔离** ——
+编码、变量、间接执行与新变体都能绕过；T2（防主动越狱）必须由 OS 隔离
+（bwrap）兜底，当前默认 off。
 """
 
 from __future__ import annotations
@@ -32,15 +42,21 @@ from ubismart.security.read_policy import (
 
 
 class CommandLevel(IntEnum):
-    """命令风险等级，数值越大越危险。"""
+    """命令风险等级（L0–L3），数值越大越危险。
 
-    READ = 0        # 只读，自动执行
-    LOW_WRITE = 1   # 低风险写，自动执行 + 审计
-    MUTATE = 2      # 变更性操作，需要用户确认
-    DANGER = 3      # 危险操作，拒绝或强制二次确认
+    L4 环境变更尚未建模成枚举值：规划中的语义是安装/写系统目录/改 PATH/
+    注册服务/UAC 提权，永不被自动批准规则放行。当前遇到这些能力时按
+    L3 处理（或直接拒绝），不要为了“补全编号”而把它降级。
+    """
+
+    READ = 0        # L0 只读，自动执行
+    LOW_WRITE = 1   # L1 低风险写，--write 预授权后自动执行 + 审计
+    MUTATE = 2      # L2 变更性操作，默认需要用户确认
+    DANGER = 3      # L3 危险操作，始终人工确认（approve 不能覆盖）
 
     @property
     def label(self) -> str:
+        """面向用户/日志的中文等级名。"""
         return {
             CommandLevel.READ: "L0 只读",
             CommandLevel.LOW_WRITE: "L1 低风险写",
@@ -51,6 +67,12 @@ class CommandLevel(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class Verdict:
+    """一条命令（或其中一个片段）的分级结论。
+
+    `reason` 会进入审批界面与审计，必须说明“为什么”；`segment` 是触发
+    最高风险等级的具体片段，便于用户定位复合命令中的危险部分。
+    """
+
     level: CommandLevel
     reason: str
     segment: str = ""
@@ -125,8 +147,16 @@ class SessionPolicy:
     security_profile: str = "local"
     # 空串 = 旧语义；GUI/Web 显式传 read_only / write_ask / write_auto。
     access_mode: str = ""
+    # 显式网络实验档（RFC-0013 P3）；None = 原策略，不改变任何分级。
+    lab_network: Any | None = None
 
     def decide(self, level: CommandLevel) -> str:
+        """把等级翻译成 `auto` / `ask` / `deny`。
+
+        优先级：`deny` 模式 > 会话 `access_mode` > 旧 `--write` 语义 >
+        `approval_mode`。L3 在任何路径下都不会被自动放行（deny 直接拒绝，
+        其余模式至少 ASK）。
+        """
         # deny 是最高优先级：除只读外一律拒绝，不能被 write 模式绕过。
         if self.approval_mode == APPROVAL_DENY and level > CommandLevel.READ:
             return DENY
@@ -166,6 +196,10 @@ class SessionPolicy:
         return ASK
 
     def _rule_matches(self, tool: str, args: dict[str, Any]) -> bool:
+        """判断持久放行规则是否覆盖这次调用。
+
+        只取 path/command/cwd/reason 中的一个值做 fnmatch；工具名必须精确
+        匹配（或 `*`）。规则是显式配置，不来自模型。"""
         value = str(
             args.get("path")
             or args.get("command")
@@ -213,15 +247,23 @@ class SessionPolicy:
 
 READ_ONLY_COMMANDS = frozenset({
     "ls", "cat", "head", "tail", "pwd", "echo", "wc", "find", "grep", "rg",
-    "file", "stat", "du", "df", "tree", "which", "whoami", "id", "date",
+    "file", "stat", "du", "tree", "which", "date",
     "sort", "uniq", "cut", "tr", "basename", "dirname", "realpath", "readlink",
     "diff", "cmp", "comm", "jq", "yq", "xxd", "od", "md5sum", "sha256sum",
-    "uname", "hostname", "nproc", "free", "type",
+    "type",
 })
 
 # 直接输出进程环境：即使子进程已用 `env -i` 清空，也把它当作必须人工确认的
 # 敏感操作（approve 模式也不能自动放行）—— 环境里可能有 CI 注入的凭据。
 SENSITIVE_OUTPUT_COMMANDS = frozenset({"printenv", "env"})
+
+# 读取本机系统/网络指纹：命令本身没有副作用，但会暴露主机名、IP、内核、
+# 用户、CPU/内存/磁盘布局。隐私保护要求这些**即使只读也必须人工确认**，
+# 因此按 L3 处理 —— L2 会在 `approval_mode=approve` 下被自动放行。
+# 与 `printenv`/`env` 同一档：只读 ≠ 无隐私风险。
+SENSITIVE_INFO_COMMANDS = frozenset({
+    "whoami", "id", "uname", "hostname", "nproc", "free", "df",
+})
 
 # 递归检索里出现这些词，很可能是在找凭据/密码：升级到人工确认，
 # 引导模型改用会过滤秘密文件的 search_code。
@@ -372,6 +414,7 @@ def split_segments(command: str) -> list[str]:
 
 
 def _tokens(segment: str) -> list[str]:
+    """按 shell 规则切词，并剥掉开头的 `VAR=value` 环境前缀。"""
     try:
         words = shlex.split(segment, posix=True)
     except ValueError:
@@ -472,6 +515,7 @@ def _write_option_guard(
     write_long: frozenset[str],
     description: str,
 ) -> Verdict | None:
+    """只读命令里发现写选项时升级为 L2；没有命中返回 None。"""
     hit = _scan_write_option(
         words,
         value_letters=value_letters,
@@ -488,6 +532,7 @@ def _write_option_guard(
 
 
 def _guard_sort(words: list[str], segment: str) -> Verdict | None:
+    """`sort -o/--output` 会写文件，不能按只读放行。"""
     return _write_option_guard(
         words,
         segment,
@@ -499,6 +544,7 @@ def _guard_sort(words: list[str], segment: str) -> Verdict | None:
 
 
 def _guard_tree(words: list[str], segment: str) -> Verdict | None:
+    """`tree -o/--output` 会写文件，不能按只读放行。"""
     return _write_option_guard(
         words,
         segment,
@@ -510,6 +556,7 @@ def _guard_tree(words: list[str], segment: str) -> Verdict | None:
 
 
 def _guard_yq(words: list[str], segment: str) -> Verdict | None:
+    """`yq -i/--inplace` 会原地改文件。"""
     return _write_option_guard(
         words,
         segment,
@@ -521,6 +568,7 @@ def _guard_yq(words: list[str], segment: str) -> Verdict | None:
 
 
 def _guard_date(words: list[str], segment: str) -> Verdict | None:
+    """`date -s/--set` 会修改系统时间。"""
     return _write_option_guard(
         words,
         segment,
@@ -532,6 +580,7 @@ def _guard_date(words: list[str], segment: str) -> Verdict | None:
 
 
 def _guard_uniq(words: list[str], segment: str) -> Verdict | None:
+    """`uniq IN OUT` 的第二个路径参数是输出文件。"""
     operands = _positional_operands(
         words,
         value_letters=frozenset("fsw"),
@@ -549,6 +598,7 @@ def _guard_uniq(words: list[str], segment: str) -> Verdict | None:
 
 
 def _guard_xxd(words: list[str], segment: str) -> Verdict | None:
+    """`xxd IN OUT` 的第二个路径参数是输出文件。"""
     operands = _positional_operands(
         words, value_letters=frozenset("clsgon")
     )
@@ -561,28 +611,8 @@ def _guard_xxd(words: list[str], segment: str) -> Verdict | None:
     return None
 
 
-def _guard_hostname(words: list[str], segment: str) -> Verdict | None:
-    operands = _positional_operands(
-        words,
-        value_letters=frozenset("F"),
-        value_long=frozenset({"--file"}),
-    )
-    hit = _scan_write_option(
-        words,
-        value_letters=frozenset("F"),
-        write_letters=frozenset("F"),
-        write_long=frozenset({"--file"}),
-    )
-    if hit or operands:
-        return Verdict(
-            CommandLevel.MUTATE,
-            "hostname 的非查询形式会修改主机名，需要人工确认",
-            segment,
-        )
-    return None
-
-
 def _guard_file(words: list[str], segment: str) -> Verdict | None:
+    """`file -C/--compile` 会写编译后的 magic 文件。"""
     return _write_option_guard(
         words,
         segment,
@@ -600,12 +630,17 @@ _READ_SIDE_EFFECT_GUARDS = {
     "date": _guard_date,
     "uniq": _guard_uniq,
     "xxd": _guard_xxd,
-    "hostname": _guard_hostname,
     "file": _guard_file,
 }
 
 
 def _classify_segment(segment: str, _depth: int = 0) -> Verdict:
+    """给单个命令片段定级。
+
+    先处理能包装/递归执行别名的命令（`command`/`rm`/`export`/`git`），
+    再查敏感输出、系统指纹、只读白名单、低风险写与已知变更命令；
+    其余一律 L3。`_depth` 限制 `command` 自嵌套，防止分类器递归耗尽。
+    """
     words = _tokens(segment)
     if not words:
         return Verdict(CommandLevel.MUTATE, "无法解析的命令片段", segment)
@@ -621,6 +656,15 @@ def _classify_segment(segment: str, _depth: int = 0) -> Verdict:
         return Verdict(
             CommandLevel.DANGER,
             f"{name} 可能输出进程环境变量（含凭据）",
+            segment,
+        )
+
+    # 只读但会泄露本机系统/网络指纹：不能因为“没有副作用”就静默放行。
+    # 用 L3 而不是 L2，确保 `approval_mode=approve` 也不能自动执行。
+    if name in SENSITIVE_INFO_COMMANDS:
+        return Verdict(
+            CommandLevel.DANGER,
+            f"{name} 会读取本机系统/网络信息（主机名、IP、内核、用户或资源布局）",
             segment,
         )
 
@@ -652,6 +696,7 @@ def _classify_segment(segment: str, _depth: int = 0) -> Verdict:
 def _classify_low_write(
     name: str, words: list[str], segment: str
 ) -> Verdict:
+    """低风险写命令的细化：无 `-i` 的 sed 只是读，不能置 dirty。"""
     if name != "sed":
         return Verdict(CommandLevel.LOW_WRITE, f"{name} 属于低风险写命令", segment)
     # 组合短选项也必须识别：`sed -ri` / `-ni` / `-Ei` / `-i.bak` 都会原地写。
@@ -678,6 +723,7 @@ def _classify_low_write(
 def _classify_export(
     words: list[str], segment: str, _depth: int = 0
 ) -> Verdict:
+    """`export` 一般按 L2；改 PATH/LD_PRELOAD 等解析相关变量升 L3。"""
     if _has_unsafe_env_assignment(words[1:]):
         return Verdict(
             CommandLevel.DANGER,
@@ -749,6 +795,7 @@ def _classify_rm(
 
 
 def _has_unsafe_env_assignment(items: list[str]) -> bool:
+    """是否出现可劫持命令解析/加载的环境变量赋值（PATH/LD_PRELOAD 等）。"""
     for item in items:
         name, sep, _value = item.partition("=")
         if sep and name in _UNSAFE_ENV_VARS:
@@ -802,6 +849,7 @@ def _git_subcommand(
 
 
 def _classify_git_push(segment: str, args: list[str]) -> Verdict:
+    """`git push` 已知会改远端；任何强制形式升 L3。"""
     force = any(
         a.startswith("+")
         or a in {"--force", "-f", "--force-with-lease", "--force-if-includes"}
@@ -815,6 +863,10 @@ def _classify_git_push(segment: str, args: list[str]) -> Verdict:
 
 
 def _classify_git_config(segment: str, args: list[str]) -> Verdict:
+    """`git config` 按参数区分只读查询、仓库写与全局/系统写。
+
+    全局/系统配置能注入 fsmonitor/pager/credential 等命令执行，按 L3。
+    """
     if not args or any(a in _READ_GIT_CONFIG_FLAGS for a in args):
         return Verdict(CommandLevel.READ, "git config 只读查询", segment)
     if any(a in {"--global", "--system"} for a in args):
@@ -827,12 +879,14 @@ def _classify_git_config(segment: str, args: list[str]) -> Verdict:
 
 
 def _classify_git_remote(segment: str, args: list[str]) -> Verdict:
+    """`git remote` 的查询形式只读，其余会改远端配置。"""
     if not args or args[0] in {"-v", "--verbose", "show", "get-url"}:
         return Verdict(CommandLevel.READ, "git remote 只读查询", segment)
     return Verdict(CommandLevel.MUTATE, "git remote 会修改远端配置", segment)
 
 
 def _classify_git_branch(segment: str, args: list[str]) -> Verdict:
+    """`git branch` 查询只读；删除分支升 L3，其余变更 L2。"""
     if not args or all(a in _READ_GIT_BRANCH_FLAGS for a in args):
         return Verdict(CommandLevel.READ, "git branch 只读查询", segment)
     if any(a in {"-D", "--delete"} for a in args):
@@ -843,6 +897,7 @@ def _classify_git_branch(segment: str, args: list[str]) -> Verdict:
 
 
 def _classify_git_tag(segment: str, args: list[str]) -> Verdict:
+    """`git tag` 查询只读；删除标签升 L3，其余变更 L2。"""
     if not args or all(a in _READ_GIT_TAG_FLAGS for a in args):
         return Verdict(CommandLevel.READ, "git tag 只读查询", segment)
     if any(a in {"-d", "--delete"} for a in args):
@@ -853,6 +908,7 @@ def _classify_git_tag(segment: str, args: list[str]) -> Verdict:
 
 
 def _classify_git_stash(segment: str, args: list[str]) -> Verdict:
+    """`git stash` 查询只读；drop/clear 会丢改动，升 L3。"""
     if not args or args[0] in {"list", "show", "-l", "--list"}:
         return Verdict(CommandLevel.READ, "git stash 只读查询", segment)
     if args[0] in {"drop", "clear"}:
@@ -865,6 +921,7 @@ def _classify_git_stash(segment: str, args: list[str]) -> Verdict:
 
 
 def _classify_git_generic(segment: str, sub: str) -> Verdict:
+    """未单独处理的 git 子命令：危险 > 只读 > 低风险写 > 其余 L2。"""
     if sub in GIT_DANGER_SUBCOMMANDS:
         return Verdict(CommandLevel.DANGER, f"git {sub} 具有破坏性", segment)
     if sub in GIT_READ_SUBCOMMANDS:
@@ -1030,8 +1087,10 @@ _AGENT_STATE_DIR = ".agent"
 # `git add` 的整树暂存：会隐式把 .agent/ 一起加进索引
 _GIT_ADD_ALL = frozenset({"-A", "--all", "-a", "."})
 
-# 变量与命令替换：可能藏起真正的路径或命令（`cat $HOME/.ssh/id_rsa`）
-_HIDDEN_EXPANSION_RE = re.compile(r"\$[A-Za-z_{(]|`")
+# 变量与命令替换：可能藏起真正的路径或命令（`cat $HOME/.ssh/id_rsa`）。
+# 进程替换 `<(...)` / `>(...)` 同样会执行子命令，必须一起拦截 ——
+# `cat <(uname -a)` 否则会被当成一条普通的只读 `cat` 放行。
+_HIDDEN_EXPANSION_RE = re.compile(r"\$[A-Za-z_{(]|`|[<>]\(")
 
 
 def _is_external_path_token(word: str) -> bool:
@@ -1193,11 +1252,16 @@ def _escalate_auto_command(
     return None
 
 
-def classify(command: str, *, read_deny_globs: str = "") -> Verdict:
+def classify(
+    command: str,
+    *,
+    read_deny_globs: str = "",
+    lab_network: Any | None = None,
+) -> Verdict:
     """对整条命令给出风险判定，取所有片段中的最高级别。
 
     `read_deny_globs` 是会话配置追加的秘密文件 glob；只影响参数升级判断，
-    不影响命令名分级。
+    不影响命令名分级。`lab_network` 只对显式 lab 档生效，且危险模式仍先拦。
     """
     if not command or not command.strip():
         return Verdict(CommandLevel.READ, "空命令")
@@ -1216,7 +1280,16 @@ def classify(command: str, *, read_deny_globs: str = "") -> Verdict:
 
     worst = Verdict(CommandLevel.READ, "无副作用")
     for segment in split_segments(command):
-        verdict = _classify_segment(segment)
+        lab = (
+            lab_network.classify_segment(segment)
+            if lab_network is not None
+            else None
+        )
+        verdict = (
+            Verdict(CommandLevel(lab[0]), lab[1], segment)
+            if lab is not None
+            else _classify_segment(segment)
+        )
         if verdict.level > worst.level:
             worst = verdict
         if worst.level == CommandLevel.DANGER:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -58,7 +59,7 @@ from ubismart.identity.access import (
     ACCESS_WRITE_AUTO,
     normalize_access_mode,
 )
-from ubismart.llm.prompts import bounded_memories
+from ubismart.llm.prompts import bounded_memories, scenario_prompt_for
 from ubismart.llm.ratelimit import GLOBAL_LIMITER
 from ubismart.memory.checkpointer import CheckpointStore
 from ubismart.memory.semantic import SemanticMemory
@@ -86,6 +87,14 @@ from ubismart.sandbox.snapshots import (
     SnapshotStore,
 )
 from ubismart.sandbox.wsl_exec import resolve_workspace
+from ubismart.scenarios import (
+    ScenarioConfigError,
+    ScenarioDecision,
+    ScenarioProfile,
+    load_overrides,
+    resolve_scenario,
+)
+from ubismart.security.lab_network import lab_network_from_settings
 from ubismart.session.session_brief import build_session_brief
 from ubismart.session.steering import SteeringCommand, SteeringController
 from ubismart.session.workspace_lock import WorkspaceLock
@@ -191,6 +200,22 @@ class AgentRuntime(
         host_snapshots: Any | None = None,
         rich_text: bool = False,
     ) -> None:
+        """构造编排中枢，完成一次性依赖装配（不建图、不探测沙箱）。
+
+        参数大多是会话级覆盖项，为空时回退 `Settings` / 默认行为：
+        - `workspace`：工作区根，延迟到首次使用时解析成沙箱内绝对路径；
+        - `allow_write` / `access_mode`：写能力与访问模式初值，会被 production
+          profile 与 read_only 强制收紧；
+        - `checkpointer` / `audit`：外部注入的持久化与审计，生命周期由调用方
+          负责；为空时本实例自管（sqlite + 本地 JSONL）；
+        - `governor`：多 runtime（Web）共享的资源池，避免上限按会话相乘；
+        - `model_override` / `provider_name` / `secret_store`：仅影响主模型；
+        - `workspace_kind` / `host_fs` / `host_snapshots` / `execution_targets`：
+          host 工作区的执行路由字段（默认 sandbox）。
+
+        副作用：配置全局限流器、构建沙箱与策略，并把 sandbox 包成
+        `ExecutionService` 代理；不触发建图与沙箱探测（见 `_ensure_graph`）。
+        """
         self.settings = apply_security_profile(settings or get_settings())
         # production/ops 是只读审计档：无论调用方传了什么，都强制关闭写能力
         # 并把审批模式钉在 deny。否则 `agent run --write` 或 Web 的显式参数
@@ -245,6 +270,7 @@ class AgentRuntime(
             read_deny_globs=self.settings.read_deny_globs,
             security_profile=self.settings.security_profile,
             access_mode=self.access_mode,
+            lab_network=lab_network_from_settings(self.settings),
         )
         self._sandbox = build_sandbox(
             self.settings, slots=self.concurrency.wsl
@@ -266,6 +292,10 @@ class AgentRuntime(
         # 宽度先验只在首次 run 的准备线程里读一次；没有校准文件时保持规则。
         self._width_prior: WidthPrior | None = None
         self._width_prior_loaded = False
+        # 场景覆盖文件同样只读一次；损坏时回退内置 profile 并留痕，不阻断运行。
+        self._scenario_overrides: dict[str, ScenarioProfile] = {}
+        self._scenario_overrides_loaded = False
+        self._scenario_config_error = ""
         self._snapshots: SnapshotStore | None = None
         self._memory: SemanticMemory | None = None
         self._fs: SandboxFs | None = None
@@ -339,16 +369,15 @@ class AgentRuntime(
 
     @property
     def execution(self) -> ExecutionService | None:
+        """A3→A4 的执行服务代理；工作区尚未解析时为 None。"""
         return self._execution
 
     def _attachment_inventory(self, thread_id: str) -> str:
         """本会话上传文件的元数据清单；不读正文、不跨会话。"""
-        from ubismart.execution.file_access import (
-            LocalFileAccess,
-            SandboxFileAccess,
-        )
+        from ubismart.execution.file_access import SandboxFileAccess
         from ubismart.sandbox.fs import SandboxFs
         from ubismart.workspace.file_preview import list_session_uploads
+        from ubismart.workspace.local_access import LocalFileAccess
 
         try:
             if self.workspace_kind == "host":
@@ -365,6 +394,7 @@ class AgentRuntime(
             return ""
 
         def _size(value: int) -> str:
+            """把字节数格式化为带单位的人类可读字符串。"""
             size = float(value or 0)
             for unit in ("B", "KB", "MB", "GB"):
                 if size < 1024 or unit == "GB":
@@ -404,6 +434,7 @@ class AgentRuntime(
 
     @property
     def audit_path(self) -> Path:
+        """当前审计 JSONL 文件路径（哈希链写在这里）。"""
         return self.audit.path
 
     def audit_files(self) -> list[Path]:
@@ -488,6 +519,11 @@ class AgentRuntime(
     # ------------------------------------------------------------------
 
     def _acquire_workspace_lock(self) -> bool:
+        """获取工作区单写者锁；返回 False 表示被占用或锁不可用（fail closed）。
+
+        锁未启用时直接放行；已持有时可重入返回 True。失败原因写入
+        `_workspace_lock_error`，供 `_workspace_lock_busy` 生成用户可见的消息。
+        """
         if not self.settings.workspace_lock_enabled:
             return True
         if self._workspace_lock is not None:
@@ -509,12 +545,14 @@ class AgentRuntime(
         return True
 
     def _release_workspace_lock(self) -> None:
+        """释放持有中的工作区锁；未持有时为空操作。"""
         if self._workspace_lock is not None:
             self._workspace_lock.release()
             self._workspace_lock = None
 
     @property
     def _workspace_lock_busy(self) -> str:
+        """工作区锁失败时给用户看的原因（区分锁不可用与已被占用）。"""
         if self._workspace_lock_error:
             return self._workspace_lock_error
         return (
@@ -567,6 +605,11 @@ class AgentRuntime(
     def _load_memories_for_run(
         self, prompt: str, thread_id: str
     ) -> list[Any]:
+        """检索注入本轮的项目长期记忆。
+
+        记忆是增强信息而非执行前提：沙箱/读取异常时按空记忆继续并记审计。
+        含疑似密钥的条目已由 `SemanticMemory` 过滤，这里只回报跳过条数。
+        """
         # 读记忆是增强信息：沙箱/文件异常时按空记忆继续，不能因此中断整轮。
         # 与 worker 的 `_memories()`、分层指令的降级策略保持一致。
         try:
@@ -593,7 +636,13 @@ class AgentRuntime(
             except Exception as audit_exc:  # noqa: BLE001 - 审计失败也不阻断运行
                 _swallow_audit("audit_memory_load_failed", audit_exc)
         unsafe = getattr(self.memory, "last_unsafe", [])
-        if unsafe:
+        blocked = getattr(self.memory, "last_injection", [])
+        if unsafe or blocked:
+            parts: list[str] = []
+            if unsafe:
+                parts.append(f"{len(unsafe)} 条疑似密钥")
+            if blocked:
+                parts.append(f"{len(blocked)} 条疑似提示注入")
             try:
                 self._audit(
                     AuditRecord(
@@ -601,8 +650,7 @@ class AgentRuntime(
                         kind=audit_models.RECOVERY,
                         thread_id=thread_id,
                         detail=truncate(
-                            f"记忆中有 {len(unsafe)} 条疑似密钥，"
-                            "已跳过注入"
+                            f"记忆中有 {'、'.join(parts)}，已跳过注入"
                         ),
                     )
                 )
@@ -611,6 +659,11 @@ class AgentRuntime(
         return memories
 
     def _load_project_instructions(self) -> str:
+        """加载分层 `AGENTS.md` / `CLAUDE.md` 合并文本。
+
+        host 会话与禁用项直接返回空串；任何发现/读取失败都降级为空，
+        不阻断任务（项目指令是增强信息）。
+        """
         # 分层项目指令是增强信息：发现失败（沙箱不可用、find 缺失）不影响运行
         if not (
             self.settings.instructions_enabled
@@ -628,7 +681,25 @@ class AgentRuntime(
         except Exception:  # noqa: BLE001 - 指令加载失败不应阻断任务
             return ""
 
+    def _load_skills_index(self, prompt: str) -> str:
+        """技能索引是增强信息：仓库缺失/损坏时只回退内置技能。"""
+        if not self.settings.skills_enabled:
+            return ""
+        try:
+            from ubismart.skills.index import skill_index
+
+            return skill_index(
+                repo_root=str(self.settings.skills_repo or "").strip()
+                or None,
+                query=prompt,
+                max_skills=int(self.settings.skills_max_skills),
+                max_chars=int(self.settings.skills_index_max_chars),
+            )
+        except Exception:  # noqa: BLE001 - 索引失败不阻断运行
+            return ""
+
     def _audit_recovery_notice(self, thread_id: str, notice: str) -> None:
+        """把恢复提示写进审计（RECOVERY 记录）；空提示不落账。"""
         if not notice:
             return
         self._audit(
@@ -641,18 +712,62 @@ class AgentRuntime(
             )
         )
 
+    def _active_scenario_prompt(self, scenario: ScenarioDecision) -> str:
+        """决定本次是否注入场景提示。
+
+        显式选择始终生效；规则命中必须达到置信度阈值，避免一次弱匹配
+        就改变提示词。general 永远不注入。
+        """
+        if not self.settings.scenario_prompts_enabled:
+            return ""
+        if scenario.profile_id == "general":
+            return ""
+        if scenario.source == "user":
+            return scenario_prompt_for(scenario.profile_id)
+        threshold = float(self.settings.scenario_prompt_min_confidence or 0.0)
+        if scenario.source == "rule" and scenario.confidence >= threshold:
+            return scenario_prompt_for(scenario.profile_id)
+        return ""
+
     def _delegation_plan(
-        self, prompt: str, profile: RepoProfile, *, plan_only: bool
+        self,
+        prompt: str,
+        profile: RepoProfile,
+        scenario: ScenarioDecision,
+        *,
+        plan_only: bool,
     ) -> tuple[Any, str, bool]:
+        """决定执行路径（direct / orchestrated）与是否允许内联委派。
+
+        返回 `(policy, execution_mode, inline_delegation)`。优先级：配置覆盖 →
+        用户场景档位 → 按仓库规模与宽度先验判定。`plan_only` 永不进入
+        orchestrated（只出计划不跑 worker）；编排模式下关闭内联委派，避免
+        同一片代码被探索两次且两套预算互不相干。
+        """
         policy = delegation_policy(profile, self.settings)
         execution_mode = "direct"
-        if (
+        override = str(self.settings.workflow_override or "auto").strip().lower()
+        force_direct = bool(
+            scenario.source == "user"
+            and scenario.profile.allowed_workflows == ("direct",)
+        )
+        if override == "direct" or force_direct:
+            execution_mode = "direct"
+        elif override == "orchestrated":
+            if not plan_only and self.settings.orchestrator_enabled:
+                execution_mode = "orchestrated"
+        elif (
             not plan_only
             and should_orchestrate(
                 prompt,
                 profile,
                 self.settings,
                 prior=self._width_prior,
+                min_files=(
+                    scenario.profile.min_files
+                    if scenario.source == "user"
+                    else None
+                ),
             )
         ):
             execution_mode = "orchestrated"
@@ -663,13 +778,28 @@ class AgentRuntime(
         )
         return policy, execution_mode, inline_delegation
 
+    def _scenario_overrides_for_run(self) -> dict[str, ScenarioProfile]:
+        """读取一次覆盖文件；损坏时回退内置 profile，不阻断运行。"""
+        if self._scenario_overrides_loaded:
+            return self._scenario_overrides
+        self._scenario_overrides_loaded = True
+        path = str(self.settings.scenario_config_path or "").strip()
+        if not path:
+            return self._scenario_overrides
+        try:
+            self._scenario_overrides = load_overrides(path)
+        except ScenarioConfigError as exc:
+            self._scenario_config_error = str(exc)
+            self._scenario_overrides = {}
+        return self._scenario_overrides
+
     def _prepare_run_sync(
         self,
         prompt: str,
         thread_id: str,
         run_id: str,
         want_profile: bool,
-    ) -> tuple[list[Any], str, RepoProfile, str]:
+    ) -> tuple[list[Any], str, RepoProfile, str, str, ScenarioDecision]:
         """run 启动阶段的同步 I/O 集中到这里，由调用方下放到线程。
 
         `begin_run` 必须排在最前面（清理旧指令），随后才是可能数秒的
@@ -682,6 +812,7 @@ class AgentRuntime(
             )
         memories = self._load_memories_for_run(prompt, thread_id)
         instructions = self._load_project_instructions()
+        skills_index = self._load_skills_index(prompt)
         profile = self._repo_profile() if want_profile else RepoProfile()
         attachments = self._attachment_inventory(thread_id)
         if not self._width_prior_loaded:
@@ -689,11 +820,40 @@ class AgentRuntime(
                 self.settings.resolved_audit_dir / "width_prior.json"
             )
             self._width_prior_loaded = True
-        return memories, instructions, profile, attachments
+        # 附件清单里可能只有文件名（例如上传了 PDF 但没在正文里说）。
+        # 场景解析是只读观测，把清单并入信号文本不会改变执行路径。
+        scenario = resolve_scenario(
+            f"{prompt}\n{attachments}",
+            file_count=profile.file_count,
+            requested=str(self.settings.scenario_profile or "auto"),
+            overrides=self._scenario_overrides_for_run(),
+        )
+        if self._scenario_config_error:
+            # 覆盖文件不可用是观测信息，不应阻断运行；审计失败也按同一条
+            # 降级路径吞掉（与记忆加载一致）。
+            with suppress(Exception):
+                self._audit(
+                    AuditRecord(
+                        ts=now_iso(),
+                        kind=audit_models.RECOVERY,
+                        thread_id=thread_id,
+                        detail=truncate(
+                            "场景覆盖文件不可用，已回退内置 profile："
+                            + self._scenario_config_error
+                        ),
+                    )
+                )
+        return memories, instructions, profile, attachments, skills_index, scenario
 
     async def _run_unlocked(
         self, prompt: str, *, thread_id: str, plan_only: bool = False
     ) -> AsyncIterator[Event]:
+        """`run()` 的实际执行体：调用方已持有工作区锁与并发闸门。
+
+        负责准备输入（记忆/指令/技能索引/画像/附件/场景）、修复上一轮悬空
+        tool_calls、生成会话摘要与恢复提示，并把上一轮遗留的语义状态显式
+        归零后交给 `_stream()` 驱动图；本方法只转发事件，不自行收尾。
+        """
         # 新一轮先作废旧指令。**必须放在任何耗时初始化之前**：Web 在 run 的
         # SSE 响应建立后、TUI 在 _execute 一开始就能提交 /pause /cancel，
         # 而记忆读取、仓库画像探测、checkpoint 回读可能要数秒 —— 放到后面
@@ -704,7 +864,14 @@ class AgentRuntime(
         want_profile = bool(
             self.settings.explore_enabled or self.settings.orchestrator_enabled
         )
-        memories, instructions, profile, attachments = await asyncio.to_thread(
+        (
+            memories,
+            instructions,
+            profile,
+            attachments,
+            skills_index,
+            scenario,
+        ) = await asyncio.to_thread(
             self._prepare_run_sync,
             prompt,
             thread_id,
@@ -712,8 +879,9 @@ class AgentRuntime(
             want_profile,
         )
         policy, execution_mode, inline_delegation = self._delegation_plan(
-            prompt, profile, plan_only=plan_only
+            prompt, profile, scenario, plan_only=plan_only
         )
+        scenario_prompt = self._active_scenario_prompt(scenario)
 
         # 上一次 checkpoint 的消息有两个用途：
         # 1) 补上崩溃前没有返回的 tool_calls，否则同一 thread 重跑时
@@ -764,6 +932,8 @@ class AgentRuntime(
             "dirty": False,
             "run_dirty": False,
             "file_dirty": False,
+            "code_dirty": False,
+            "require_code_write": False,
             "write_expected": False,
             "write_gate_nudged": False,
             # checkpoint 会保留上一轮没有被覆盖的键。这些语义状态必须在
@@ -805,8 +975,9 @@ class AgentRuntime(
             "budget_abort": {},
             "estimation_card": {},
             "context_trim": {},
-            # 上一轮的 grounding 计数不能串到下一轮；respond 收尾时会重新写入。
+            # 上一轮的 grounding 计数/语义核对不能串到下一轮；respond 会重新写入。
             "grounding_evidence": {},
+            "grounding_judge": {},
             # 编排合并补丁后由 scheduler 置位；新一轮必须复位。
             "pending_verification": False,
             # 修复轮（RFC-0008）：每轮 run 从零开始。
@@ -817,10 +988,20 @@ class AgentRuntime(
             "force_workflow": "",
             # 本轮改过的文件会累积到这里，act 据此提醒「旧读取已过期」
             "stale_paths": [],
+            # 经 shell 修改、无快照的路径；review 会给出可见告警。
+            "shell_mutated_paths": [],
             "approvals": {},
             # 每轮都从文件重新读：会话中途 /remember 加的事实应当立刻生效
             "memories": memories,
             "project_instructions": instructions,
+            # 索引每轮重算；正文只在 skill_read 时读取。
+            "skills_index": skills_index,
+            # 场景画像（RFC-0013）：P0 只用于观测；未配置时等价 general。
+            "scenario": scenario.profile_id,
+            "scenario_source": scenario.source,
+            "scenario_signals": list(scenario.signals),
+            # 空串表示不注入场景提示（general 或规则置信度不足）。
+            "scenario_prompt": scenario_prompt,
             "repo_profile": {
                 "file_count": profile.file_count,
                 "test_file_count": profile.test_file_count,
@@ -936,6 +1117,7 @@ class AgentRuntime(
         return {"run_deadline_at": deadline + elapsed}
 
     async def _fail_resume(self, thread_id: str, detail: str) -> None:
+        """记录恢复失败的审计，并遗忘该 thread 的运行时状态。"""
         try:
             self._audit(
                 AuditRecord(

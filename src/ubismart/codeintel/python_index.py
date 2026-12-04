@@ -33,6 +33,13 @@ _PACKAGE_ROOTS = {"src", "lib"}
 
 @dataclass(slots=True)
 class PythonIndex:
+    """静态 Python 索引：import 图、模块→文件映射、符号与测试标记。
+
+    只做静态近似：动态 import、条件 import 与包根歧义都可能让结果偏保守；
+    `unparsed` / `dynamic` 记录了无法可靠建图的文件，影响分析遇到它们
+    必须回退全量验证。
+    """
+
     # path -> 该文件 import 的模块名（绝对/相对已归一化）
     imports: dict[str, frozenset[str]] = field(default_factory=dict)
     # module name -> 文件 path（一个模块可能有 src/pkg 与 pkg 两种写法）
@@ -46,15 +53,18 @@ class PythonIndex:
     dynamic: set[str] = field(default_factory=set)
 
     def module_candidates(self, path: str) -> set[str]:
+        """返回该文件可能对应的模块名集合（如 `pkg.mod` 与 `mod`）。"""
         return set(_module_candidates(path))
 
     def modules_for_paths(self, paths: Iterable[str]) -> set[str]:
+        """对多个文件取模块名并集，用于反向依赖的游标。"""
         result: set[str] = set()
         for path in paths:
             result.update(_module_candidates(path))
         return result
 
     def importers_of(self, modules: set[str]) -> set[str]:
+        """返回 import 了给定模块（含子模块）的文件集合。"""
         found: set[str] = set()
         for path, imported in self.imports.items():
             if any(_import_matches(item, modules) for item in imported):
@@ -63,6 +73,10 @@ class PythonIndex:
 
 
 def _module_candidates(path: str) -> list[str]:
+    """把文件路径转成可能的模块名，`__init__.py` 归一到包，去掉包根前缀。
+
+    例如 `src/pkg/mod.py` → `["src.pkg.mod", "pkg.mod"]`。
+    """
     text = str(path).replace("\\", "/").lstrip("./")
     if not text.endswith(".py"):
         return []
@@ -85,12 +99,14 @@ def _module_candidates(path: str) -> list[str]:
 
 
 def _package_of(candidate: str, path: str) -> str:
+    """取候选模块所属的包名：`__init__.py` 自身即包，其余去掉最后一段。"""
     if path.replace("\\", "/").endswith("/__init__.py") or path == "__init__.py":
         return candidate
     return candidate.rsplit(".", 1)[0] if "." in candidate else ""
 
 
 def _resolve_relative(candidate: str, path: str, level: int, module: str | None) -> str:
+    """把相对 import 的 `level` 与 `module` 解析成绝对模块名。"""
     package = _package_of(candidate, path)
     parts = [part for part in package.split(".") if part]
     # level=1 表示当前包，level=2 表示上一级
@@ -103,6 +119,7 @@ def _resolve_relative(candidate: str, path: str, level: int, module: str | None)
 
 
 def _imports_of(tree: ast.AST, path: str) -> set[str]:
+    """收集文件的全部 import 目标（绝对与相对，相对已解析成绝对）。"""
     candidates = _module_candidates(path)
     found: set[str] = set()
     for node in ast.walk(tree):
@@ -158,6 +175,7 @@ def _dynamic_import_targets(tree: ast.AST) -> tuple[set[str], bool]:
 
 
 def _symbols_of(tree: ast.AST) -> list[str]:
+    """提取顶层类/函数摘要字符串，形如 `class Foo` / `def bar`。"""
     symbols: list[str] = []
     for node in getattr(tree, "body", []):
         if isinstance(node, ast.ClassDef):
@@ -169,12 +187,18 @@ def _symbols_of(tree: ast.AST) -> list[str]:
 
 
 def _is_test_file(path: str) -> bool:
+    """按文件名判断是否测试文件（`test_*.py` 或 `*_test.py`）。"""
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
     return name.startswith("test_") or name.endswith("_test.py")
 
 
 def parse_python_source(path: str, source: str) -> dict[str, object]:
-    """解析单个文件；结果可直接缓存，供增量索引复用。"""
+    """解析单个文件；结果可直接缓存，供增量索引复用。
+
+    返回的字典包含 path/imports/symbols/dynamic/unparsed/test 字段，
+    与 `build_index_from_entries` 的输入约定一致。语法错误时不抛异常，
+    而是标记 `unparsed=True`，让上层回退全量验证。
+    """
     normalized = str(path).replace("\\", "/").lstrip("./")
     entry: dict[str, object] = {
         "path": normalized,
@@ -201,6 +225,7 @@ def parse_python_source(path: str, source: str) -> dict[str, object]:
 def build_index_from_entries(
     entries: Iterable[dict[str, object]],
 ) -> PythonIndex:
+    """从已解析的条目聚合出 `PythonIndex`（导入图、模块映射、测试集）。"""
     index = PythonIndex()
     for raw in entries:
         normalized = str(raw.get("path", ""))
@@ -224,6 +249,7 @@ def build_index_from_entries(
 
 
 def build_index(sources: dict[str, str]) -> PythonIndex:
+    """解析 `{路径: 源码}` 并构建索引；语法错误文件进入 `unparsed`。"""
     return build_index_from_entries(
         parse_python_source(path, source)
         for path, source in sources.items()
@@ -231,6 +257,7 @@ def build_index(sources: dict[str, str]) -> PythonIndex:
 
 
 def _import_matches(imported: str, modules: set[str]) -> bool:
+    """imported 与目标模块是否同源（相等或互为前缀的父子模块）。"""
     for module in modules:
         if imported == module:
             return True

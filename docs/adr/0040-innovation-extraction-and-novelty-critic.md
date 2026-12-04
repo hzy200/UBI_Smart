@@ -3,6 +3,7 @@
 - **Status**：accepted
 - **Date**：2026-10-31
 - **Deciders**：项目作者
+- **Note**：编号按主题引入顺序分配；本文定稿早于 ADR-0039（2026-11-02），编号不代表日期顺序。
 - **Owner**：项目作者
 - **Related**：[RFC-0009](../rfc/0009-deep-workflows-and-knowledge-artifacts.md)、
   [ADR-0038](0038-structured-document-matrix-and-attribution.md)、

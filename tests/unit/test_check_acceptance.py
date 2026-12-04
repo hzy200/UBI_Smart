@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture(scope="module")
 def guard():
+    """把 scripts/ 加入导入路径并导入 check_acceptance 模块。"""
     sys.path.insert(0, str(ROOT / "scripts"))
     import check_acceptance
 
@@ -22,6 +23,7 @@ def guard():
 
 
 def _write(tmp_path: Path, criteria: list[dict]) -> Path:
+    """把 criteria 列表写成 YAML 台账并返回路径。"""
     import yaml
 
     path = tmp_path / "criteria.yaml"
@@ -35,6 +37,7 @@ def _write(tmp_path: Path, criteria: list[dict]) -> Path:
 
 
 def test_clean_ledger_passes(guard, tmp_path) -> None:
+    """自动化/声明/计划三类条目都合规时零错误，且统计正确。"""
     path = _write(
         tmp_path,
         [
@@ -64,6 +67,7 @@ def test_entry_without_tests_or_note_is_rejected(guard, tmp_path) -> None:
 
 
 def test_blank_note_is_not_a_declaration(guard, tmp_path) -> None:
+    """空白 note 不算声明覆盖方式，仍报未声明。"""
     path = _write(tmp_path, [{"id": "REQ-01", "tests": [], "note": "   "}])
 
     errors, _ = guard.check(path)
@@ -72,6 +76,7 @@ def test_blank_note_is_not_a_declaration(guard, tmp_path) -> None:
 
 
 def test_duplicate_id_is_rejected(guard, tmp_path) -> None:
+    """台账内重复 id 会被报错。"""
     path = _write(
         tmp_path,
         [

@@ -26,15 +26,26 @@ class LeaseHeld(RuntimeError):
 
 
 def _now() -> datetime:
+    """返回当前 UTC 时间。"""
     return datetime.now(UTC)
 
 
 def _fmt(value: datetime) -> str:
+    """把时间格式化为带微秒的 ISO 字符串。"""
     return value.isoformat(timespec="microseconds")
 
 
 class RunLeaseStore:
+    """跨实例的会话运行租约表 `run_leases` 的读写入口。
+
+    一个 `session_key`（通常是 `user:thread`）同一时刻只允许一个活跃 run。
+    A2 在转发 run/resume 前调用 `acquire` 抢占，抢不到就拒绝重复启动；
+    A2 崩溃后无需人工介入，过期行会被 TTL 或启动对账回收。
+    本层只保证“不重复启动”，不替代 A3 的进程内运行判断。
+    """
+
     def __init__(self, engine: Engine) -> None:
+        """保存数据库引擎。"""
         self.engine = engine
 
     def acquire(
@@ -45,6 +56,15 @@ class RunLeaseStore:
         ttl_s: int = 120,
         lease_id: str = "",
     ) -> str:
+        """抢占会话租约，返回本次持有的 `lease_id`。
+
+        参数：`session_key` 非空；`owner` 记归属实例/用户便于运维排查；
+        `ttl_s` 为租约有效期（最小 1 秒）；`lease_id` 留空则自动生成。
+        并发语义：抢占、续期不依赖 `SELECT ... FOR UPDATE`，而是用条件
+        UPDATE/INSERT 在单条语句里完成判定与写入；主键冲突按 fail closed
+        视为已被其他实例抢占。抢不到时抛 `LeaseHeld`。
+        """
+        key = str(session_key or "").strip()
         key = str(session_key or "").strip()
         if not key:
             raise ValueError("session_key 不能为空")
@@ -96,6 +116,7 @@ class RunLeaseStore:
         return lease
 
     def renew(self, session_key: str, lease_id: str, *, ttl_s: int = 120) -> bool:
+        """续期；返回 False 表示租约已不属于自己（被抢占或已释放）。"""
         now = _now()
         statement = (
             update(RunLease)
@@ -114,6 +135,7 @@ class RunLeaseStore:
             return bool(result.rowcount)
 
     def release(self, session_key: str, lease_id: str) -> bool:
+        """主动释放自己持有的租约；`lease_id` 不匹配则不删（防误删他人租约）。"""
         statement = delete(RunLease).where(
             RunLease.session_key == str(session_key),
             RunLease.lease_id == str(lease_id),
@@ -123,6 +145,7 @@ class RunLeaseStore:
             return bool(result.rowcount)
 
     def force_release(self, session_key: str) -> bool:
+        """管理员强制释放整条会话的租约（不校验 lease_id），用于卡死恢复。"""
         statement = delete(RunLease).where(
             RunLease.session_key == str(session_key)
         )
@@ -131,6 +154,10 @@ class RunLeaseStore:
             return bool(result.rowcount)
 
     def active(self, session_key: str) -> dict | None:
+        """返回未过期的活跃租约；不存在或已过期返回 None。
+
+        只读快照，不做抢占；调用方判断后可再走 `acquire` 的原子路径。
+        """
         with Session(self.engine) as session:
             row = session.get(RunLease, str(session_key))
             if row is None:
@@ -146,6 +173,7 @@ class RunLeaseStore:
             }
 
     def purge_expired(self) -> int:
+        """删除所有已过期租约，返回删除行数；启动对账调用。"""
         statement = delete(RunLease).where(
             RunLease.expires_at <= _fmt(_now())
         )
@@ -154,6 +182,7 @@ class RunLeaseStore:
             return int(result.rowcount or 0)
 
     def list_active(self, owner: str = "") -> list[dict]:
+        """列出未过期租约；可按 `owner` 过滤，用于运维/管理端查看。"""
         with Session(self.engine) as session:
             statement = select(RunLease).where(
                 RunLease.expires_at > _fmt(_now())
@@ -188,6 +217,7 @@ class LeaseHeartbeat:
         ttl_s: int = 120,
         interval_s: float | None = None,
     ) -> None:
+        """保存租约续期参数并换算合理的续期间隔。"""
         self.store = store
         self.session_key = session_key
         self.lease_id = lease_id
@@ -201,6 +231,7 @@ class LeaseHeartbeat:
         self.lost = False
 
     async def _run(self) -> None:
+        """周期性续租；租约被抢占时记录并停止。"""
         while True:
             await asyncio.sleep(self.interval_s)
             try:
@@ -223,16 +254,19 @@ class LeaseHeartbeat:
                 return
 
     async def start(self) -> None:
+        """启动后台续租任务；重复调用不创建多个任务。"""
         if self._task is None:
             self._task = asyncio.create_task(self._run())
 
     def stop_now(self) -> None:
+        """同步取消后台续租任务，不等待其退出。"""
         task = self._task
         self._task = None
         if task is not None:
             task.cancel()
 
     async def stop(self) -> None:
+        """取消并等待后台续租任务退出。"""
         task = self._task
         self.stop_now()
         if task is not None:

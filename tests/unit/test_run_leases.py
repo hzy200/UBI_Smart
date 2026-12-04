@@ -19,6 +19,7 @@ from ubismart.web.services import AgentGateway, _terminal_marker
 
 @pytest.fixture()
 def store(tmp_path) -> RunLeaseStore:
+    """构造临时 SQLite 并建表，返回租约存储。"""
     engine = create_engine(
         f"sqlite:///{tmp_path / 'control.db'}", future=True
     )
@@ -27,6 +28,7 @@ def store(tmp_path) -> RunLeaseStore:
 
 
 def test_acquire_and_release(store: RunLeaseStore) -> None:
+    """获取租约后 active 可见，释放后消失。"""
     lease = store.acquire("alice:t1", "a2-1", ttl_s=60)
     assert lease
     assert store.active("alice:t1")["lease_id"] == lease
@@ -35,12 +37,14 @@ def test_acquire_and_release(store: RunLeaseStore) -> None:
 
 
 def test_second_acquire_is_rejected(store: RunLeaseStore) -> None:
+    """同一会话第二个租约请求抛 LeaseHeld。"""
     store.acquire("alice:t1", "a2-1", ttl_s=60)
     with pytest.raises(LeaseHeld):
         store.acquire("alice:t1", "a2-2", ttl_s=60)
 
 
 def test_same_lease_id_can_reacquire(store: RunLeaseStore) -> None:
+    """相同 lease_id 可重复获取（幂等续用）。"""
     first = store.acquire(
         "alice:t1", "a2-1", ttl_s=60, lease_id="same"
     )
@@ -51,6 +55,7 @@ def test_same_lease_id_can_reacquire(store: RunLeaseStore) -> None:
 
 
 def test_expired_lease_can_be_taken(store: RunLeaseStore) -> None:
+    """过期租约不再 active，可被新实例取代。"""
     lease = store.acquire("alice:t1", "a2-1", ttl_s=1)
     engine = store.engine
     past = (
@@ -68,6 +73,7 @@ def test_expired_lease_can_be_taken(store: RunLeaseStore) -> None:
 
 
 def test_renew_and_force_release(store: RunLeaseStore) -> None:
+    """正确 lease 可续租、错误 lease 拒绝；force_release 无条件释放。"""
     lease = store.acquire("alice:t1", "a2-1", ttl_s=60)
     assert store.renew("alice:t1", lease, ttl_s=120) is True
     assert store.renew("alice:t1", "wrong", ttl_s=120) is False
@@ -76,6 +82,7 @@ def test_renew_and_force_release(store: RunLeaseStore) -> None:
 
 
 def test_purge_expired(store: RunLeaseStore) -> None:
+    """清理过期租约返回条数，active 列表随之清空。"""
     store.acquire("alice:t1", "a2-1", ttl_s=1)
     engine = store.engine
     past = (
@@ -90,6 +97,7 @@ def test_purge_expired(store: RunLeaseStore) -> None:
 
 
 def test_lease_conflict_detail_points_to_stream() -> None:
+    """冲突详情指向流式地址；同 lease 幂等、异 lease 非幂等。"""
     detail = lease_conflict_detail(
         "t1", "k1", {"lease_id": "k1"}
     )
@@ -129,6 +137,7 @@ def test_concurrent_acquire_grants_exactly_one_lease(tmp_path) -> None:
     barrier = threading.Barrier(4)
 
     def _worker(index: int) -> None:
+        """并发工作者：对齐屏障后抢租约，分别收集成功/被拒/异常。"""
         try:
             with confirmed_writes(
                 actor="test", action="concurrency", source="test"
@@ -158,6 +167,7 @@ def test_concurrent_acquire_grants_exactly_one_lease(tmp_path) -> None:
 
 
 def test_terminal_marker_detection() -> None:
+    """结束/审批/暂停事件视为终止标记，普通 token 不是。"""
     assert _terminal_marker(b'data: {"type": "run_finished"}')
     assert _terminal_marker(b'data: {"type":"approval_requested"}')
     assert _terminal_marker(
@@ -167,11 +177,15 @@ def test_terminal_marker_detection() -> None:
 
 
 class _CountingRenew:
+    """续租桩：统计 renew 调用次数并可设定返回值。"""
+
     def __init__(self, result: bool = True) -> None:
+        """保存固定返回值并初始化调用计数。"""
         self.result = result
         self.calls = 0
 
     def renew(self, _key: str, _lease: str, *, ttl_s: int) -> bool:
+        """累加调用次数并返回预设结果。"""
         self.calls += 1
         return self.result
 
@@ -181,6 +195,7 @@ def test_lease_heartbeat_renews_independently() -> None:
     fake = _CountingRenew()
 
     async def scenario() -> tuple[int, int]:
+        """启动心跳、等待若干周期后停止，返回运行中与停止后的续租次数。"""
         heartbeat = LeaseHeartbeat(
             fake, "alice:t1", "lease-1", ttl_s=3, interval_s=0.02
         )
@@ -197,9 +212,11 @@ def test_lease_heartbeat_renews_independently() -> None:
 
 
 def test_lease_heartbeat_marks_lost() -> None:
+    """续租失败时心跳把租约标记为 lost。"""
     fake = _CountingRenew(result=False)
 
     async def scenario() -> bool:
+        """启动心跳并轮询到 lost 或超时，返回最终 lost 状态。"""
         heartbeat = LeaseHeartbeat(
             fake, "alice:t1", "lease-1", ttl_s=3, interval_s=0.01
         )
@@ -220,12 +237,16 @@ def test_proxy_releases_on_stream_end_without_terminal_marker() -> None:
     fired: list[str] = []
 
     class _Stream:
+        """流式响应桩：返回固定状态码并产出单个 token 事件。"""
+
         status_code = 200
 
         async def aiter_bytes(self):  # noqa: ANN202
+            """逐块产出非终止的 assistant_token 事件。"""
             yield b'data: {"type": "assistant_token"}\n\n'
 
     async def scenario() -> None:
+        """在无终止标记时走完代理流，验证 on_terminal 仍被触发。"""
         gateway = object.__new__(AgentGateway)
         response = await gateway.proxy(
             _Stream(),

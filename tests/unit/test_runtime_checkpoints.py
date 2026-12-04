@@ -19,18 +19,22 @@ from ubismart.runtime import AgentRuntime
 
 
 class _State(TypedDict):
+    """仅含消息列表的最小图状态。"""
     messages: Annotated[list, add_messages]
 
 
 def _node_a(state: _State) -> dict:
+    """向状态追加一条消息 a。"""
     return {"messages": [HumanMessage(content="a")]}
 
 
 def _node_b(state: _State) -> dict:
+    """向状态追加一条消息 b。"""
     return {"messages": [HumanMessage(content="b")]}
 
 
 def _tiny_graph(checkpointer) -> object:  # noqa: ANN001
+    """只含 a→b→END 的极小图，替代真实 Agent 图。"""
     graph = StateGraph(_State)
     graph.add_node("a", _node_a)
     graph.add_node("b", _node_b)
@@ -41,7 +45,9 @@ def _tiny_graph(checkpointer) -> object:  # noqa: ANN001
 
 
 def test_checkpoint_prune_keeps_latest(tmp_path) -> None:
+    """prune 按上限裁剪旧 checkpoint，最新一条仍然可读。"""
     async def _main() -> None:
+        """运行多轮图并裁剪旧 checkpoint。"""
         store = CheckpointStore(str(tmp_path / "cp.sqlite"))
         app = _tiny_graph(await store.aopen())
         config = {"configurable": {"thread_id": "t"}}
@@ -66,16 +72,20 @@ def test_checkpoint_prune_keeps_latest(tmp_path) -> None:
 
 
 def test_fork_and_rewind(monkeypatch, tmp_path) -> None:
+    """fork 复制出独立 thread 且历史一致；rewind 回退会让消息变少。"""
     async def _main() -> None:
+        """驱动 fork 与 rewind 的异步场景。"""
         runtime = AgentRuntime(
             Settings(_env_file=None, checkpoint_path=str(tmp_path / "rt.sqlite"))
         )
         app = _tiny_graph(MemorySaver())
 
         async def _fake_graph() -> object:
+            """返回预编译图，避免真实建图。"""
             return app
 
         async def _fake_checkpointer() -> object:
+            """返回预编译图的 checkpointer。"""
             return app.checkpointer
 
         monkeypatch.setattr(runtime, "_ensure_graph", _fake_graph)

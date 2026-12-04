@@ -1,4 +1,8 @@
-"""RFC-0001：A3 对工作区路径的最终校验。"""
+"""RFC-0001：A3 对工作区路径的最终校验。
+
+验证注册表开启时只接受允许根下的 workspace（越界 403、未配根 400），
+关闭时保持旧行为；host 工作区不跳过校验，但空 workspace 不被误判越界。
+"""
 
 from __future__ import annotations
 
@@ -16,20 +20,27 @@ TOKEN = "tok"
 
 
 class _Runtime:
+    """最小 runtime 桩：只提供路由会触达的只读方法。"""
+
     def __init__(self, *_args, **_kwargs) -> None:
+        """忽略参数，仅作最小 runtime。"""
         pass
 
     def list_snapshots(self, limit: int = 20):
+        """返回空快照列表。"""
         return []
 
     async def history(self, _thread_id, *, limit=None, offset=0):
+        """返回空历史。"""
         return []
 
     async def aclose(self) -> None:
+        """空实现地关闭 runtime。"""
         return None
 
 
 def _settings(tmp_path, **kwargs) -> Settings:
+    """构造隔离的 Settings 并允许按字段覆盖。"""
     base = Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -42,6 +53,7 @@ def _settings(tmp_path, **kwargs) -> Settings:
 
 
 def _app(tmp_path, **kwargs) -> TestClient:
+    """构建注入了最小 runtime 的测试客户端。"""
     settings = _settings(tmp_path, **kwargs)
     return TestClient(
         agent_server.create_agent_app(
@@ -53,6 +65,7 @@ def _app(tmp_path, **kwargs) -> TestClient:
 def _headers(
     workspace: str, workspace_id: str = ""
 ) -> dict[str, str]:
+    """构造带 Bearer 与 workspace 上下文的请求头。"""
     return {
         "Authorization": f"Bearer {TOKEN}",
         "X-Agent-Context": AgentContext(
@@ -62,6 +75,7 @@ def _headers(
 
 
 def _host_headers(workspace: str) -> dict[str, str]:
+    """构造 host 类型 workspace 上下文的请求头。"""
     return {
         "Authorization": f"Bearer {TOKEN}",
         "X-Agent-Context": AgentContext(
@@ -75,7 +89,10 @@ def _host_headers(workspace: str) -> dict[str, str]:
 
 
 class _FakeCaller:
+    """acceptor 返回的调用器桩：本文件只关心路径校验，返回空即够。"""
+
     def call(self, *_args, **_kwargs) -> dict:
+        """返回空响应，本文件不关心调用内容。"""
         return {}
 
 
@@ -99,6 +116,7 @@ def _host_app(tmp_path, monkeypatch, **kwargs) -> TestClient:
 
 
 def test_registry_accepts_path_inside_allowed_root(tmp_path) -> None:
+    """workspace 位于配置根之内时放行。"""
     client = _app(
         tmp_path,
         workspace_registry=True,
@@ -113,6 +131,7 @@ def test_registry_accepts_path_inside_allowed_root(tmp_path) -> None:
 
 
 def test_registry_rejects_path_outside_allowed_root(tmp_path) -> None:
+    """workspace 越出配置根（如 /etc）时返回 403。"""
     client = _app(
         tmp_path,
         workspace_registry=True,
@@ -127,6 +146,7 @@ def test_registry_rejects_path_outside_allowed_root(tmp_path) -> None:
 
 
 def test_registry_requires_configured_root(tmp_path) -> None:
+    """注册表开启却没配根时 fail-closed，返回 400。"""
     client = _app(tmp_path, workspace_registry=True, workspace_root="")
     response = client.get(
         "/v1/snapshots",
@@ -152,6 +172,7 @@ def test_history_ignores_workspace_root(tmp_path) -> None:
 
 
 def test_registry_off_keeps_legacy_behavior(tmp_path) -> None:
+    """注册表关闭时沿用旧逻辑：A3 自行创建工作区，不受根校验限制。"""
     client = _app(tmp_path, workspace_registry=False)
     # 注册表关闭时 A3 会创建 workspace。A3 是 Linux 语义，workspace 必须是
     # POSIX 绝对路径；用 /tmp 下的唯一目录，避免 /srv 的写权限问题。
@@ -185,6 +206,7 @@ def test_registry_accepts_host_path_inside_allowed_root(
 def test_registry_rejects_host_path_outside_allowed_root(
     tmp_path, monkeypatch
 ) -> None:
+    """host 工作区越出配置根时同样返回 403。"""
     client = _host_app(
         tmp_path,
         monkeypatch,
@@ -268,6 +290,7 @@ def test_host_workspace_lexical_fallback() -> None:
 
 
 def test_agent_context_header_roundtrip_keeps_workspace_id() -> None:
+    """AgentContext 编解码往返后 workspace_id 与 workspace 都不丢。"""
     header = AgentContext(
         tenant="t", user="u", workspace="/srv/ws/x", workspace_id="wid"
     ).to_header()

@@ -9,6 +9,7 @@ import logging
 
 from ubismart.platform.observability import note_silent_failure
 
+# runtime 包内共享的日志器；best-effort 失败统一经 `_swallow_audit` 告警。
 _LOG = logging.getLogger("ubismart.runtime")
 
 def _swallow_audit(site: str, exc: BaseException) -> None:

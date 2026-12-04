@@ -19,6 +19,9 @@
 - **命令名只读 ≠ 参数只读**：`sort -o`、`tree -o`、`yq -i`、`uniq IN OUT`、
   `xxd IN OUT`、`date -s` 以及 sed 的组合短选项（`-ni`/`-ri`/`-Ei`/`-i.bak`）
   都必须按 MUTATE 处理；新增 READ_ONLY_COMMANDS 时要同时检查它的写选项。
+- **只读 ≠ 不泄露隐私**：`whoami`/`id`/`uname`/`hostname`/`nproc`/`free`/`df`
+  读取本机系统/网络指纹，一律按 L3 人工确认（见 `SENSITIVE_INFO_COMMANDS`）。
+  新增只读白名单命令前，先确认它不会暴露主机名、IP、内核、用户或资源布局。
 - 无法解析的一律降级为 L2（`_classify` 的兜底）。**不要改成"解析失败就放行"**。
 - `cp` / `ln` / `mv` 刻意**不**自动放行：它们能绕过文件工具的精确替换、diff 与写前备份。
 - 路径校验是**双重**的：词法归一化（`pathguard`）+ 沙箱内 `realpath`（`fs`），

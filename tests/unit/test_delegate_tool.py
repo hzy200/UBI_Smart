@@ -24,11 +24,15 @@ from ubismart.tools.delegate import DELEGATE_EXPLORE, build_delegate_tool
 
 
 class _FakeTool:
+    """记录是否被真正 invoke 的假工具。"""
+
     def __init__(self, name: str) -> None:
+        """记录工具名并初始化未调用标记。"""
         self.name = name
         self.invoked = False
 
     def invoke(self, args: dict[str, Any], config: Any = None) -> str:
+        """标记已被调用并返回固定结果。"""
         self.invoked = True
         return "ok"
 
@@ -40,6 +44,7 @@ def _state(
     delegation_budget: int = 6,
     plan_kinds: list[str] | None = None,
 ) -> dict[str, Any]:
+    """构造含一次委派调用与预算字段的图状态。"""
     call = AIMessage(
         content="",
         tool_calls=[
@@ -63,14 +68,17 @@ def _state(
 
 
 def _run(node, state: dict[str, Any], config: Any = None):  # noqa: ANN001
+    """同步执行异步 tools 节点。"""
     return asyncio.run(node(state, config))
 
 
 def test_delegate_is_registered_as_read_only() -> None:
+    """delegate_explore 在审批分级里是只读，不会触发额外审批。"""
     assert tool_level(DELEGATE_EXPLORE, {}) == CommandLevel.READ
 
 
 def test_delegate_tool_schema_and_host_only_invocation() -> None:
+    """工具暴露 goal/paths/reason，但直接 invoke 会被拒绝：只能由宿主执行。"""
     tool = build_delegate_tool()
     assert tool.name == DELEGATE_EXPLORE
     assert {"goal", "paths", "reason"} <= set(tool.args)
@@ -80,9 +88,11 @@ def test_delegate_tool_schema_and_host_only_invocation() -> None:
 
 
 def test_tools_node_intercepts_delegate_and_never_invokes_it() -> None:
+    """tools 节点拦截委派调用并交给 runner，产物落成 subagent artifact。"""
     calls: list[dict[str, Any]] = []
 
     async def runner(**kwargs: Any) -> SubAgentArtifact:
+        """记录调用参数并返回成功子智能体产物。"""
         calls.append(kwargs)
         return SubAgentArtifact(
             agent_id=f"explore:{kwargs['call_id']}",
@@ -110,7 +120,9 @@ def test_tools_node_intercepts_delegate_and_never_invokes_it() -> None:
 
 
 def test_delegate_budget_stops_further_calls() -> None:
+    """已达委派上限时不再调用 runner，返回上限提示。"""
     async def runner(**_kwargs: Any) -> SubAgentArtifact:
+        """预算耗尽时若被调用即失败。"""
         raise AssertionError("预算耗尽后不应再调用 runner")
 
     node = make_tools_node(
@@ -125,7 +137,9 @@ def test_delegate_budget_stops_further_calls() -> None:
 
 
 def test_delegate_is_rejected_when_the_cost_policy_disallows_it() -> None:
+    """成本策略关闭委派时直接拒绝，不调用 runner。"""
     async def runner(**_kwargs: Any) -> SubAgentArtifact:
+        """策略关闭时若被调用即失败。"""
         raise AssertionError("策略关闭时不应调用 runner")
 
     node = make_tools_node([build_delegate_tool()], delegate_runner=runner)
@@ -136,7 +150,9 @@ def test_delegate_is_rejected_when_the_cost_policy_disallows_it() -> None:
 
 
 def test_delegate_is_rejected_outside_an_explore_step() -> None:
+    """只有探索步允许委派，实现/验证步被拒绝。"""
     async def runner(**_kwargs: Any) -> SubAgentArtifact:
+        """实现/验证步若被调用即失败。"""
         raise AssertionError("实现/验证步不应调用 runner")
 
     node = make_tools_node([build_delegate_tool()], delegate_runner=runner)
@@ -147,7 +163,9 @@ def test_delegate_is_rejected_outside_an_explore_step() -> None:
 
 
 def test_delegate_budget_comes_from_the_cost_policy() -> None:
+    """预算取成本策略给出的较紧上限，而非节点的默认值。"""
     async def runner(**_kwargs: Any) -> SubAgentArtifact:
+        """预算耗尽时若被调用即失败。"""
         raise AssertionError("预算耗尽后不应调用 runner")
 
     node = make_tools_node(
@@ -160,6 +178,7 @@ def test_delegate_budget_comes_from_the_cost_policy() -> None:
 
 
 def test_delegate_without_runner_reports_disabled() -> None:
+    """没有配置 runner 时工具回报未启用，不抛异常。"""
     node = make_tools_node([build_delegate_tool()], delegate_runner=None)
     out = _run(node, _state())
 
@@ -168,6 +187,7 @@ def test_delegate_without_runner_reports_disabled() -> None:
 
 
 def _multi_state(count: int, *, delegate_calls: int = 0) -> dict[str, Any]:
+    """构造含多个并发委派调用的图状态。"""
     calls = [
         {
             "name": DELEGATE_EXPLORE,
@@ -192,6 +212,7 @@ def _multi_state(count: int, *, delegate_calls: int = 0) -> dict[str, Any]:
 
 
 def _subagent(call_id: str) -> SubAgentArtifact:
+    """按 call_id 生成成功子智能体产物。"""
     return SubAgentArtifact(
         agent_id=f"explore:{call_id}",
         parent_call_id=call_id,
@@ -206,6 +227,7 @@ def test_multiple_delegate_calls_run_concurrently() -> None:
     barrier = asyncio.Barrier(3)
 
     async def runner(**kwargs: Any) -> SubAgentArtifact:
+        """等待三个子智能体同时到达屏障后返回产物。"""
         await asyncio.wait_for(barrier.wait(), timeout=1)
         return _subagent(kwargs["call_id"])
 
@@ -227,9 +249,11 @@ def test_multiple_delegate_calls_run_concurrently() -> None:
 
 
 def test_concurrent_batch_respects_the_task_budget() -> None:
+    """并发批次受总委派预算约束，超出部分逐条拒绝。"""
     seen: list[str] = []
 
     async def runner(**kwargs: Any) -> SubAgentArtifact:
+        """记录实际执行的 call_id 并返回产物。"""
         seen.append(kwargs["call_id"])
         return _subagent(kwargs["call_id"])
 
@@ -275,6 +299,7 @@ def test_build_graph_with_explore_enabled_keeps_the_topology(monkeypatch) -> Non
 
 
 def test_async_tools_node_still_runs_normal_tools() -> None:
+    """接入委派逻辑后，普通工具仍按原路径正常执行。"""
     tool = _FakeTool("file_read")
     node = make_tools_node([tool])
     state = {

@@ -1,3 +1,5 @@
+"""沙箱路径守卫：Windows/WSL 互转、根限制与越界拒绝。"""
+
 from __future__ import annotations
 
 import pytest
@@ -18,27 +20,32 @@ ROOT = "/home/agent/ws"
 
 
 def test_win_to_wsl() -> None:
+    """Windows 路径转换为 /mnt 形式。"""
     assert win_to_wsl("D:\\proj\\src\\a.py") == "/mnt/d/proj/src/a.py"
     assert win_to_wsl("C:/tmp") == "/mnt/c/tmp"
     assert win_to_wsl("/already/posix") == "/already/posix"
 
 
 def test_win_to_wsl_rejects_relative() -> None:
+    """相对 Windows 路径被拒绝。"""
     with pytest.raises(SandboxPathError):
         win_to_wsl("proj\\src\\a.py")
 
 
 def test_wsl_to_win_roundtrip() -> None:
+    """/mnt 路径还原为 Windows 盘符路径，非 /mnt 保持不变。"""
     assert wsl_to_win("/mnt/d/proj/a.py") == "D:\\proj\\a.py"
     assert wsl_to_win("/home/agent/ws") == "/home/agent/ws"
 
 
 def test_normalize_relative_uses_cwd() -> None:
+    """相对路径按 cwd 归一化并折叠 ..。"""
     assert normalize_wsl("src/a.py", ROOT) == f"{ROOT}/src/a.py"
     assert normalize_wsl("./src/../src/a.py", ROOT) == f"{ROOT}/src/a.py"
 
 
 def test_is_within_boundaries() -> None:
+    """is_within 正确识别子路径与前缀伪装。"""
     assert is_within(f"{ROOT}/src/a.py", ROOT)
     assert is_within(ROOT, ROOT)
     # 前缀相同但并非子目录，必须判为越界
@@ -47,6 +54,7 @@ def test_is_within_boundaries() -> None:
 
 
 def test_ensure_inside_accepts_legit_path() -> None:
+    """合法子路径被接受。"""
     assert ensure_inside("src/a.py", ROOT, cwd=ROOT) == f"{ROOT}/src/a.py"
 
 
@@ -60,11 +68,13 @@ def test_ensure_inside_accepts_legit_path() -> None:
     ],
 )
 def test_ensure_inside_rejects_escape(path: str) -> None:
+    """各类越界/绝对/家目录路径被拒绝。"""
     with pytest.raises(SandboxPathError):
         ensure_inside(path, ROOT, cwd=ROOT)
 
 
 def test_null_byte_rejected() -> None:
+    """含 NUL 字节的路径被拒绝。"""
     with pytest.raises(SandboxPathError):
         ensure_inside("a\x00b", ROOT, cwd=ROOT)
 
@@ -72,6 +82,7 @@ def test_null_byte_rejected() -> None:
 # 配置层很容易把工作区写成 Windows 路径（AGENT_WSL_WORKSPACE=D:\proj）。
 # 若不归一化，工作区根自己都会被判成越界，所有命令全被拒。
 def test_windows_style_root_is_normalized() -> None:
+    """Windows 风格根被归一化，子路径也一并对齐。"""
     root = "D:\\proj\\ws"
     assert normalize_root(root) == "/mnt/d/proj/ws"
     assert ensure_inside("/mnt/d/proj/ws/src/a.py", root) == "/mnt/d/proj/ws/src/a.py"
@@ -79,6 +90,7 @@ def test_windows_style_root_is_normalized() -> None:
 
 
 def test_wsl_scheme_bypasses_msys_path_conversion() -> None:
+    """wsl: 前缀跳过 MSYS 路径转换。"""
     assert normalize_root("wsl:/home/hong/proj") == "/home/hong/proj"
     assert normalize_wsl("wsl:/home/hong/proj") == "/home/hong/proj"
     assert (
@@ -88,14 +100,17 @@ def test_wsl_scheme_bypasses_msys_path_conversion() -> None:
 
 
 def test_windows_style_child_path_is_normalized() -> None:
+    """Windows 风格子路径也被归一化。"""
     assert ensure_inside("D:\\proj\\ws\\a.py", "/mnt/d/proj/ws") == "/mnt/d/proj/ws/a.py"
 
 
 def test_windows_root_still_blocks_escape() -> None:
+    """归一化后仍阻止跨盘越界。"""
     with pytest.raises(SandboxPathError):
         ensure_inside("C:\\Windows\\system32", "D:\\proj\\ws")
 
 
 def test_normalize_root_rejects_relative() -> None:
+    """相对根路径被拒绝。"""
     with pytest.raises(SandboxPathError):
         normalize_root("proj/ws")

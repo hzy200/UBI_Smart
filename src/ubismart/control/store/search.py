@@ -21,12 +21,23 @@ from .base import _LOG
 
 
 class SearchMixin:
-    """`ControlStore` 的跨会话全文检索与索引维护。"""
+    """`ControlStore` 的跨会话全文检索与索引维护。
+
+    三条数据源合并成一份结果：会话正文（transcript，SQLite 用 FTS5、其余
+    回退 LIKE）、会话目录（标题 + 最后消息）、审计索引（kind/tool 等）。
+    按首次命中的 thread 去重并保序。FTS 不可用时静默回退 LIKE，检索功能
+    本身不因索引缺失而失败。
+    """
 
     @staticmethod
     def _search_row(
         thread_id: str, title: str, body: str, query: str
     ) -> dict[str, Any]:
+        """构造一条命中结果，围绕关键词截取带省略号的高亮片段。
+
+        找不到关键词时退化为正文前 160 字符；片段左右各留约 40/80 字符
+        上下文，并视是否截断补 `…`，避免把整段正文返回给前端。
+        """
         text_body = str(body or "")
         needle = str(query or "")
         index = text_body.lower().find(needle.lower()) if needle else -1
@@ -54,7 +65,13 @@ class SearchMixin:
         title: str = "",
         body: str = "",
     ) -> None:
-        """写入/更新跨会话搜索索引；SQLite 同步维护 FTS5。"""
+        """写入/更新跨会话搜索索引；SQLite 同步维护 FTS5。
+
+        语义：空 title/body 不覆盖旧值（局部更新），因此需要回读最终值再写
+        FTS，否则 FTS 会与主表不一致。主表写入与 FTS 写入是**两个独立事务**：
+        FTS 失败只记 warning，LIKE 回退仍可用。标题/正文分别截断到
+        160/20000 字符。
+        """
         scope = str(tenant or "")
         thread = str(thread_id or "")
         if not scope or not thread:
@@ -114,6 +131,12 @@ class SearchMixin:
     def _fts_rows(
         self, scope: str, needle: str, size: int
     ) -> list[Any]:
+        """在 SQLite FTS5 虚表上执行 MATCH 查询；失败/不适用时返回空列表。
+
+        仅 SQLite 且关键词长度 ≥3 时启用（trigram 分词器的最短匹配长度）；
+        关键词整体加双引号做短语匹配，内部双引号转义。任何异常（虚表缺失、
+        语法不支持）都吞掉由调用方回退 LIKE。
+        """
         if self.engine.dialect.name != "sqlite" or len(needle) < 3:
             return []
         fts_query = '"' + needle.replace('"', '""') + '"'
@@ -137,6 +160,7 @@ class SearchMixin:
             return []
 
     def _like_rows(self, scope: str, needle: str, size: int) -> list[Any]:
+        """对搜索索引表做 LIKE 兜底查询，返回 (thread_id, title, body) 元组。"""
         pattern = f"%{needle}%"
         with Session(self.engine) as session:
             indexed = session.scalars(
@@ -160,6 +184,7 @@ class SearchMixin:
         size: int,
         add: Any,
     ) -> None:
+        """把 transcript 正文命中通过 `add` 回调加入结果（FTS 优先，LIKE 兜底）。"""
         # 1) transcript 正文（FTS5/LIKE）
         rows = self._fts_rows(scope, needle, size)
         if not rows:
@@ -177,6 +202,7 @@ class SearchMixin:
             )
 
     def _add_session_hit(self, row: Any, needle: str, add: Any) -> None:
+        """把一条会话目录行加入结果；命中最后消息则展示它，否则展示标题。"""
         match_text = (
             row.last_message
             if needle.lower() in str(row.last_message).lower()
@@ -196,6 +222,11 @@ class SearchMixin:
         add: Any,
         merged: dict[str, dict[str, Any]],
     ) -> None:
+        """把审计索引命中加入结果；thread 尚未在 `merged` 中才补条目。
+
+        先批量回查缺失 thread 的会话标题，避免逐个 N+1 查询；命中只贡献
+        “审计：<kind> <tool> …” 的摘要片段。
+        """
         # 3) 审计索引：kind/tool/level/decision/thread_id
         audit_rows = session.scalars(
             select(ControlAuditIndex)
@@ -252,6 +283,11 @@ class SearchMixin:
         add: Any,
         merged: dict[str, dict[str, Any]],
     ) -> None:
+        """把会话目录命中（标题/最后消息）加入结果，并顺带处理审计索引。
+
+        覆盖没有 transcript 的旧会话；同一 Session 内先查目录、再查审计索引，
+        减少连接开销。
+        """
         pattern = f"%{needle}%"
         # 2) 会话目录：标题 + 最后消息（覆盖没有 transcript 的旧会话）
         with Session(self.engine) as session:
@@ -277,6 +313,11 @@ class SearchMixin:
     def search_sessions(
         self, tenant: str, query: str, *, limit: int = 20
     ) -> dict[str, Any]:
+        """跨会话检索：合并 transcript / 目录 / 审计三路命中并去重。
+
+        `limit` 夹到 1..100。结果按首次命中顺序保留每个 thread 一条，返回
+        `{"results", "enabled"}`。空 tenant/query 返回空结果。只读查询。
+        """
         scope = str(tenant or "")
         needle = str(query or "").strip()
         if not scope or not needle:
@@ -291,6 +332,7 @@ class SearchMixin:
             snippet: str,
             match: str,
         ) -> None:
+            """去重后登记一个会话命中，保持首次命中顺序。"""
             thread = str(thread_id or "")
             if not thread or thread in merged:
                 return
@@ -341,6 +383,7 @@ class SearchMixin:
         return len(sessions)
 
     def count_sessions(self, tenant: str) -> int:
+        """统计该租户的会话行数（含 tombstone）；只读查询。"""
         with Session(self.engine) as session:
             return int(
                 session.scalar(

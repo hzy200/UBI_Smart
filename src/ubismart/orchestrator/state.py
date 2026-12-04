@@ -21,6 +21,14 @@ from ubismart.protocol.messages import last_human_text
 
 
 class OrchestratorState(TypedDict, total=False):
+    """编排子图的窄状态契约（`total=False`，按需声明字段）。
+
+    字段按来源分组成：父图输入（request/cwd/repo_profile 等）、
+    survey/select/plan、契约与计划评审、四维预算、dispatch 动态扩展、
+    修复轮、fan-in 输出、steering、scheduler 运行态。子图只声明自己用到
+    的字段，避免把整段 `messages` 带进子图 checkpoint。
+    """
+
     # ---- 父图输入 ----
     request: str
     # 上一轮及更早的会话约束摘要（有界文本），供 select/plan/worker 使用。
@@ -31,6 +39,11 @@ class OrchestratorState(TypedDict, total=False):
     thread_id: str
     repo_profile: dict[str, int]
     execution_mode: str
+    # RFC-0013：场景可由 select_workflow 的 LLM 建议修正；父图会合并回去。
+    scenario: str
+    scenario_source: str
+    scenario_signals: list[str]
+    scenario_prompt: str
 
     # ---- survey / select / plan ----
     repo_summary: dict[str, Any]

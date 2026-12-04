@@ -23,10 +23,14 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "ubismart"
 
 
 class _FakeSandbox:
+    """记录式假沙箱：记录 (命令, cwd) 并返回成功。"""
+
     def __init__(self) -> None:
+        """初始化 (命令, cwd) 调用记录。"""
         self.calls: list[tuple[str, str | None]] = []
 
     def run(self, command: str, *, cwd: str | None = None) -> Any:
+        """记录调用并返回 ok。"""
         self.calls.append((command, cwd))
         return "ok"
 
@@ -70,6 +74,7 @@ def test_every_whitelisted_kind_has_a_sample() -> None:
 
 @pytest.mark.parametrize("kind", sorted(_SAMPLES))
 def test_whitelisted_kind_runs_the_command(kind: str) -> None:
+    """每个白名单 kind 对应的样例命令都被放行，且原样透传给沙箱。"""
     sandbox = _FakeSandbox()
     command = _SAMPLES[kind]
     assert (
@@ -86,6 +91,7 @@ def test_whitelisted_kind_runs_the_command(kind: str) -> None:
 
 
 def test_unknown_origin_is_rejected() -> None:
+    """origin 不是宿主内部来源时直接拒绝，且不触达沙箱。"""
     sandbox = _FakeSandbox()
     with pytest.raises(HostExecutionDenied, match="origin"):
         host_run(
@@ -99,6 +105,7 @@ def test_unknown_origin_is_rejected() -> None:
 
 
 def test_unknown_kind_is_rejected() -> None:
+    """未登记的 kind 一律拒绝，禁止绕过白名单执行。"""
     sandbox = _FakeSandbox()
     with pytest.raises(HostExecutionDenied, match="kind"):
         host_run(
@@ -112,6 +119,7 @@ def test_unknown_kind_is_rejected() -> None:
 
 
 def test_kind_must_match_the_command() -> None:
+    """命令前缀必须与声明的 kind 匹配，否则拒绝（防止借壳执行）。"""
     sandbox = _FakeSandbox()
     with pytest.raises(HostExecutionDenied, match="不允许命令"):
         host_run(
@@ -138,6 +146,7 @@ def test_env_assignment_prefix_is_ignored_for_matching() -> None:
 
 
 def _direct_sandbox_run_calls(path: Path) -> list[int]:
+    """静态扫描文件里 `sandbox.run(...)` 调用的行号。"""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     lines: list[int] = []
     for node in ast.walk(tree):
@@ -181,6 +190,7 @@ _FROZEN_DIRECT_RUN_MODULES: set[str] = set()
 
 
 def _module_of(path: Path) -> str:
+    """把源码文件路径换算成 ubismart.* 模块名。"""
     return ".".join(
         ["ubismart", *path.relative_to(SRC).with_suffix("").parts]
     )
@@ -213,6 +223,7 @@ def _sandbox_run_lines(path: Path) -> list[int]:
 
 
 def _scan_direct_runs() -> dict[str, list[int]]:
+    """扫描 A4 包之外所有模块里的裸 sandbox.run，返回 模块名 → 行号。"""
     found: dict[str, list[int]] = {}
     for path in sorted(SRC.rglob("*.py")):
         if "__pycache__" in path.parts:
@@ -227,6 +238,7 @@ def _scan_direct_runs() -> dict[str, list[int]]:
 
 
 def test_sandbox_run_outside_a4_is_frozen() -> None:
+    """A4 之外不得新增裸 sandbox.run；冻结清单也必须为空（债务已还清）。"""
     found = _scan_direct_runs()
     assert not set(found) - _FROZEN_DIRECT_RUN_MODULES, (
         "A4 之外出现了新的裸 sandbox.run（绕过分级/审批/审计）："

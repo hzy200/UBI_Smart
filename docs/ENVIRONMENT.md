@@ -35,6 +35,20 @@ note: 声明的依赖范围见 docs/contracts/dependencies.md（代码生成）�
    wsl --install -d Ubuntu
    ```
    确保发行版内是**非 root** 普通用户（`agent doctor` 会检查）。
+   还需要做 WSL 加固（`scripts/phase_g_smoke.py` 会检查，缺了会直接失败）：
+
+   ```bash
+   # 1) 备份
+   wsl -d Ubuntu -u root -- cp /etc/wsl.conf /etc/wsl.conf.bak
+   # 2) 在 /etc/wsl.conf 增加：
+   #    [interop]
+   #    appendWindowsPath=false
+   # 3) 重启该发行版使配置生效
+   wsl --terminate Ubuntu
+   ```
+
+   代价是 WSL 内不再继承 Windows `PATH`（`code`、`notepad` 等宿主命令
+   不可直接调用）；这正是加固目的：防止 DLL 劫持与宿主凭据进入沙箱。
 3. 一个 DeepSeek API Key（`https://platform.deepseek.com`）。
 4. （可选）**bubblewrap**，用于内核级隔离（`AGENT_SHELL_SANDBOX=bwrap`）：
    ```bash
@@ -252,6 +266,9 @@ pip install -e ".[dev,ui,web]"
 | `AGENT_SHELL_SANDBOX=bwrap` 报「不可用」 | 沙箱内没装 bubblewrap —— `wsl -d Ubuntu -- sudo apt-get install -y bubblewrap`；或改回 `off` |
 | `agent doctor` 报沙箱用户是 root | 该 WSL 发行版默认用户为 root，隔离形同虚设 —— 改用普通用户 |
 | 沙箱内命令找不到工具（如 `rg`） | 可选安装：`ripgrep` 装了检索更快（`doctor` 会显示当前后端） |
+| WSL 内原来能用的 Windows 命令突然找不到 | 已按加固要求设置 `appendWindowsPath=false`；这是预期行为，改用 WSL 内对应工具 |
+| `phase_g_smoke.py` 报 `appendWindowsPath 未设为 false` | 按第 2 节写入 `/etc/wsl.conf` 并 `wsl --terminate Ubuntu` 后重跑 |
+| 改了 `AGENT_CONTROL_DB_URL` 等环境变量但不生效 | 配置优先级是 `.env > 环境变量`，当前目录的 `.env` 会覆盖；隔离测试请在不含 `.env` 的临时目录启动 |
 
 ## 8. 相关文档
 

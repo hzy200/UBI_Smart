@@ -12,11 +12,18 @@ from typing import Any
 
 
 def _app() -> Any:
+    """返回当前已加载的 CLI 应用模块。"""
     return sys.modules["ubismart.cli.app"]
 
 
 class _ConsoleProxy:
+    """把属性访问转发到 `cli.app.console` 当前实例的代理。
+
+    测试替换 `cli.app.console` 后，命令模块早年绑定的 `console` 仍能拿到新对象。
+    """
+
     def __getattr__(self, name: str) -> Any:
+        """从 CLI 应用的当前 console 实例读取属性。"""
         return getattr(_app().console, name)
 
 
@@ -24,6 +31,7 @@ console = _ConsoleProxy()
 
 
 def get_settings() -> Any:
+    """按调用时刻转发到 `cli.app.get_settings`，同样为便于测试打补丁。"""
     return _app().get_settings()
 
 

@@ -20,10 +20,12 @@ from ubismart.control.store import ControlStore
 
 
 def _store(tmp_path: Path) -> ControlStore:
+    """构造临时 SQLite 控制面存储。"""
     return ControlStore(f"sqlite:///{tmp_path / 'control.db'}")
 
 
 def test_scrypt_password_roundtrip() -> None:
+    """scrypt 哈希带前缀、不含明文，正确密码验过、错误或损坏串失败。"""
     encoded = hash_password("correct horse")
     assert encoded.startswith("scrypt$")
     assert "correct horse" not in encoded
@@ -33,6 +35,7 @@ def test_scrypt_password_roundtrip() -> None:
 
 
 def test_create_and_authenticate_user(tmp_path) -> None:
+    """创建用户默认 member；认证正确通过、错误/禁用失败，重名被拒。"""
     store = _store(tmp_path)
     users = UserStore(store.engine, tenant="default")
     row = users.create("alice", "password-123", email="a@example.com")
@@ -48,6 +51,7 @@ def test_create_and_authenticate_user(tmp_path) -> None:
 
 
 def test_oidc_identity_mapping_is_stable_and_unique(tmp_path) -> None:
+    """OIDC 身份按 (issuer, subject) 稳定映射；同名不同 subject 另开账号；禁用后不再映射。"""
     store = _store(tmp_path)
     users = UserStore(store.engine, tenant="default")
     first = users.find_or_create_oidc(
@@ -99,6 +103,7 @@ def test_oidc_identity_mapping_is_stable_and_unique(tmp_path) -> None:
 
 
 def test_session_lifecycle_and_revoke(tmp_path) -> None:
+    """会话可解析出用户与 csrf；单条 revoke 与整用户 revoke 都能失效。"""
     store = _store(tmp_path)
     users = UserStore(store.engine)
     user = users.create("bob", "password-123")
@@ -119,6 +124,7 @@ def test_session_lifecycle_and_revoke(tmp_path) -> None:
 
 
 def test_list_and_revoke_other_sessions(tmp_path) -> None:
+    """列出会话标记 current 且不泄露 token；revoke_others 保留当前或全部登出。"""
     store = _store(tmp_path)
     users = UserStore(store.engine)
     user = users.create("bob", "password-123")
@@ -150,6 +156,7 @@ def test_list_and_revoke_other_sessions(tmp_path) -> None:
 
 
 def test_short_password_is_rejected(tmp_path) -> None:
+    """短于 8 位的密码被拒绝。"""
     store = _store(tmp_path)
     with pytest.raises(AccountError, match="至少 8 位"):
         UserStore(store.engine).create("carol", "short")
@@ -159,12 +166,14 @@ def test_short_password_is_rejected(tmp_path) -> None:
 def test_unknown_and_disabled_accounts_still_pay_scrypt(
     tmp_path, monkeypatch
 ) -> None:
+    """未知/禁用/OIDC-only 账号都仍执行一次 scrypt，避免通过耗时泄露账号存在性。"""
     import ubismart.control.accounts as accounts
 
     calls: list[str] = []
     real = accounts.verify_password
 
     def spy(password: str, encoded: str) -> bool:
+        """包裹真实校验，记录被校验的哈希以断言恒定耗时路径。"""
         calls.append(encoded)
         return real(password, encoded)
 
@@ -193,6 +202,7 @@ def test_unknown_and_disabled_accounts_still_pay_scrypt(
 
 
 def test_recent_failures_reset_after_success(tmp_path) -> None:
+    """失败计数累加，登录成功后清零；空用户名返回 0。"""
     store = _store(tmp_path)
     events = AuthEventStore(store.engine, tenant="default")
     for _ in range(3):
@@ -209,6 +219,7 @@ def test_recent_failures_reset_after_success(tmp_path) -> None:
 def test_session_idle_timeout_renewal_and_absolute_cap(
     tmp_path, monkeypatch
 ) -> None:
+    """空闲超时会按活动顺延，但绝对 TTL 上限不可被突破。"""
     from sqlalchemy.orm import Session
 
     import ubismart.control.accounts as accounts
@@ -264,6 +275,7 @@ def test_session_idle_timeout_renewal_and_absolute_cap(
 
 
 def test_password_reset_token_is_single_use(tmp_path, monkeypatch) -> None:
+    """重置令牌一次性、过期作废，消费后会改密码。"""
     import ubismart.control.accounts as accounts
 
     store = _store(tmp_path)
@@ -289,4 +301,16 @@ def test_password_reset_token_is_single_use(tmp_path, monkeypatch) -> None:
     assert resets.consume(token, "third-password-123") is None
     assert resets.purge_expired() >= 1
     monkeypatch.setattr(accounts, "_now", real_now)
+    store.close()
+
+
+def test_mfa_failures_count_toward_lockout_and_mfa_ok_resets(tmp_path) -> None:
+    """MFA 失败计入锁定额度，MFA 成功清零。"""
+    store = _store(tmp_path)
+    events = AuthEventStore(store.engine, tenant="default")
+    events.record("bob", "mfa_failed")
+    events.record("bob", "mfa_failed")
+    assert events.recent_failures("bob") == 2
+    events.record("bob", "mfa_ok")
+    assert events.recent_failures("bob") == 0
     store.close()

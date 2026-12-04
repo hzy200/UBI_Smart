@@ -16,11 +16,14 @@ from ubismart.tools.library import LIBRARY_SEARCH, build_library_tools
 
 
 class _Sandbox:
+    """最小沙箱桩，仅提供 home 路径。"""
     def home(self) -> str:
+        """返回固定 home 路径。"""
         return "/home/u"
 
 
 def _settings(**updates: Any) -> Settings:
+    """构造启用资料库的测试配置。"""
     values: dict[str, Any] = {
         "library_enabled": True,
         "library_root": "/lib",
@@ -31,11 +34,13 @@ def _settings(**updates: Any) -> Settings:
 
 
 def test_library_search_is_read_only_tool() -> None:
+    """资料库检索是只读工具，审批等级为 READ。"""
     assert LIBRARY_SEARCH in _READ_TOOLS
     assert tool_level(LIBRARY_SEARCH, {}) == CommandLevel.READ
 
 
 def test_library_tool_returns_citation_and_redacts(monkeypatch) -> None:
+    """检索结果带引用标记，且输出中的密钥被脱敏。"""
     fs = MemoryFs("/lib")
     store = LibraryStore(fs, "/lib")
     item = store.ingest(
@@ -57,6 +62,7 @@ def test_library_tool_returns_citation_and_redacts(monkeypatch) -> None:
 
 
 def test_library_tool_uses_vector_mode(monkeypatch) -> None:
+    """显式 vector 模式走向量检索，结果标注向量命中来源。"""
     fs = MemoryFs("/lib")
     embedder = HashEmbedder(32)
     store = LibraryStore(
@@ -85,6 +91,7 @@ def test_library_tool_uses_vector_mode(monkeypatch) -> None:
 
 
 def test_library_tool_is_absent_when_disabled() -> None:
+    """关闭资料库后不注册任何检索工具。"""
     tools = build_library_tools(
         _settings(library_enabled=False), _Sandbox()  # type: ignore[arg-type]
     )

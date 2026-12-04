@@ -31,6 +31,7 @@ _PASSWORD = re.compile(r"^[A-Za-z0-9_.~!@#%^&*+=:-]{12,128}$")
 
 
 def _ident(value: str, label: str) -> str:
+    """校验库名/用户名只含字母数字下划线；非法抛 ValueError。"""
     text_value = str(value or "").strip()
     if not _IDENT.fullmatch(text_value):
         raise ValueError(
@@ -40,6 +41,7 @@ def _ident(value: str, label: str) -> str:
 
 
 def _password(value: str) -> str:
+    """校验密码；空值随机生成，非法字符/长度抛 ValueError。"""
     text_value = str(value or "").strip()
     if not text_value:
         text_value = secrets.token_urlsafe(24)
@@ -58,6 +60,7 @@ def build_statements(
     migrator_user: str = "",
     migrator_password: str = "",
 ) -> list[str]:
+    """生成建库/建用户/授权 SQL；运行账号不含 DDL/TRIGGER。"""
     db = _ident(database, "database")
     name = _ident(user, "user")
     secret = _password(password)
@@ -106,6 +109,7 @@ def build_statements(
 def target_url(
     host: str, port: int, database: str, user: str, password: str
 ) -> URL:
+    """构造 SQLAlchemy MySQL URL（会再次校验标识符与密码）。"""
     return URL.create(
         drivername="mysql+pymysql",
         username=_ident(user, "user"),
@@ -117,11 +121,13 @@ def target_url(
 
 
 def _redacted(url: URL) -> str:
+    """渲染隐藏密码的连接串（默认输出用它，避免泄密）。"""
     # SQLAlchemy 2.x 的 str(URL) 默认隐藏密码；显式渲染，避免依赖版本。
     return url.render_as_string(hide_password=True)
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：参数非法/缺管理员连接返回 2；执行 SQL 失败返回 1。"""
     parser = argparse.ArgumentParser(
         description="初始化控制面 MySQL 数据库与最小权限账号"
     )

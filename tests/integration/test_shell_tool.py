@@ -21,12 +21,14 @@ pytestmark = pytest.mark.wsl
 
 @pytest.fixture
 def tool(require_wsl: WslSandbox, workspace: str, settings):
+    """构造绑定到临时工作区的 shell 工具。"""
     scoped = settings.model_copy(update={"wsl_workspace": workspace})
     return build_shell_tool(scoped, require_wsl)
 
 
 @pytest.fixture
 def workspace(require_wsl: WslSandbox) -> str:
+    """在沙箱内建一个临时工作区，用例结束后删除。"""
     root = f"{resolve_workspace(require_wsl.settings, require_wsl)}-sh-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {root}")
     yield root
@@ -34,16 +36,19 @@ def workspace(require_wsl: WslSandbox) -> str:
 
 
 def _invoke(tool, **args) -> tuple[str, ShellArtifact]:
+    """调用工具并解包文本与产物，断言产物非空后转成 ShellArtifact。"""
     text, artifact = unpack(tool.invoke(args))
     assert artifact is not None
     return text, ShellArtifact.model_validate(artifact)
 
 
 def _call(tool, **args) -> str:
+    """只取调用返回的文本，用于关注展示内容的断言。"""
     return _invoke(tool, **args)[0]
 
 
 def test_read_command_executes(tool) -> None:
+    """只读命令能执行，文本里带等级、输出与退出码。"""
     out = _call(tool, command="echo tool-roundtrip", reason="冒烟验证")
     assert "L0 只读" in out
     assert "tool-roundtrip" in out
@@ -51,6 +56,7 @@ def test_read_command_executes(tool) -> None:
 
 
 def test_success_artifact(tool) -> None:
+    """成功执行的产物字段齐全，且模型文本里不混入封装 JSON。"""
     text, artifact = _invoke(tool, command="echo hi", reason="验证产物")
     assert artifact.ok is True
     assert artifact.exit_code == 0
@@ -72,6 +78,7 @@ def test_failed_command_reports_exit_code(tool) -> None:
 
 
 def test_stderr_is_reported(tool) -> None:
+    """stderr 内容与退出码回灌到模型可见文本。"""
     text, artifact = _invoke(tool, command="echo boom >&2; exit 1", reason="验证 stderr")
     assert artifact.exit_code == 1
     assert "boom" in text
@@ -85,6 +92,7 @@ def test_command_level_is_reported_not_enforced(tool) -> None:
 
 
 def test_cwd_inside_workspace_is_honoured(tool, workspace) -> None:
+    """工作区内的 cwd 被正确应用。"""
     text, artifact = _invoke(tool, command="pwd", reason="验证 cwd", cwd=workspace)
     assert artifact.ok
     assert workspace in text
@@ -107,6 +115,7 @@ def test_awkward_quoting_survives(tool) -> None:
 
 
 def test_timeout_is_reported(require_wsl, workspace, settings) -> None:
+    """超时由沙箱内 timeout 及时触发，退出码 124 并标记 timed_out。"""
     # 超时上限来自 sandbox 的配置，所以要另建一个短超时的实例
     fast = settings.model_copy(update={"wsl_workspace": workspace, "shell_timeout": 2})
     fast_sandbox = WslSandbox(fast)

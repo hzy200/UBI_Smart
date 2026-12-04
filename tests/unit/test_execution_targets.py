@@ -9,6 +9,7 @@ from ubismart.execution.contracts import (
 
 
 def test_new_fields_default_to_legacy_sandbox() -> None:
+    """未指定路由字段时默认 sandbox 工作区、auto 目标与空 grant。"""
     request = ExecutionRequest(op_id="op", kind="read_file")
     assert request.workspace_kind == "sandbox"
     assert request.target == "auto"
@@ -16,6 +17,7 @@ def test_new_fields_default_to_legacy_sandbox() -> None:
 
 
 def test_new_fields_are_explicit() -> None:
+    """显式 host 路由字段被原样保留。"""
     request = ExecutionRequest(
         op_id="op",
         kind="host.read_text",
@@ -30,6 +32,7 @@ def test_new_fields_are_explicit() -> None:
 
 
 def test_target_normalization_is_conservative() -> None:
+    """目标值大小写归一，未知或空值保守回退为 auto。"""
     assert normalize_execution_target("HOST") == "host"
     assert normalize_execution_target("sandbox") == "sandbox"
     assert normalize_execution_target("") == "auto"

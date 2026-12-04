@@ -13,6 +13,7 @@ from ubismart.config import Settings, shadowed_env_keys
 
 
 def _write_env(tmp_path, content: str) -> str:
+    """把内容写入临时 .env 并返回路径。"""
     path = tmp_path / ".env"
     path.write_text(content, encoding="utf-8")
     return str(path)
@@ -21,6 +22,7 @@ def _write_env(tmp_path, content: str) -> str:
 # ---------------- 优先级 ----------------
 
 def test_dotenv_wins_over_environment(tmp_path, monkeypatch) -> None:
+    """本项目刻意让 `.env` 覆盖进程环境变量：用户改 `.env` 必须立即生效。"""
     env_file = _write_env(tmp_path, "LANGSMITH_PROJECT=from_dotenv\n")
     monkeypatch.setenv("LANGSMITH_PROJECT", "from_environment")
 
@@ -28,6 +30,7 @@ def test_dotenv_wins_over_environment(tmp_path, monkeypatch) -> None:
 
 
 def test_constructor_argument_wins_over_everything(tmp_path, monkeypatch) -> None:
+    """显式构造参数优先级最高，应压过 `.env` 与环境变量。"""
     env_file = _write_env(tmp_path, "LANGSMITH_PROJECT=from_dotenv\n")
     monkeypatch.setenv("LANGSMITH_PROJECT", "from_environment")
 
@@ -36,6 +39,7 @@ def test_constructor_argument_wins_over_everything(tmp_path, monkeypatch) -> Non
 
 
 def test_environment_used_when_not_in_dotenv(tmp_path, monkeypatch) -> None:
+    """`.env` 没配的键仍回退到进程环境变量，不能因为自定义 source 就全丢。"""
     env_file = _write_env(tmp_path, "OTHER=1\n")
     monkeypatch.setenv("LANGSMITH_PROJECT", "from_environment")
     assert Settings(_env_file=env_file).langsmith_project == "from_environment"
@@ -60,6 +64,7 @@ def test_explicit_env_file_bypass_is_still_respected(tmp_path, monkeypatch) -> N
 # ---------------- 差异上报 ----------------
 
 def test_reports_key_covered_by_dotenv(tmp_path, monkeypatch) -> None:
+    """被 `.env` 覆盖且取值不同的环境变量键要上报，便于排查“改了不生效”。"""
     env_file = _write_env(tmp_path, "LANGSMITH_API_KEY=from_dotenv\n")
     monkeypatch.setenv("LANGSMITH_API_KEY", "from_environment")
 
@@ -67,24 +72,28 @@ def test_reports_key_covered_by_dotenv(tmp_path, monkeypatch) -> None:
 
 
 def test_same_value_is_not_a_conflict(tmp_path, monkeypatch) -> None:
+    """两边取值一致不算冲突，避免产生无意义的覆盖告警。"""
     env_file = _write_env(tmp_path, "LANGSMITH_API_KEY=same\n")
     monkeypatch.setenv("LANGSMITH_API_KEY", "same")
     assert shadowed_env_keys(env_file) == {}
 
 
 def test_key_only_in_env_file_is_fine(tmp_path, monkeypatch) -> None:
+    """只存在于 `.env` 的键没有可覆盖的对象，不应被判为覆盖。"""
     env_file = _write_env(tmp_path, "LANGSMITH_API_KEY=only_here\n")
     monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
     assert shadowed_env_keys(env_file) == {}
 
 
 def test_key_only_in_environment_is_fine(tmp_path, monkeypatch) -> None:
+    """只存在于环境变量、`.env` 未提及的键不算覆盖。"""
     env_file = _write_env(tmp_path, "OTHER=1\n")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "abc")
     assert shadowed_env_keys(env_file) == {}
 
 
 def test_missing_env_file_is_not_an_error(tmp_path) -> None:
+    """`.env` 不存在时视为无覆盖、返回空，而不是抛异常。"""
     assert shadowed_env_keys(str(tmp_path / "nope.env")) == {}
 
 
@@ -96,6 +105,7 @@ def test_blank_values_in_env_file_are_ignored(tmp_path, monkeypatch) -> None:
 
 
 def test_comments_and_quotes_are_handled(tmp_path, monkeypatch) -> None:
+    """验证注释、空行与引号值都能正确解析并识别覆盖。"""
     env_file = _write_env(
         tmp_path,
         "# 注释\nLANGSMITH_API_KEY=\"quoted_value\"\n\nDEEPSEEK_MODEL=deepseek-chat\n",
@@ -107,6 +117,7 @@ def test_comments_and_quotes_are_handled(tmp_path, monkeypatch) -> None:
 
 
 def test_reports_every_conflicting_key(tmp_path, monkeypatch) -> None:
+    """验证只有取值不同的键被报告为冲突。"""
     env_file = _write_env(tmp_path, "A=1\nB=2\nC=3\n")
     monkeypatch.setenv("A", "x")
     monkeypatch.setenv("B", "2")  # 一致

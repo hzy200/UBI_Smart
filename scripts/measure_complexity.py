@@ -41,52 +41,66 @@ def _cc(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     """单函数的圈复杂度近似值。嵌套函数由调用方单独统计。"""
 
     class Visitor(ast.NodeVisitor):
+        """在单个函数作用域内累计圈复杂度的 NodeVisitor。"""
         def __init__(self) -> None:
+            """初始化基线复杂度 1。"""
             self.value = 1
 
         def _skip_nested(self, node: ast.AST) -> None:
+            """只下钻目标函数本身，跳过内层嵌套函数。"""
             if node is fn:
                 self.generic_visit(node)
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            """普通函数定义：复用嵌套跳过逻辑。"""
             self._skip_nested(node)
 
         def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            """异步函数定义：复用嵌套跳过逻辑。"""
             self._skip_nested(node)
 
         def visit_If(self, node: ast.If) -> None:
+            """if 语句 +1 并继续遍历。"""
             self.value += 1
             self.generic_visit(node)
 
         def visit_For(self, node: ast.For) -> None:
+            """for 循环 +1 并继续遍历。"""
             self.value += 1
             self.generic_visit(node)
 
         def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+            """async for 循环 +1 并继续遍历。"""
             self.value += 1
             self.generic_visit(node)
 
         def visit_While(self, node: ast.While) -> None:
+            """while 循环 +1 并继续遍历。"""
             self.value += 1
             self.generic_visit(node)
 
         def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+            """except 分支 +1 并继续遍历。"""
             self.value += 1
             self.generic_visit(node)
 
         def visit_Assert(self, node: ast.Assert) -> None:
+            """assert 语句 +1 并继续遍历。"""
             self.value += 1
             self.generic_visit(node)
 
         def visit_IfExp(self, node: ast.IfExp) -> None:
+            """条件表达式 +1 并继续遍历。"""
             self.value += 1
             self.generic_visit(node)
 
         def visit_BoolOp(self, node: ast.BoolOp) -> None:
+            """布尔运算按操作数个数减一累加。"""
             self.value += len(node.values) - 1
             self.generic_visit(node)
 
         def visit_comprehension(self, node: ast.comprehension) -> None:
+            """推导式按 if 子句个数累加。"""
             self.value += len(node.ifs)
             self.generic_visit(node)
 
@@ -96,10 +110,15 @@ def _cc(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
 
 
 def _lines(path: Path) -> int:
+    """统计文件行数；忽略编码错误，保证脏文件也能计入规模。"""
     return len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
 
 
 def collect() -> dict:
+    """扫描 `src/ubismart` 与 `tests`，返回规模/复杂度/测试比等聚合指标。
+
+    语法错误文件跳过函数统计但保留在文件数与行数里，避免一个坏文件让整次度量失败。
+    """
     files = sorted(p for p in SRC.rglob("*.py") if "__pycache__" not in p.parts)
     functions: list[dict] = []
     total_lines = 0
@@ -159,6 +178,7 @@ def collect() -> dict:
 
 
 def render(data: dict) -> str:
+    """把 `collect()` 的结果渲染成人类可读的文本报告。"""
     s, fl, cy, t = (
         data["source"],
         data["function_length"],
@@ -206,6 +226,7 @@ def _expected_in_doc(data: dict) -> list[str]:
 
 
 def _check(path: Path, data: dict) -> list[str]:
+    """校验文档中的关键数字与明细表是否与实测一致，返回问题列表。"""
     if not path.is_file():
         return [f"文档不存在：{path}"]
     text = path.read_text(encoding="utf-8")
@@ -220,10 +241,12 @@ def _check(path: Path, data: dict) -> list[str]:
 
 # 文档里的路径去掉了 `src/ubismart/` 前缀（`runtime.py`、`web/app.py`）。
 def _short(path: str) -> str:
+    """去掉 `src/ubismart/` 前缀，得到文档里使用的短路径。"""
     return path.split("src/ubismart/", 1)[-1]
 
 
 def _section(text: str, start: str, end: str) -> str:
+    """截取从 `start` 到下一个 `end` 的区段；找不到时返回空串。"""
     head = text.find(start)
     if head < 0:
         return ""
@@ -298,6 +321,7 @@ def _detail_errors(text: str, data: dict) -> list[str]:
 
 
 def _compare(label: str, documented: list, measured: list) -> list[str]:
+    """比较文档明细与实测；仅报告前几项差异，避免刷屏。"""
     if documented == measured:
         return []
     missing = [row for row in measured if row not in documented]
@@ -311,6 +335,7 @@ def _compare(label: str, documented: list, measured: list) -> list[str]:
 
 
 def main() -> int:
+    """CLI 入口：默认打印报告；`--check` 不一致时返回 1。"""
     parser = argparse.ArgumentParser(description="静态复杂度度量（零依赖）")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument(

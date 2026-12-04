@@ -28,12 +28,14 @@ BASE_LIMITS = {
 
 
 def _timed(func) -> float:
+    """执行一次无参回调并返回耗时（秒）。"""
     started = time.perf_counter()
     func()
     return time.perf_counter() - started
 
 
 def main() -> int:
+    """跑三条热路径并对比宽松上限；有超时项返回 1，否则 0。"""
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--factor", type=float, default=1.0, help="放宽阈值倍数（慢 runner）"
@@ -49,16 +51,19 @@ def main() -> int:
     ]
 
     def classify_loop() -> None:
+        """反复分类样例命令，压测策略分类热路径。"""
         for _ in range(4000):
             for text in samples:
                 classify(text)
 
     def sanitize_loop() -> None:
+        """反复清洗含转义序列的文本，压测终端清洗。"""
         payload = "a\x1b[31mred\x1b[0m\x1b]52;c;x\x07" * 4
         for _ in range(5000):
             sanitize_terminal_text(payload)
 
     def rate_loop() -> None:
+        """反复调用限流器 10 万次，压测内存限流。"""
         limiter = FixedWindowRateLimiter(per_minute=1_000_000)
         for index in range(100_000):
             limiter.allow(f"k{index % 1000}", now=float(index))

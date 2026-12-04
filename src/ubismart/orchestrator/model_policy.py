@@ -20,13 +20,11 @@ _ESCALATABLE_ROLES = frozenset({"explore", "review", "implement"})
 _ROLE_P90_TOKENS = {
     "explore": 12_000,
     "review": 12_000,
-    "test": 12_000,
     "implement": 24_000,
 }
 _ROLE_P90_WALL_MS = {
     "explore": 120_000,
     "review": 120_000,
-    "test": 120_000,
     "implement": 240_000,
 }
 _FAILURE_RATE = 0.34
@@ -34,17 +32,21 @@ _FAILURE_RATE = 0.34
 
 @dataclass(frozen=True, slots=True)
 class EscalationDecision:
+    """是否把该任务升级到更强模型，以及触发原因与风险分。"""
+
     escalate: bool
     reason: str = ""
     risk: int = 0
 
 
 def _top_dir(scope: str) -> str:
+    """取 write_scope 的顶层目录，用于统计跨目录数量（判断 implement 风险）。"""
     text = str(scope or "").strip().replace("\\", "/").lstrip("./")
     return text.split("/", 1)[0] if text else ""
 
 
 def _as_int(value: Any) -> int:
+    """把任意值转为非负整数；非法值归零。"""
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
@@ -52,6 +54,7 @@ def _as_int(value: Any) -> int:
 
 
 def _percentile(values: list[int], fraction: float) -> int:
+    """线性插值分位数；空样本返回 0，交由调用方跳过阈值判断。"""
     if not values:
         return 0
     ordered = sorted(values)
@@ -63,12 +66,14 @@ def _percentile(values: list[int], fraction: float) -> int:
 
 
 def _history_tokens(sample: Mapping[str, Any]) -> int:
+    """一条历史样本的输入+输出 token 总量。"""
     return _as_int(sample.get("input_tokens")) + _as_int(
         sample.get("output_tokens")
     )
 
 
 def _history_wall_ms(sample: Mapping[str, Any]) -> int:
+    """一条历史样本的墙钟毫秒；缺 duration 时退化为 llm+tool 之和。"""
     duration = _as_int(sample.get("duration_ms"))
     if duration > 0:
         return duration
@@ -81,8 +86,18 @@ def should_escalate(
     attempt: int = 1,
     history: Iterable[Mapping[str, Any]] = (),
     task_type: str = "",
-    min_samples: int = 5,
+    min_samples: int = 10,
 ) -> EscalationDecision:
+    """决定首轮是否直接升级到强模型（避免先失败一轮再升级）。
+
+    判定分两层：先看任务自身风险（implement 的多目录 scope、无界分支等，
+    风险分 ≥3 即升级）；再看同 role/`task_type` 的历史，样本足够且 p90
+    token/墙钟或失败率超阈值时升级。`attempt>1` 的重试也升级。
+
+    历史判据需要 **10 条**样本：5 条样本的 p90 几乎是最大值，噪声大，
+    容易把一次偶发长任务当成常态而误升级。长 goal、多 acceptance 这类
+    描述性信号不再计风险分 —— 它们不代表执行复杂度。
+    """
     role = str(task.get("role") or "")
     if attempt > 1:
         return EscalationDecision(True, "retry", 0)
@@ -103,18 +118,12 @@ def should_escalate(
         if len(task.get("inputs") or []) >= 4:
             risk += 1
             reasons.append("many-inputs")
-        if len(task.get("acceptance") or []) >= 4:
-            risk += 1
-            reasons.append("many-acceptance")
         if _as_int(task.get("stage")) > 0:
             risk += 1
             reasons.append("sequential-wave")
         if str(task.get("branching") or "none") == "unbounded":
             risk += 2
             reasons.append("unbounded")
-        if len(str(task.get("goal") or "")) > 300:
-            risk += 1
-            reasons.append("long-goal")
         if risk >= 3:
             return EscalationDecision(
                 True, "high-risk:" + ",".join(reasons), risk

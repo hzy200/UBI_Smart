@@ -151,7 +151,24 @@ def resolve_outbound_target(
     allowed_hosts: str = "",
     allow_private: bool = False,
 ) -> PinnedTarget:
-    """校验目标并返回第一个通过校验的 IP，供调用方钉住连接。"""
+    """校验目标并返回第一个通过校验的 IP，供调用方钉住连接。
+
+    这是外连前的唯一放行点：URL scheme、userinfo、主机白名单，以及
+    **全部**解析结果都要通过 IP 判定。返回的 `ip` 应被直接用于建立连接
+    （钉住），Host/SNI 与证书仍按原域名，从而收敛 DNS rebinding。
+
+    参数:
+        url: 目标 URL。
+        allowed_hosts: 逗号分隔的主机后缀白名单；空表示不额外限制。
+        allow_private: 是否放行内网/回环；链路本地与云元数据永远拒绝。
+
+    返回:
+        校验通过的 `PinnedTarget`。
+
+    异常:
+        OutboundBlocked: scheme 非法、含 userinfo、主机不在白名单、
+            解析失败，或任一解析地址落在被禁网段。
+    """
     text = str(url or "").strip()
     parts = _split_target(text)
     host = (parts.hostname or "").strip()

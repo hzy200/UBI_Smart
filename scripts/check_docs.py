@@ -67,10 +67,12 @@ FRONT_MATTER_RE = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 
 
 def rel(path: Path) -> str:
+    """转成相对仓库根、正斜杠分隔的路径（用于稳定输出与豁免匹配）。"""
     return path.relative_to(ROOT).as_posix()
 
 
 def collect_doc_files() -> list[Path]:
+    """收集参与检查的文档：docs/*.md、llms.txt、README、tests/*.md 与模块 AGENTS。"""
     files = sorted(DOCS.rglob("*.md"))
     files += [ROOT / "llms.txt", ROOT / "README.md"]
     files += sorted((ROOT / "tests").rglob("*.md"))
@@ -106,6 +108,7 @@ def slugify(heading: str) -> str:
 
 
 def anchors_of(md_text: str) -> set[str]:
+    """收集 markdown 中所有标题的锚点集合，跳过围栏代码块内的伪标题。"""
     out: set[str] = set()
     inside = False
     for line in md_text.splitlines():
@@ -125,6 +128,7 @@ def anchors_of(md_text: str) -> set[str]:
 
 
 def check_contracts() -> list[str]:
+    """委托 ``gen_contracts.py --check`` 判断契约是否与源码一致。"""
     gen = ROOT / "scripts" / "gen_contracts.py"
     proc = subprocess.run(
         [sys.executable, str(gen), "--check"],
@@ -145,6 +149,7 @@ def check_contracts() -> list[str]:
 
 
 def check_links(files: list[Path]) -> list[str]:
+    """校验相对链接的目标文件与 markdown anchor 是否存在（跳过外链与纯 anchor）。"""
     errors: list[str] = []
     for path in files:
         text = strip_code_blocks(path.read_text(encoding="utf-8"))
@@ -209,6 +214,7 @@ def parse_metadata(text: str) -> dict[str, str]:
 
 
 def check_owners(files: list[Path]) -> tuple[list[str], list[str]]:
+    """检查每份文档的 owner 与复核日期，返回 (缺 owner 列表, 过期/缺失日期列表)。"""
     missing: list[str] = []
     stale: list[str] = []
     today = date.today()
@@ -361,6 +367,7 @@ EVENT_CLAIM_EXEMPT = ("docs/contracts/", "docs/archive/")
 
 
 def is_event_claim_exempt(key: str) -> bool:
+    """生成产物与 archive 快照豁免事件数量比对（那里能保留当时的数字）。"""
     return key.startswith(EVENT_CLAIM_EXEMPT)
 
 
@@ -444,6 +451,11 @@ def check_budgets(files: list[Path]) -> tuple[list[str], list[str]]:
 
 
 def main() -> int:
+    """跑全部九项检查，汇总硬错误与过期警告。
+
+    ``--strict`` 把过期也计入失败；``--json`` 输出机器可读指标。有失败项
+    返回 1，通过返回 0。
+    """
     strict = "--strict" in sys.argv
     json_mode = "--json" in sys.argv
     files = collect_doc_files()

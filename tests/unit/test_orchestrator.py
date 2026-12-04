@@ -51,6 +51,7 @@ from ubismart.orchestrator.survey import compact_repo_summary
 from ubismart.orchestrator.workers import make_worker_runner
 from ubismart.orchestrator.workflow import (
     WorkflowPlan,
+    _decision_from_plan,
     make_select_workflow_node,
     rule_workflow,
 )
@@ -59,6 +60,7 @@ from ubismart.tools.artifacts import SubAgentArtifact
 
 
 def _settings(**overrides) -> Settings:
+    """构造测试用配置，默认开启编排并调小并发与上下文预算。"""
     values = {
         "orchestrator_enabled": True,
         "orchestrator_min_files": 30,
@@ -74,6 +76,7 @@ def _settings(**overrides) -> Settings:
 
 
 def test_valid_task_graph_is_preserved() -> None:
+    """合法任务图原样保留，不触发降级也不产生错误。"""
     tasks, degraded, errors = validate_tasks(
         [
             TaskSpec(id="t1", role="explore", goal="定位实现"),
@@ -88,6 +91,7 @@ def test_valid_task_graph_is_preserved() -> None:
 
 
 def test_empty_or_invalid_graph_degrades_to_one_explore() -> None:
+    """空图降级为一条 explore 任务，目标取原始请求。"""
     tasks, degraded, errors = validate_tasks([], request="改功能", max_tasks=6)
     assert degraded is True and errors
     assert tasks[0]["role"] == "explore"
@@ -95,6 +99,7 @@ def test_empty_or_invalid_graph_degrades_to_one_explore() -> None:
 
 
 def test_duplicate_ids_are_rejected() -> None:
+    """重复任务 id 导致整图降级，只保留一条 explore 兜底。"""
     tasks, degraded, _ = validate_tasks(
         [
             TaskSpec(id="t1", role="explore", goal="a"),
@@ -108,6 +113,7 @@ def test_duplicate_ids_are_rejected() -> None:
 
 
 def test_missing_dependency_is_rejected() -> None:
+    """依赖指向不存在的任务时降级，并在错误里点明。"""
     _, degraded, errors = validate_tasks(
         [TaskSpec(id="t1", role="explore", goal="a", depends_on=["nope"])],
         request="r",
@@ -118,6 +124,7 @@ def test_missing_dependency_is_rejected() -> None:
 
 
 def test_cycle_is_rejected() -> None:
+    """任务依赖成环时降级，并报出「环」。"""
     _, degraded, errors = validate_tasks(
         [
             TaskSpec(id="t1", role="explore", goal="a", depends_on=["t2"]),
@@ -131,6 +138,7 @@ def test_cycle_is_rejected() -> None:
 
 
 def test_readonly_role_with_write_scope_is_rejected() -> None:
+    """只读角色声明 write_scope 属于越权，必须降级。"""
     _, degraded, errors = validate_tasks(
         [
             {
@@ -161,6 +169,7 @@ def test_max_tasks_is_enforced() -> None:
 
 
 def test_implement_requires_write_mode_and_scope() -> None:
+    """implement 必须具备写模式与 write_scope；满足后正常通过。"""
     _, degraded, errors = validate_tasks(
         [TaskSpec(id="t1", role="implement", goal="改文件")],
         request="r",
@@ -187,6 +196,7 @@ def test_implement_requires_write_mode_and_scope() -> None:
 
 
 def test_overlapping_write_scopes_are_rejected() -> None:
+    """并行 implement 的写范围重叠会导致竞态，默认拒绝。"""
     _, degraded, errors = validate_tasks(
         [
             TaskSpec(id="t1", role="implement", goal="a", write_scope=["app/"]),
@@ -203,6 +213,7 @@ def test_overlapping_write_scopes_are_rejected() -> None:
 
 
 def test_overlapping_write_scopes_are_allowed_for_three_way_merge() -> None:
+    """显式允许重叠（三方合并）时，写范围重叠不再降级。"""
     tasks, degraded, errors = validate_tasks(
         [
             TaskSpec(id="t1", role="implement", goal="a", write_scope=["app/"]),
@@ -221,6 +232,7 @@ def test_overlapping_write_scopes_are_allowed_for_three_way_merge() -> None:
 
 
 def test_implement_tasks_cannot_depend_on_each_other() -> None:
+    """默认并行写模式下 implement 任务之间不允许互相依赖。"""
     _, degraded, errors = validate_tasks(
         [
             TaskSpec(id="t1", role="implement", goal="a", write_scope=["a/"]),
@@ -241,6 +253,7 @@ def test_implement_tasks_cannot_depend_on_each_other() -> None:
 
 
 def test_sequential_implement_wave_can_depend_on_lower_stage() -> None:
+    """顺序写波次中，后一波 implement 可依赖更低 stage 的前序任务。"""
     tasks, degraded, errors = validate_tasks(
         [
             TaskSpec(
@@ -271,6 +284,7 @@ def test_sequential_implement_wave_can_depend_on_lower_stage() -> None:
 
 
 def test_sequential_implement_dependency_forces_any_mode() -> None:
+    """顺序写依赖统一改成 depends_mode=any：前序产出即可消费。"""
     tasks, degraded, errors = validate_tasks(
         [
             TaskSpec(
@@ -302,6 +316,7 @@ def test_sequential_implement_dependency_forces_any_mode() -> None:
 
 
 def test_same_stage_implement_dependency_is_rejected() -> None:
+    """同 stage 内 implement 不能互相依赖（stage 必须严格更小）。"""
     _, degraded, errors = validate_tasks(
         [
             TaskSpec(
@@ -332,6 +347,7 @@ def test_same_stage_implement_dependency_is_rejected() -> None:
 
 
 def test_same_stage_overlap_still_rejected_with_sequential_writes() -> None:
+    """顺序写开启也不能让同 stage 的写范围重叠。"""
     _, degraded, errors = validate_tasks(
         [
             TaskSpec(
@@ -361,6 +377,7 @@ def test_same_stage_overlap_still_rejected_with_sequential_writes() -> None:
 
 
 def test_implement_stage_over_limit_is_rejected() -> None:
+    """stage 超过写波次上限时降级。"""
     _, degraded, errors = validate_tasks(
         [
             TaskSpec(
@@ -383,6 +400,7 @@ def test_implement_stage_over_limit_is_rejected() -> None:
 
 
 def test_readonly_role_cannot_declare_write_scope() -> None:
+    """review 角色声明 write_scope 被拒，错误里点明只读角色。"""
     _, degraded, errors = validate_tasks(
         [TaskSpec(id="t1", role="review", goal="看", write_scope=["app/"])],
         request="r",
@@ -393,6 +411,7 @@ def test_readonly_role_cannot_declare_write_scope() -> None:
 
 
 def test_validate_proposals_accepts_read_only_and_assigns_ids() -> None:
+    """worker 提议的只读任务被采纳，自动分配 ext-N id 与默认依赖模式。"""
     existing = [{"id": "t1", "role": "explore", "goal": "定位"}]
 
     accepted, errors = validate_proposals(
@@ -416,6 +435,7 @@ def test_validate_proposals_accepts_read_only_and_assigns_ids() -> None:
 
 
 def test_validate_proposals_rejects_unsafe_or_duplicate_items() -> None:
+    """非只读、重复、空 goal、带 write_scope、依赖不存在等提议全部拒绝。"""
     existing = [{"id": "t1", "role": "explore", "goal": "定位入口"}]
 
     accepted, errors = validate_proposals(
@@ -440,6 +460,7 @@ def test_validate_proposals_rejects_unsafe_or_duplicate_items() -> None:
 
 
 def test_validate_proposals_enforces_the_total_task_cap() -> None:
+    """提议总数受全局上限约束，超出部分拒绝并报「总上限」。"""
     existing = [{"id": "t1", "role": "explore", "goal": "一"}]
 
     accepted, errors = validate_proposals(
@@ -474,6 +495,7 @@ def test_validate_proposals_can_depend_on_an_earlier_proposal() -> None:
 
 
 def test_extend_tasks_adds_valid_proposals_and_skips_failed_workers() -> None:
+    """扩展节点采纳成功 worker 的合法提议，跳过失败 worker，且不重复采纳。"""
     node = make_extend_tasks_node(_settings())
     state = {
         "tasks": [{"id": "t1", "role": "explore", "goal": "定位"}],
@@ -515,6 +537,7 @@ def test_extend_tasks_adds_valid_proposals_and_skips_failed_workers() -> None:
 
 
 def test_ready_and_blocked_propagation() -> None:
+    """失败会沿依赖链向后传播 blocked，且不再有可执行任务。"""
     tasks = [
         {"id": "t1", "depends_on": []},
         {"id": "t2", "depends_on": ["t1"]},
@@ -528,6 +551,7 @@ def test_ready_and_blocked_propagation() -> None:
 
 
 def test_wire_implement_dependents_unions_existing_deps() -> None:
+    """fan-in 时给下游补上全部 implement 依赖（去重），并放宽为 any。"""
     tasks = [
         {"id": "e", "role": "explore", "depends_on": []},
         {"id": "i1", "role": "implement", "depends_on": []},
@@ -548,6 +572,7 @@ def test_wire_implement_dependents_unions_existing_deps() -> None:
 
 
 def test_partial_dependency_also_blocks_dependents() -> None:
+    """默认 full 依赖下，依赖处于 partial 也视为阻塞。"""
     tasks = [
         {"id": "t1", "depends_on": []},
         {"id": "t2", "depends_on": ["t1"]},
@@ -574,6 +599,7 @@ def test_partial_dependency_is_consumable_with_any_mode() -> None:
 
 
 def test_any_mode_does_not_consume_a_failed_dependency() -> None:
+    """any 模式能消费 partial，但不能消费 failed。"""
     tasks = [
         {"id": "t1", "depends_on": []},
         {
@@ -590,6 +616,7 @@ def test_any_mode_does_not_consume_a_failed_dependency() -> None:
 
 
 def test_validate_tasks_keeps_depends_mode_and_rejects_it_for_implement() -> None:
+    """只读任务可保留 depends_mode=any；implement 必须 full，否则降级。"""
     tasks, degraded, errors = validate_tasks(
         [
             TaskSpec(
@@ -627,15 +654,20 @@ def test_validate_tasks_keeps_depends_mode_and_rejects_it_for_implement() -> Non
 
 
 class _Structured:
+    """结构化输出桩：返回固定结果或抛指定异常，并记录调用次数。"""
+
     def __init__(self, result: Any = None, error: Exception | None = None) -> None:
+        """保存预设结果或异常，供假结构化模型返回。"""
         self.result = result
         self.error = error
         self.calls = 0
 
     def with_retry(self, **_kwargs: Any) -> _Structured:
+        """返回自身；该桩不支持重试配置。"""
         return self
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """记录调用次数后返回预设结果或抛出预设异常。"""
         self.calls += 1
         if self.error is not None:
             raise self.error
@@ -643,39 +675,51 @@ class _Structured:
 
 
 class _StructuredLLM:
+    """假 LLM：`with_structured_output` 始终返回同一个结构化桩。"""
+
     def __init__(self, structured: _Structured) -> None:
+        """保存结构化桩，供 with_structured_output 复用。"""
         self.structured = structured
 
     def with_structured_output(self, schema: Any, **_kwargs: Any) -> _Structured:
+        """忽略 schema，固定返回同一个结构化桩。"""
         self.schema = schema
         return self.structured
 
 
 class _SequenceStructured:
+    """按调用顺序依次返回结果；用尽后重复最后一个（用于测试重试/修复）。"""
+
     def __init__(self, results: list[Any]) -> None:
+        """复制结果序列并重置调用计数。"""
         self.results = list(results)
         self.calls = 0
 
     def with_retry(self, **_kwargs: Any) -> _SequenceStructured:
+        """返回自身；该桩不支持重试配置。"""
         return self
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """按调用顺序返回结果，用尽后重复最后一个。"""
         index = min(self.calls, len(self.results) - 1)
         self.calls += 1
         return self.results[index]
 
 
 def _run(coro):
+    """在同步测试里驱动协程并返回其结果。"""
     return asyncio.run(coro)
 
 
 def test_rule_workflow_small_repo_is_direct() -> None:
+    """文件数低于编排门槛的小仓库走 direct。"""
     decision = rule_workflow("改一下", {"file_count": 10}, _settings())
     assert decision is not None
     assert decision.workflow == "direct"
 
 
 def test_rule_workflow_multiple_deliverables_is_parallel() -> None:
+    """请求里出现多个交付物、且无写需求时选择并行只读。"""
     decision = rule_workflow(
         "同时修好折扣和报表，并分别补测试", {"file_count": 50}, _settings()
     )
@@ -684,10 +728,12 @@ def test_rule_workflow_multiple_deliverables_is_parallel() -> None:
 
 
 def test_rule_workflow_ambiguous_returns_none() -> None:
+    """规则无法判断时返回 None，交由 LLM 决策。"""
     assert rule_workflow("改一下", {"file_count": 50}, _settings()) is None
 
 
 def test_rule_workflow_write_available_selects_implement_template() -> None:
+    """写编排可用且请求涉及多模块改动时，规则直接选写模板。"""
     decision = rule_workflow(
         "同时改折扣和审计两个模块",
         {"file_count": 50},
@@ -699,6 +745,7 @@ def test_rule_workflow_write_available_selects_implement_template() -> None:
 
 
 def test_write_workflow_is_downgraded_when_write_is_unavailable() -> None:
+    """模型选了写模板但写不可用（无 git 等）时，降级为并行只读。"""
     structured = _Structured(
         WorkflowDecision(
             workflow="orchestrated_implement", reason="模型选择写模板"
@@ -720,6 +767,7 @@ def test_write_workflow_is_downgraded_when_write_is_unavailable() -> None:
 
 
 def test_select_workflow_uses_llm_when_rules_are_ambiguous() -> None:
+    """规则无结论时调用一次 LLM，并采纳其工作流与理由。"""
     structured = _Structured(
         WorkflowDecision(workflow="parallel_readonly", reason="模型选择")
     )
@@ -738,7 +786,78 @@ def test_select_workflow_uses_llm_when_rules_are_ambiguous() -> None:
     assert structured.calls == 1
 
 
+def test_workflow_plan_carries_scenario_suggestion() -> None:
+    """计划的 scenario 建议被带到工作流决策上。"""
+    decision, *_ = _decision_from_plan(
+        WorkflowPlan(
+            workflow="parallel_readonly",
+            reason="模型选择",
+            scenario="enterprise",
+        )
+    )
+    assert decision is not None
+    assert decision.scenario == "enterprise"
+
+
+def test_select_workflow_refines_fallback_scenario_when_enabled() -> None:
+    """开启 LLM 场景解析时，可把 fallback 场景精修为模型判断的场景。"""
+    structured = _Structured(
+        WorkflowPlan(
+            workflow="parallel_readonly",
+            reason="模型选择",
+            scenario="enterprise",
+        )
+    )
+    node = make_select_workflow_node(
+        _StructuredLLM(structured), _settings(scenario_llm_resolve=True)
+    )
+
+    out = _run(
+        node(
+            {
+                "messages": [HumanMessage(content="把这个功能做完")],
+                "repo_summary": {"file_count": 50},
+                "scenario": "general",
+                "scenario_source": "fallback",
+            },
+            None,
+        )
+    )
+
+    assert out["scenario"] == "enterprise"
+    assert out["scenario_source"] == "llm"
+
+
+def test_select_workflow_does_not_override_explicit_scenario() -> None:
+    """用户显式指定的场景不覆盖，状态里也不写回 scenario。"""
+    structured = _Structured(
+        WorkflowPlan(
+            workflow="parallel_readonly",
+            reason="模型选择",
+            scenario="enterprise",
+        )
+    )
+    node = make_select_workflow_node(
+        _StructuredLLM(structured), _settings(scenario_llm_resolve=True)
+    )
+
+    out = _run(
+        node(
+            {
+                "messages": [HumanMessage(content="把这个功能做完")],
+                "repo_summary": {"file_count": 50},
+                "scenario": "research",
+                "scenario_source": "user",
+            },
+            None,
+        )
+    )
+
+    assert "scenario" not in out
+
+
 def test_select_workflow_uses_dynamic_architecture_plan() -> None:
+    """有跨模块变更契约时，直接采用架构波次计划，不再调用 LLM。"""
     structured = _Structured(None)
     contract = {
         "waves": [
@@ -783,6 +902,7 @@ def test_select_workflow_uses_dynamic_architecture_plan() -> None:
 
 
 def test_select_workflow_collapses_serial_parallel_plan_to_direct() -> None:
+    """模型给的「并行」计划其实是串行链时，收敛为 direct（并行无收益）。"""
     plan = WorkflowPlan(
         workflow="parallel_readonly",
         reason="模型选择并行",
@@ -815,6 +935,7 @@ def test_select_workflow_collapses_serial_parallel_plan_to_direct() -> None:
 
 
 def test_select_workflow_keeps_independent_parallel_plan() -> None:
+    """真正相互独立的任务保留并行计划，并按序预置任务。"""
     plan = WorkflowPlan(
         workflow="parallel_readonly",
         reason="模型选择并行",
@@ -841,6 +962,7 @@ def test_select_workflow_keeps_independent_parallel_plan() -> None:
 
 
 def test_select_workflow_falls_back_to_direct_on_llm_error() -> None:
+    """LLM 报错时安全回退到 direct，不让编排卡死。"""
     structured = _Structured(error=RuntimeError("boom"))
     node = make_select_workflow_node(_StructuredLLM(structured), _settings())
     out = _run(
@@ -859,6 +981,8 @@ def test_select_workflow_falls_back_to_direct_on_llm_error() -> None:
 
 
 class _SurveySandbox:
+    """按命令关键字返回脚手架的假沙箱，模拟 survey 阶段的探测输出。"""
+
     def __init__(
         self,
         settings: Settings,
@@ -868,6 +992,7 @@ class _SurveySandbox:
         dirs: str = "app\ntests\n",
         files: str = "main.py\npyproject.toml\n",
     ) -> None:
+        """保存配置并初始化命令记录与探测输出。"""
         self.settings = settings
         self.commands: list[str] = []
         self.toplevel = toplevel
@@ -876,6 +1001,7 @@ class _SurveySandbox:
         self.files = files
 
     def run(self, command: str, *, cwd: str | None = None, timeout: int | None = None):
+        """按命令内容返回 survey 目录、文件或 git 探测结果。"""
         self.commands.append(command)
         if "AGENT_DIRS" in command:
             root = "1" if self.toplevel == self.physical else "0"
@@ -939,24 +1065,31 @@ class _SurveySandbox:
         )
 
     def cached_probe(self, key: str, producer):
+        """直接调用 producer；该桩不缓存探测结果。"""
         return producer()
 
     def forget_probe(self, key: str) -> None:
+        """空操作；该桩没有需要清理的缓存。"""
         return None
 
 
 class _FakeKnowledgeStore:
+    """记录 save 调用的知识产物存储桩。"""
+
     def __init__(self) -> None:
+        """初始化用于记录保存调用的空列表。"""
         self.saved: list[tuple[str, str]] = []
 
     def save(
         self, run_id: str, kind: str, artifact_id: str, payload: Any
     ) -> str:
+        """记录产物类型与 id，模拟保存成功。"""
         self.saved.append((kind, artifact_id))
         return "saved"
 
 
 def test_survey_persists_arch_index_when_enabled(monkeypatch) -> None:
+    """开启知识产物时，survey 生成架构简报并落库 arch 产物。"""
     import ubismart.orchestrator.survey as survey_module
 
     store = _FakeKnowledgeStore()
@@ -1001,6 +1134,7 @@ def test_survey_persists_arch_index_when_enabled(monkeypatch) -> None:
 
 
 def test_survey_collects_top_dirs_and_test_command() -> None:
+    """survey 汇总顶层目录/文件、测试命令与 git 元信息。"""
     sandbox = _SurveySandbox(_settings())
     node = make_survey_node(sandbox, "/ws")  # type: ignore[arg-type]
     out = node({"repo_profile": {"file_count": 50, "test_file_count": 4}}, None)
@@ -1042,6 +1176,7 @@ def test_survey_marks_a_non_root_workspace() -> None:
 
 
 def test_compact_repo_summary_omits_repo_map_and_caps_lists() -> None:
+    """精简摘要去掉庞大的 repo_map，截断列表，并把文档/图片换成计数。"""
     compact = compact_repo_summary(
         {
             "file_count": 50,
@@ -1063,6 +1198,7 @@ def test_compact_repo_summary_omits_repo_map_and_caps_lists() -> None:
 
 
 def test_survey_skips_repo_map_when_lazy(monkeypatch) -> None:
+    """lazy 模式下 survey 不构建 repo_map，避免冷启动做全量扫描。"""
     called: list[int] = []
     monkeypatch.setattr(
         "ubismart.orchestrator.survey.collect_python_sources",
@@ -1080,6 +1216,7 @@ def test_survey_skips_repo_map_when_lazy(monkeypatch) -> None:
 
 
 def test_select_workflow_honors_force_workflow() -> None:
+    """force_workflow 直接生效（不调 LLM），并清空该字段防重复触发。"""
     node = make_select_workflow_node(
         _StructuredLLM(_Structured(error=RuntimeError("should not call LLM"))),  # type: ignore[arg-type]
         _settings(orchestrator_write_enabled=True),
@@ -1108,6 +1245,7 @@ def test_select_workflow_honors_force_workflow() -> None:
 
 
 def test_plan_tasks_fix_mode_allows_implement_after_merge() -> None:
+    """修复模式允许在已合并结果基础上再 plan implement，并加 fxN 前缀。"""
     graph = TaskGraph(
         tasks=[
             TaskSpec(
@@ -1145,6 +1283,7 @@ def test_plan_tasks_fix_mode_allows_implement_after_merge() -> None:
 
 
 def test_plan_tasks_repairs_a_degraded_graph_when_enabled() -> None:
+    """开启计划修复时，非法图会再请求一次模型，修复后通过。"""
     bad = TaskGraph(
         tasks=[
             TaskSpec(id="t1", role="explore", goal="定位"),
@@ -1177,6 +1316,7 @@ def test_plan_tasks_repairs_a_degraded_graph_when_enabled() -> None:
 
 
 def test_plan_tasks_skips_repair_when_disabled() -> None:
+    """关闭计划修复时只调用一次模型，非法图直接降级。"""
     bad = TaskGraph(
         tasks=[
             TaskSpec(id="t1", role="explore", goal="定位"),
@@ -1204,6 +1344,7 @@ def test_plan_tasks_skips_repair_when_disabled() -> None:
 
 
 def test_plan_review_failure_triggers_one_repair(monkeypatch) -> None:
+    """计划评审不通过时只补一次修复；修复后通过则清掉失败标记。"""
     initial = TaskGraph(
         tasks=[TaskSpec(id="t1", role="explore", goal="定位")]
     )
@@ -1221,6 +1362,7 @@ def test_plan_review_failure_triggers_one_repair(monkeypatch) -> None:
     reviews: list[bool] = []
 
     def fake_review(contract, tasks, *, request):  # noqa: ANN001
+        """首次评审失败、第二次通过，用于验证只触发一次修复。"""
         reviews.append(True)
         if len(reviews) == 1:
             return PlanReview(ok=False, reasons=["缺少验收映射"])
@@ -1251,6 +1393,7 @@ def test_plan_review_failure_triggers_one_repair(monkeypatch) -> None:
 
 
 def test_filter_task_paths_drops_unknown_top_dirs() -> None:
+    """过滤掉仓库里不存在的路径，并返回被移除清单。"""
     summary = {
         "top_dirs": ["app", "pkg", "tests", "docs", "scripts"],
         "top_files": ["README.md"],
@@ -1270,6 +1413,7 @@ def test_filter_task_paths_drops_unknown_top_dirs() -> None:
 
 
 def test_salvage_task_graph_fixes_only_safe_noise() -> None:
+    """兜底修复只处理安全噪声：去自依赖、改 implement 为 full、清只读写范围。"""
     tasks = [
         {
             "id": "t1",
@@ -1305,6 +1449,7 @@ def test_salvage_task_graph_fixes_only_safe_noise() -> None:
 
 
 def test_implement_repo_map_keeps_only_the_write_scope() -> None:
+    """给 implement 的 repo_map 裁剪到 write_scope，减少无关上下文。"""
     full = "\n".join(
         [f"src/a/mod{i}.py: def f{i}" for i in range(60)]
         + [f"src/b/mod{i}.py: def f{i}" for i in range(60)]
@@ -1323,9 +1468,11 @@ def test_implement_repo_map_keeps_only_the_write_scope() -> None:
 
 
 def test_plan_tasks_builds_repo_map_lazily_once() -> None:
+    """repo_map 延迟构建且整轮只构建一次，并挂到任务上。"""
     calls: list[tuple[str, str]] = []
 
     def builder(request: str, knowledge_run_id: str) -> dict[str, Any]:
+        """记录调用参数并返回假 repo map，用于验证只构建一次。"""
         calls.append((request, knowledge_run_id))
         return {"python_files": 2, "repo_map": "app/a.py: def a"}
 
@@ -1352,10 +1499,14 @@ def test_plan_tasks_builds_repo_map_lazily_once() -> None:
 
 
 class _PatchPathSandbox:
+    """固定返回给定 stdout 的沙箱桩，用于 patch 路径解析。"""
+
     def __init__(self, stdout: str) -> None:
+        """保存固定 stdout，供补丁路径解析测试使用。"""
         self.stdout = stdout
 
     def run(self, command: str, *, cwd: str | None = None, timeout: int | None = None):
+        """忽略命令，返回预设 stdout 的成功执行结果。"""
         return ExecResult(
             command=command,
             exit_code=0,
@@ -1366,6 +1517,7 @@ class _PatchPathSandbox:
 
 
 def test_patch_paths_parses_numstat_output() -> None:
+    """从 numstat 的 NUL 分隔输出解析出补丁涉及的路径。"""
     sandbox = _PatchPathSandbox("1\t1\tapp/a.py\0")
 
     paths, error = _patch_paths(sandbox, "/ws/t.patch", "/ws")  # type: ignore[arg-type]
@@ -1375,6 +1527,7 @@ def test_patch_paths_parses_numstat_output() -> None:
 
 
 def test_patch_paths_rejects_paths_outside_the_workspace() -> None:
+    """补丁路径越出工作区时拒绝合并，并给出错误。"""
     sandbox = _PatchPathSandbox("1\t1\t../outside.py\0")
 
     paths, error = _patch_paths(sandbox, "/ws/t.patch", "/ws")  # type: ignore[arg-type]
@@ -1384,6 +1537,7 @@ def test_patch_paths_rejects_paths_outside_the_workspace() -> None:
 
 
 def test_worktree_id_isolates_retry_attempts() -> None:
+    """重试使用不同的 worktree 目录，避免上次残留影响本次；同参数稳定。"""
     from ubismart.orchestrator.implement import _safe_id, _worktree_id
 
     assert _worktree_id("t1", 1) == _safe_id("t1")
@@ -1392,12 +1546,14 @@ def test_worktree_id_isolates_retry_attempts() -> None:
 
 
 def test_safe_id_keeps_long_task_ids_distinct() -> None:
+    """超长 id 截断后仍需保留区分度，尾部不同名不能被压成同一个。"""
     prefix = "task-" + "x" * 60
 
     assert _safe_id(f"{prefix}-a") != _safe_id(f"{prefix}-b")
 
 
 def test_plan_tasks_validates_and_initializes_status() -> None:
+    """合法计划会初始化每个任务的 pending 状态，且不标记降级。"""
     graph = TaskGraph(
         tasks=[
             TaskSpec(id="t1", role="explore", goal="定位实现"),
@@ -1420,6 +1576,7 @@ def test_plan_tasks_validates_and_initializes_status() -> None:
 
 
 def test_plan_tasks_applies_change_contract_waves() -> None:
+    """跨模块变更契约的波次被写入任务 stage，并把依赖放成 any。"""
     graph = TaskGraph(
         tasks=[
             TaskSpec(
@@ -1475,6 +1632,7 @@ def test_plan_tasks_applies_change_contract_waves() -> None:
 
 
 def test_plan_tasks_attaches_knowledge_run_id() -> None:
+    """知识产物 run_id 透传到每个任务，便于 worker 引用资料。"""
     graph = TaskGraph(
         tasks=[TaskSpec(id="t1", role="explore", goal="定位实现")]
     )
@@ -1497,6 +1655,7 @@ def test_plan_tasks_attaches_knowledge_run_id() -> None:
 
 
 def test_plan_tasks_dedupes_identical_readonly_tasks() -> None:
+    """内容完全相同的只读任务被去重，并记下并行宽度与收益。"""
     graph = TaskGraph(
         tasks=[
             TaskSpec(id="t1", role="explore", goal="定位入口", inputs=["a.py"]),
@@ -1524,6 +1683,7 @@ def test_plan_tasks_dedupes_identical_readonly_tasks() -> None:
 
 
 def test_plan_tasks_attaches_repo_map_to_each_task() -> None:
+    """已有 repo_map 时直接挂到任务上，供 worker 使用。"""
     graph = TaskGraph(
         tasks=[TaskSpec(id="t1", role="explore", goal="定位实现")]
     )
@@ -1545,6 +1705,7 @@ def test_plan_tasks_attaches_repo_map_to_each_task() -> None:
 
 
 def test_plan_tasks_write_mode_falls_back_to_one_implement_task() -> None:
+    """写模式计划失败时兜底为单条 implement 任务，写范围取顶层目录。"""
     node = make_plan_tasks_node(
         _StructuredLLM(_Structured(error=RuntimeError("boom"))),
         _settings(orchestrator_write_enabled=True),
@@ -1620,6 +1781,7 @@ def test_plan_tasks_write_fallback_reports_an_empty_workspace() -> None:
 
 
 def test_plan_tasks_falls_back_on_structured_failure() -> None:
+    """模型结构化解析失败时降级为单条 explore 任务。"""
     node = make_plan_tasks_node(
         _StructuredLLM(_Structured(error=RuntimeError("boom"))), _settings()
     )
@@ -1638,6 +1800,7 @@ def test_plan_tasks_falls_back_on_structured_failure() -> None:
 
 
 def test_plan_tasks_adds_a_second_task_when_model_returns_one() -> None:
+    """开启补充后，模型只给一条任务时自动补一条 explore-tests。"""
     graph = TaskGraph(tasks=[TaskSpec(id="t1", role="explore", goal="定位")])
     node = make_plan_tasks_node(
         _StructuredLLM(_Structured(graph)),
@@ -1657,10 +1820,12 @@ def test_plan_tasks_adds_a_second_task_when_model_returns_one() -> None:
 
 
 def test_dispatch_runs_ready_tasks_concurrently() -> None:
+    """屏障要求两个 worker 同时到达，证明 dispatch 真的并发执行。"""
     barrier = asyncio.Barrier(2)
     seen: list[str] = []
 
     async def runner(task, **_kwargs):
+        """记录已启动任务并在屏障处等待，验证并发执行。"""
         seen.append(task["id"])
         await asyncio.wait_for(barrier.wait(), timeout=1)
         return WorkerResult(
@@ -1699,7 +1864,9 @@ def test_dispatch_runs_ready_tasks_concurrently() -> None:
 
 
 def test_dispatch_isolates_a_failed_worker() -> None:
+    """一个 worker 抛异常只把该任务标 failed，不影响并行的其他任务。"""
     async def runner(task, **_kwargs):
+        """t1 抛异常、其余成功，验证失败被隔离。"""
         if task["id"] == "t1":
             raise RuntimeError("boom")
         return WorkerResult(
@@ -1727,9 +1894,11 @@ def test_dispatch_isolates_a_failed_worker() -> None:
 
 
 def test_dispatch_retries_a_failed_task_before_blocking_dependents() -> None:
+    """任务在同一节点内重试，成功后才放行依赖；记录两次尝试。"""
     calls: list[str] = []
 
     async def runner(task, **_kwargs):
+        """首次失败、重试成功，验证重试后放行依赖。"""
         calls.append(task["id"])
         if len(calls) == 1:
             return WorkerResult(
@@ -1760,7 +1929,9 @@ def test_dispatch_retries_a_failed_task_before_blocking_dependents() -> None:
 
 
 def test_failed_task_without_retries_blocks_dependents() -> None:
+    """不重试时失败任务直接阻断下游；synthesize 把下游标 blocked。"""
     async def runner(task, **_kwargs):
+        """始终返回失败，验证无重试时阻塞依赖。"""
         return WorkerResult(
             task_id=task["id"], role=task["role"], status="failed", summary="boom"
         )
@@ -1804,7 +1975,9 @@ def test_failed_task_without_retries_blocks_dependents() -> None:
 
 
 def test_review_role_uses_the_review_runner() -> None:
+    """role=review 的任务分派给 review_runner，并保留 findings。"""
     async def review_runner(**_kwargs):
+        """返回带发现项的审查产物，验证复用审查 runner。"""
         return SubAgentArtifact(
             agent_id="review:r1",
             parent_call_id="r1",
@@ -1843,6 +2016,7 @@ def test_readonly_worker_forwards_tool_calls() -> None:
     calls = [{"name": "file_read", "ok": True}]
 
     async def explore_runner(**_kwargs):
+        """返回带工具调用的只读产物，验证工具调用被转发。"""
         return SubAgentArtifact(
             agent_id="explore:e1",
             parent_call_id="e1",
@@ -1871,9 +2045,11 @@ def test_readonly_worker_forwards_tool_calls() -> None:
 
 
 def test_escalate_uses_fallback_runner_and_forwards_citations() -> None:
+    """escalate 任务改走强模型 runner，并把引用透传进结果。"""
     calls: list[str] = []
 
     async def primary(**_kwargs):
+        """低成本 runner 返回失败，用于触发升级。"""
         calls.append("cheap")
         return SubAgentArtifact(
             agent_id="explore:e1",
@@ -1885,6 +2061,7 @@ def test_escalate_uses_fallback_runner_and_forwards_citations() -> None:
         )
 
     async def fallback(**_kwargs):
+        """强模型 runner 成功并带引用，验证引用被转发。"""
         calls.append("strong")
         return SubAgentArtifact(
             agent_id="explore:e1",
@@ -1916,9 +2093,11 @@ def test_escalate_uses_fallback_runner_and_forwards_citations() -> None:
 
 
 def test_worker_runner_forwards_the_session_brief() -> None:
+    """会话约束摘要被注入到 worker 的参数里，而不是复制整套 messages。"""
     seen: dict[str, Any] = {}
 
     async def review_runner(**kwargs):
+        """记录收到的参数，验证会话简报被传入 runner。"""
         seen.update(kwargs)
         return SubAgentArtifact(
             agent_id="review:r1",
@@ -1948,6 +2127,7 @@ def test_worker_runner_forwards_the_session_brief() -> None:
 
 
 def test_synthesize_uses_latest_attempt_and_reports_file_overlap() -> None:
+    """汇总采用最新尝试而非旧失败；多个 worker 关注同一文件会被报告。"""
     node = make_synthesize_node(_settings())
     results = [
         WorkerResult(
@@ -1998,11 +2178,15 @@ def test_synthesize_uses_latest_attempt_and_reports_file_overlap() -> None:
 
 
 class _MergeSandbox:
+    """记录命令的假沙箱；ok 控制 `git apply` 类命令成功或冲突。"""
+
     def __init__(self, *, ok: bool = True) -> None:
+        """保存合并是否成功并初始化命令记录。"""
         self.ok = ok
         self.commands: list[str] = []
 
     def run(self, command: str, *, cwd: str | None = None, timeout: int | None = None):
+        """记录命令，按预设成功或失败返回执行结果。"""
         self.commands.append(command)
         return ExecResult(
             command=command,
@@ -2014,9 +2198,11 @@ class _MergeSandbox:
 
 
 def test_dispatch_runs_an_any_mode_review_after_a_partial_dependency() -> None:
+    """依赖处于 partial 时，any 模式的 review 仍能被派发执行。"""
     called: list[str] = []
 
     async def runner(task, **_kwargs):
+        """记录被调任务并返回成功，验证 any 模式审查被触发。"""
         called.append(task["id"])
         return WorkerResult(
             task_id=task["id"],
@@ -2068,6 +2254,7 @@ def test_dispatch_streams_worker_started_before_the_worker_finishes(
     )
 
     async def runner(task, **_kwargs):
+        """记录起止时间并短暂休眠，验证 started 事件先于完成发出。"""
         nonlocal runner_started, runner_ended
         runner_started = time.perf_counter()
         await asyncio.sleep(0.02)
@@ -2105,8 +2292,10 @@ def test_dispatch_streams_worker_started_before_the_worker_finishes(
 
 
 def test_dispatch_merges_implement_patches_after_the_batch() -> None:
+    """一批 implement 完成后按序合并 patch，标记 merged 并置 dirty。"""
     async def runner(task, **_kwargs):
         # 快照路径由真实 WSL 集成测试覆盖；这个假 sandbox 只验证合并顺序。
+        """返回带补丁路径的产物，验证批次结束后统一合并。"""
         return WorkerResult(
             task_id=task["id"],
             role="implement",
@@ -2149,7 +2338,9 @@ def test_dispatch_merges_implement_patches_after_the_batch() -> None:
 
 
 def test_dispatch_marks_a_conflicting_patch_failed() -> None:
+    """patch 合并冲突时任务标 failed、记录 merge_error，且不置 dirty。"""
     async def runner(task, **_kwargs):
+        """返回带补丁路径的产物，验证合并冲突被标记失败。"""
         return WorkerResult(
             task_id=task["id"],
             role="implement",
@@ -2189,6 +2380,7 @@ def test_dispatch_marks_a_conflicting_patch_failed() -> None:
 
 
 def test_synthesize_marks_merged_implement_tasks() -> None:
+    """汇总时提示已合并结果，并告诉下游不要重做。"""
     node = make_synthesize_node(_settings())
     out = asyncio.run(
         node(
@@ -2216,6 +2408,7 @@ def test_synthesize_marks_merged_implement_tasks() -> None:
 
 
 def test_implement_scope_helper() -> None:
+    """写范围判定按目录前缀匹配，`app2` 不应被 `app` 误判为在范围内。"""
     from ubismart.orchestrator.implement import _within_scope
 
     assert _within_scope("app/x.py", ["app"]) is True
@@ -2225,6 +2418,7 @@ def test_implement_scope_helper() -> None:
 
 
 def test_peer_dependency_failure_does_not_consume_repairs() -> None:
+    """失败源自同批其他模块时不算本任务缺陷，避免白耗修复预算。"""
     from ubismart.orchestrator.implement import _peer_dependency_failure
 
     verification = {
@@ -2248,6 +2442,7 @@ def test_peer_dependency_failure_does_not_consume_repairs() -> None:
 
 
 def test_synthesize_blocks_dependents_and_counts() -> None:
+    """汇总时下游被标 blocked，并统计完成/失败数（blocked 计入失败）。"""
     node = make_synthesize_node(_settings())
     out = asyncio.run(
         node(
@@ -2276,6 +2471,7 @@ def test_synthesize_blocks_dependents_and_counts() -> None:
 
 
 def test_synthesize_caps_the_worker_context() -> None:
+    """worker_context 受字符上限约束，超出时截断并标注。"""
     node = make_synthesize_node(_settings(orchestrator_context_chars=500))
     results = [
         WorkerResult(
@@ -2294,6 +2490,7 @@ def test_synthesize_caps_the_worker_context() -> None:
 
 
 def test_orchestrator_routing() -> None:
+    """入口按执行模式分流；dispatch 在有可跑任务时续跑，否则去汇总。"""
     assert route_entry({"execution_mode": "orchestrated"}) == "survey"
     assert route_entry({"execution_mode": "direct"}) == "planner"
     assert route_after_select({"workflow": "parallel_readonly"}) == "plan_tasks"
@@ -2323,6 +2520,7 @@ def test_orchestrator_routing() -> None:
 
 
 def test_plan_tasks_consumes_prefetched_tasks_without_a_second_call() -> None:
+    """已有预置任务时不再调用模型，直接采用并清空预置字段。"""
     structured = _Structured(error=RuntimeError("不应再调用模型"))
     node = make_plan_tasks_node(_StructuredLLM(structured), _settings())
     out = _run(
@@ -2358,6 +2556,7 @@ def test_implement_workers_cannot_delete_files() -> None:
 
 
 def test_plan_tasks_blocks_when_contract_has_unknowns() -> None:
+    """契约存在未知项时记录下来（供后续挡在 scheduler 之前），并保留契约。"""
     graph = TaskGraph(
         contract=TaskContract(
             goal="实现定价",
@@ -2390,6 +2589,7 @@ def test_plan_tasks_blocks_when_contract_has_unknowns() -> None:
 
 
 def test_plan_tasks_marks_review_failure_for_unverifiable_steps() -> None:
+    """不可验证且无验收的步骤被判计划评审失败，原因里点明「不可验证」。"""
     graph = TaskGraph(
         contract=TaskContract(
             goal="实现定价",
@@ -2421,6 +2621,7 @@ def test_plan_tasks_marks_review_failure_for_unverifiable_steps() -> None:
 
 
 def test_replan_keeps_user_patched_contract_fields() -> None:
+    """steering 重规划时，用户 patch 过的契约字段不被模型改写覆盖。"""
     graph = TaskGraph(
         contract=TaskContract(
             goal="模型想改写的目标",

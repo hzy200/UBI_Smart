@@ -24,6 +24,7 @@ import './search.test';
 import './session-import.test';
 import './sessions.test';
 import './settings.test';
+import './skills.test';
 import './theme.test';
 import './upload.test';
 import './url-state.test';

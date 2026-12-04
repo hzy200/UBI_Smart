@@ -24,17 +24,20 @@ class _CountingSandbox:
     """记录被调用次数的假沙箱：只要它被调用，就说明注入的实例真被用上了。"""
 
     def __init__(self, settings: Settings) -> None:
+        """保存配置并初始化命令记录。"""
         self.settings = settings
         self.runs: list[str] = []
 
     def run(
         self, command: str, *, cwd: str | None = None, timeout: int | None = None
     ) -> ExecResult:
+        """记录命令并返回固定成功结果。"""
         self.runs.append(command)
         return ExecResult(command=command, exit_code=0, stdout="", stderr="", duration_ms=0)
 
 
 def _settings() -> Settings:
+    """构造指向测试工作区的配置。"""
     return Settings(_env_file=None, deepseek_api_key="x", wsl_workspace=ROOT)
 
 
@@ -78,10 +81,13 @@ def test_verify_node_uses_the_root_it_is_given(monkeypatch: pytest.MonkeyPatch) 
     captured: dict[str, str] = {}
 
     class _Result:
+        """提供 model_dump 的验证结果桩。"""
         def model_dump(self) -> dict[str, object]:
+            """返回固定状态字典。"""
             return {"status": "ok"}
 
     def _fake_run(_sandbox, root: str, **_kwargs):
+        """捕获传入 root 并返回成功结果。"""
         captured["root"] = root
         return _Result()
 
@@ -102,7 +108,9 @@ def test_verify_node_falls_back_to_its_own_settings_without_a_root(
     captured: dict[str, str] = {}
 
     class _Result:
+        """提供 model_dump 的验证结果桩。"""
         def model_dump(self) -> dict[str, object]:
+            """返回固定状态字典。"""
             return {"status": "ok"}
 
     monkeypatch.setattr(
@@ -129,10 +137,13 @@ def test_auto_verify_disallows_manifest_derived_commands(
     captured: dict[str, object] = {}
 
     class _Result:
+        """提供 model_dump 的验证结果桩。"""
         def model_dump(self) -> dict[str, object]:
+            """返回固定状态字典。"""
             return {"status": "ok"}
 
     def _fake_run(_sandbox, root: str, **kwargs):
+        """捕获验证入参并返回成功结果。"""
         captured.update(root=root, **kwargs)
         return _Result()
 

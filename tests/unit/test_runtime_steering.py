@@ -25,29 +25,39 @@ THREAD = "t-steering"
 
 
 class _NullMemory:
+    """内存桩：load/search 均返回空，避免真实内存层干扰用例。"""
+
     def load(self) -> list[str]:
+        """返回空的历史片段。"""
         return []
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """返回空的检索结果。"""
         return []
 
 
 class FakeGraph:
+    """按脚本回放 `(mode, data)` 帧的假图，同时记录每次 astream 的入参。"""
+
     def __init__(self, script: list[tuple[str, Any]]) -> None:
+        """保存回放脚本并初始化 astream 入参记录列表。"""
         self.script = script
         self.payloads: list[Any] = []
 
     async def astream(self, payload, config=None, stream_mode=None, subgraphs=None):  # noqa: ANN001
+        """记录本次 payload 后按脚本逐帧产出 `(mode, data)`。"""
         self.payloads.append(payload)
         for mode, data in self.script:
             yield mode, data
 
 
 def _updates(**kwargs: Any) -> tuple[str, dict]:
+    """构造 `("updates", kwargs)` 帧，模拟图节点产出的更新事件。"""
     return ("updates", kwargs)
 
 
 def _runtime(tmp_path, **overrides) -> AgentRuntime:
+    """构建注入空内存的 AgentRuntime，便于各用例复用同一初始化路径。"""
     settings = Settings(_env_file=None, audit_dir=str(tmp_path), **overrides)
     runtime = AgentRuntime(
         settings, workspace="/mnt/d/proj", audit=AuditLogger(tmp_path)
@@ -57,14 +67,17 @@ def _runtime(tmp_path, **overrides) -> AgentRuntime:
 
 
 def _collect(runtime: AgentRuntime) -> list[Any]:
+    """同步收集固定线程下 runtime.run 产生的全部事件。"""
     return asyncio.run(_collect_async(runtime))
 
 
 async def _collect_async(runtime: AgentRuntime) -> list[Any]:
+    """异步遍历 runtime.run 并收集事件到列表。"""
     return [event async for event in runtime.run("做事", thread_id=THREAD)]
 
 
 def test_steer_audits_and_queues_a_command(tmp_path) -> None:
+    """`steer` 既写一条 steering 审计，又把命令放进该 thread 的队列。"""
     runtime = _runtime(tmp_path)
 
     runtime.steer(THREAD, "pause", source="test")
@@ -108,22 +121,30 @@ def test_fresh_run_clears_stale_commands_but_keeps_early_new_ones(tmp_path) -> N
     runtime.steer(THREAD, "replan", source="test")  # 上一轮残留
 
     class _SubmittingMemory:
+        """在初始化检索期间提交 /cancel 的内存桩。"""
+
         def load(self) -> list[str]:
+            """返回空历史。"""
             return []
 
         def search(self, query: str = "", limit: int = 8) -> list[str]:
+            """模拟初始化期间用户提交取消指令。"""
             # 模拟初始化过程中用户提交 /cancel
             runtime.steer(THREAD, "cancel", source="test")
             return []
 
     class _PeekGraph(FakeGraph):
+        """记录图入口可见 steering 命令的假图。"""
+
         def __init__(self, script: list[tuple[str, Any]]) -> None:
+            """初始化记录列表。"""
             super().__init__(script)
             self.seen: list[str] = []
 
         async def astream(  # type: ignore[override]
             self, payload, config=None, stream_mode=None, subgraphs=None
         ):
+            """记录入口命令后回放父类脚本。"""
             self.seen = [
                 command.action
                 for command in runtime.steering.peek(THREAD)
@@ -146,6 +167,7 @@ def test_fresh_run_clears_stale_commands_but_keeps_early_new_ones(tmp_path) -> N
 
 
 def test_steering_update_becomes_an_event_and_closes_the_step(tmp_path) -> None:
+    """图返回的 steering_step 翻译成 SteeringApplied 事件，随后仍以 RunFinished 收尾。"""
     runtime = _runtime(tmp_path)
     runtime._graph = FakeGraph(
         [
@@ -241,6 +263,7 @@ def test_abort_marker_does_not_leak_into_the_next_run(tmp_path) -> None:
 
 
 def test_workflow_revised_is_emitted_after_task_graph_created(tmp_path) -> None:
+    """任务图重建时发出 WorkflowRevised，带上原因与新任务列表。"""
     runtime = _runtime(tmp_path)
     runtime._graph = FakeGraph(
         [
@@ -264,6 +287,7 @@ def test_workflow_revised_is_emitted_after_task_graph_created(tmp_path) -> None:
 def test_steering_pause_interrupt_ends_the_stream_without_run_finished(
     tmp_path,
 ) -> None:
+    """暂停中断会结束事件流但不发 RunFinished：run 尚未完成，等待 resume。"""
     runtime = _runtime(tmp_path)
     runtime._graph = FakeGraph(
         [
@@ -292,6 +316,7 @@ def test_steering_pause_interrupt_ends_the_stream_without_run_finished(
 
 
 def test_resume_steering_sends_the_resume_payload(tmp_path) -> None:
+    """恢复用 Command 携带 resume 负载继续图执行，收尾清掉暂停标记。"""
     runtime = _runtime(tmp_path)
     graph = FakeGraph(
         [_updates(respond={"messages": [AIMessage(content="继续完成")]})]
@@ -300,6 +325,7 @@ def test_resume_steering_sends_the_resume_payload(tmp_path) -> None:
     runtime.steering.mark_paused(THREAD)
 
     async def collect() -> list[Any]:
+        """收集恢复流程产生的全部事件。"""
         return [event async for event in runtime.resume_steering(THREAD)]
 
     events = asyncio.run(collect())
@@ -314,11 +340,13 @@ def test_resume_steering_sends_the_resume_payload(tmp_path) -> None:
 
 
 def test_resume_steering_respects_the_resume_limit(tmp_path) -> None:
+    """达到恢复次数上限后不再恢复，直接以 RunFailed 说明超限。"""
     runtime = _runtime(tmp_path, max_resumes=1)
     runtime.steering.mark_paused(THREAD)
     runtime._resume_counts[THREAD] = 1
 
     async def collect() -> list[Any]:
+        """收集超限恢复流程产生的全部事件。"""
         return [event async for event in runtime.resume_steering(THREAD)]
 
     events = asyncio.run(collect())

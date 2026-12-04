@@ -94,6 +94,7 @@ def real_graph(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 def _graph_nodes(graph) -> set[str]:
+    """返回图中排除元节点后的业务节点名集合。"""
     return set(graph.get_graph().nodes) - _META_NODES
 
 
@@ -168,10 +169,16 @@ def _translated_nodes() -> tuple[set[str], set[str]]:
 
 
 def _is_translated(node: str, names: set[str], prefixes: set[str]) -> bool:
+    """节点是否被直接登记，或被某个 `node.startswith(prefix)` 前缀分支覆盖。"""
     return node in names or any(node.startswith(prefix) for prefix in prefixes)
 
 
 def test_every_graph_node_is_translated_or_declared_silent(real_graph) -> None:
+    """每个真实图节点要么有事件翻译，要么在 SILENT_NODES 里被显式豁免。
+
+    未翻译集合必须与豁免集合完全相等：新增节点漏翻译或豁免项过期都会让
+    这条断言失败，从而把「前端时间线静默少一行」变成可见的测试失败。
+    """
     nodes = _graph_nodes(real_graph)
     names, prefixes = _translated_nodes()
     untranslated = {node for node in nodes if not _is_translated(node, names, prefixes)}
@@ -204,6 +211,7 @@ def test_the_constraint_is_not_vacuous(real_graph) -> None:
 
 
 def _edges(real_graph) -> set[tuple[str, str]]:
+    """编译后图的 (source, target) 边集合，用于按拓扑断言接线。"""
     return {(edge.source, edge.target) for edge in real_graph.get_graph().edges}
 
 

@@ -27,6 +27,7 @@ SINGLE_QUOTED = re.compile(r"'([^']+)'")
 
 
 def _sha256(path: Path) -> str:
+    """分块计算文件 SHA256 十六进制摘要。"""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -35,6 +36,7 @@ def _sha256(path: Path) -> str:
 
 
 def _inside(root: Path, relative: str) -> Path | None:
+    """解析相对路径并确认仍在 ``root`` 内；越界（``..`` 逃逸）返回 None。"""
     candidate = (root / relative).resolve()
     try:
         candidate.relative_to(root.resolve())
@@ -44,6 +46,7 @@ def _inside(root: Path, relative: str) -> Path | None:
 
 
 def _resolve_asset(root: Path, ref: str, base_path: str) -> str | None:
+    """把 ``/static/...`` 站点引用转成包内相对路径；非 static 资源返回 None。"""
     if base_path and ref.startswith(base_path + "/"):
         ref = ref[len(base_path):]
     if not ref.startswith("/static/"):
@@ -52,6 +55,12 @@ def _resolve_asset(root: Path, ref: str, base_path: str) -> str | None:
 
 
 def check(directory: Path) -> list[str]:
+    """校验发布包并返回问题清单；空列表表示通过。
+
+    覆盖：清单 schema、登记文件的大小/哈希/越界、未登记文件、入口、
+    index.html 资源引用、Service Worker 的 CACHE/SHELL、config 模板与
+    ``web/version.py`` 的版本契约是否一致。
+    """
     errors: list[str] = []
     manifest_path = directory / "manifest.json"
     if not manifest_path.is_file():
@@ -170,6 +179,7 @@ def check(directory: Path) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：失败逐条打印到 stderr 并返回 1，通过返回 0。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", required=True, help="发布包目录")
     args = parser.parse_args(argv)

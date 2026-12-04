@@ -16,10 +16,12 @@ from ubismart.knowledge.index_cache import (
 
 
 def _hash(text: str) -> str:
+    """按缓存的内容寻址口径计算摘要，供构造条目键使用。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def test_only_changed_files_are_reparsed(tmp_path: Path) -> None:
+    """首轮全部解析，次轮命中缓存全部复用，改一个文件后只重解析它。"""
     cache = IndexCache(tmp_path / "cache")
     sources = {
         "pkg/a.py": "def a():\n    return 1\n",
@@ -45,6 +47,7 @@ def test_only_changed_files_are_reparsed(tmp_path: Path) -> None:
 
 
 def test_content_is_reused_after_rename(tmp_path: Path) -> None:
+    """内容寻址：文件改名但内容不变时仍复用缓存，不重解析。"""
     cache = IndexCache(tmp_path / "cache")
     source = "def moved():\n    return 1\n"
 
@@ -57,6 +60,7 @@ def test_content_is_reused_after_rename(tmp_path: Path) -> None:
 
 
 def test_cache_dir_can_be_configured(tmp_path: Path) -> None:
+    """缓存目录可经配置指定，from_settings 直接采用该路径。"""
     settings = Settings(
         _env_file=None,
         arch_index_cache_dir=str(tmp_path / "shared"),
@@ -67,6 +71,7 @@ def test_cache_dir_can_be_configured(tmp_path: Path) -> None:
 
 
 def test_prune_removes_oldest_entries(tmp_path: Path) -> None:
+    """超过条目上限时按修改时间淘汰最旧的一条。"""
     cache = IndexCache(tmp_path / "cache", max_entries=2)
     now = time.time()
     for index in range(3):
@@ -82,6 +87,7 @@ def test_prune_removes_oldest_entries(tmp_path: Path) -> None:
 
 
 def test_prune_removes_expired_entries(tmp_path: Path) -> None:
+    """超过 TTL 的条目在清理时被删除，保留数为 0。"""
     cache = IndexCache(tmp_path / "cache", ttl_days=1)
     digest = _hash("old")
     cache.put_file(digest, {"symbols": []})
@@ -95,6 +101,7 @@ def test_prune_removes_expired_entries(tmp_path: Path) -> None:
 
 
 def test_prune_respects_byte_budget(tmp_path: Path) -> None:
+    """总字节超过预算时其余条目被清掉，清理后占用字节归零。"""
     cache = IndexCache(tmp_path / "cache", max_bytes=1)
     cache.put_file(_hash("a"), {"symbols": ["def a"]})
 
@@ -105,6 +112,7 @@ def test_prune_respects_byte_budget(tmp_path: Path) -> None:
 
 
 def test_settings_control_cache_limits(tmp_path: Path) -> None:
+    """条目上限、字节预算与 TTL 三项配置都正确映射到缓存实例。"""
     settings = Settings(
         _env_file=None,
         arch_index_cache_dir=str(tmp_path / "shared"),
@@ -120,6 +128,7 @@ def test_settings_control_cache_limits(tmp_path: Path) -> None:
 
 
 def test_version_mismatch_forces_reparse(tmp_path: Path) -> None:
+    """缓存条目版本号不符视为失效，读取返回 None 并触发重解析。"""
     cache = IndexCache(tmp_path / "cache")
     source = "def a():\n    pass\n"
     digest = _hash(source)
@@ -138,6 +147,7 @@ def test_version_mismatch_forces_reparse(tmp_path: Path) -> None:
 
 
 def test_corrupt_cache_entry_falls_back(tmp_path: Path) -> None:
+    """缓存文件损坏时不能崩溃，应回退为重新解析得到正确结果。"""
     cache = IndexCache(tmp_path / "cache")
     source = "def a():\n    pass\n"
     digest = _hash(source)

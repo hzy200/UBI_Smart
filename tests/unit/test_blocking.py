@@ -1,4 +1,9 @@
-"""宿主 IO 线程池的生命周期。"""
+"""宿主 IO 线程池的生命周期。
+
+`run_blocking` 把同步调用丢进宿主 IO 线程池执行；退出阶段
+`shutdown_host_executor` 会关闭线程池，进程内再次调用时必须能按需重建，
+而不是抛「pool is shut down」。
+"""
 
 from __future__ import annotations
 

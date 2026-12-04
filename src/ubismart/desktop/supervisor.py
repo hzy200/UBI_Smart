@@ -35,22 +35,28 @@ DEFAULT_HOST_BROKER_PORT = 8791
 
 @dataclass
 class HostBrokerProc:
+    """A2L（宿主能力代理）子进程句柄；随客户端生命周期运行。"""
+
     proc: subprocess.Popen
     port: int
     log_path: Path
 
     def stop(self, *, timeout: float = 10.0) -> None:
+        """结束 A2L 进程（先等待，超时再 terminate/kill）。"""
         _stop_proc(self.proc, timeout=timeout)
 
 
 @dataclass
 class AgentServer:
+    """WSL 内 A3（Agent Server）子进程句柄。"""
+
     proc: subprocess.Popen
     token: str
     port: int
     log_path: Path
 
     def stop(self, *, timeout: float = 10.0) -> None:
+        """先请求取消全部运行并优雅关闭，再兜底结束进程。"""
         _post(self.port, self.token, "/v1/cancel_all")
         _post(self.port, self.token, "/v1/shutdown")
         _stop_proc(self.proc, timeout=timeout)
@@ -58,6 +64,8 @@ class AgentServer:
 
 @dataclass
 class ControlServer:
+    """Windows 本机 A2（控制面）子进程句柄。"""
+
     proc: subprocess.Popen
     token: str
     port: int
@@ -67,18 +75,21 @@ class ControlServer:
 
     @property
     def url(self) -> str:
+        """窗口加载地址；账号登录模式下不带静态 token。"""
         base = f"http://127.0.0.1:{self.port}/"
         if not self.include_token_in_url:
             return base
         return f"{base}#token={self.token}"
 
     def stop(self, *, timeout: float = 10.0) -> None:
+        """先请求取消全部运行并关闭服务，再兜底结束进程。"""
         for path in ("/api/desktop/cancel_all", "/api/desktop/shutdown"):
             _post(self.port, self.token, path)
         _stop_proc(self.proc, timeout=timeout)
 
 
 def _post(port: int, token: str, path: str) -> None:
+    """向本机某端口发带 Bearer 的 POST；目标可能已退出，异常一律吞掉。"""
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
         data=b"{}",
@@ -96,6 +107,7 @@ def _post(port: int, token: str, path: str) -> None:
 
 
 def _stop_proc(proc: subprocess.Popen, *, timeout: float) -> None:
+    """先等待进程自然退出，超时后 terminate，再超时则 kill。"""
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -110,6 +122,7 @@ def _stop_proc(proc: subprocess.Popen, *, timeout: float) -> None:
 
 
 def _env_port(name: str, default: int) -> int:
+    """从环境变量读端口；非法或越界（非 1–65535）时回退默认值。"""
     try:
         value = int(os.environ.get(name, "") or default)
     except ValueError:
@@ -123,6 +136,7 @@ def resolve_agent_port() -> int:
 
 
 def _port_available(port: int) -> bool:
+    """尝试 bind 127.0.0.1 指定端口以判断是否空闲。"""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             sock.bind(("127.0.0.1", port))
@@ -164,10 +178,16 @@ _WORKSPACE_TRUTHY = {"1", "true", "yes", "on"}
 
 
 def _truthy(value: str | None) -> bool:
+    """把常见的真值字符串（1/true/yes/on）判为 True。"""
     return str(value or "").strip().lower() in _WORKSPACE_TRUTHY
 
 
 def _agent_env(config: LauncherConfig) -> dict[str, str]:
+    """构造注入到 WSL 内 A3 的环境变量。
+
+    Windows 侧的 `AGENT_WORKSPACE_*` 不会自动进入 WSL，这里显式透传；开启
+    工作区注册表时补默认根与导入方式，开启 A2L 时补监听地址/端口。
+    """
     wsl_home = home(config.distro)
     data_root = f"{wsl_home}/.coding-agent"
     env = {
@@ -286,6 +306,24 @@ def _spawn(
     env: dict[str, str] | None = None,
     timeout: float = 60.0,
 ) -> subprocess.Popen:
+    """启动子进程、经 stdin 递交 token，并等待指定握手事件。
+
+    Args:
+        command: 完整 argv 列表（不经 shell）。
+        token: 令牌，作为首行写入子进程 stdin 后立即关闭 stdin。
+        event: 期望的握手事件名（子进程打印的 JSON 行中的 `event`）。
+        port: 预期端口；握手未给出端口时用它。
+        log_path: 子进程输出追加写入的日志文件。
+        env: 子进程环境；None 时复制当前环境。
+        timeout: 等待握手的超时（秒）。
+
+    Returns:
+        已通过健康检查的子进程。
+
+    Raises:
+        RuntimeError: 握手超时/未返回或健康检查失败。A3 启动失败时会先尝试
+            优雅关闭，避免只杀掉 wsl.exe 而 WSL 内进程仍占着端口。
+    """
     log_handle = log_path.open("a", encoding="utf-8")
     creationflags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -316,6 +354,7 @@ def _spawn(
     tail: list[str] = []
 
     def reader() -> None:
+        """持续读取子进程输出，写入日志与尾部缓冲，并把首个匹配事件送入握手队列。"""
         handshake_sent = False
         assert proc.stdout is not None
         for raw in proc.stdout:
@@ -439,6 +478,7 @@ def build_host_broker_command(
     attestation: str = "off",
     attestation_key: str = "",
 ) -> list[str]:
+    """拼出 A2L 子进程的 argv；可选开关按需追加对应参数。"""
     command = [
         sys.executable,
         "-m",
@@ -618,5 +658,6 @@ def start_control(
 
 
 def default_workspace(config: LauncherConfig, name: str = "default") -> str:
+    """返回该发行版下 `<HOME>/.coding-agent/workspaces/<name>` 路径。"""
     root = home(config.distro)
     return f"{root}/.coding-agent/workspaces/{name}"

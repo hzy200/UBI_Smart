@@ -14,6 +14,11 @@ _RANGE = re.compile(r"^(\d+)(?:-(\d+))?$")
 
 
 def _expand(range_text: str, pages: int) -> tuple[int, int] | None:
+    """把 `3`、`3-9`、`all` 这类区间文本展开成闭区间 `(start, end)`。
+
+    `pages` 用于把 `all` 解析成 `(1, pages)`；无法解析时返回 `None`，
+    调用方据此跳过该区间，而不是把它当成已读。
+    """
     text = str(range_text or "").strip().lower()
     if text in {"all", "1-all"}:
         return (1, max(1, pages))
@@ -28,6 +33,12 @@ def _expand(range_text: str, pages: int) -> tuple[int, int] | None:
 
 
 def coverage_metrics(coverage: dict[str, Any] | None) -> dict[str, Any]:
+    """根据覆盖报告计算页面级覆盖指标。
+
+    汇总每篇文档的总页数与已读页数，`read_pages` 按实际读到页数累加并
+    截断到总页数；`coverage_ratio` 是已读占比（无总页数时按 1.0 处理）。
+    `unread_ranges` 仅保留前 20 条，避免结果无限膨胀。
+    """
     documents = (coverage or {}).get("documents") or []
     total_pages = 0
     read_pages = 0
@@ -56,6 +67,11 @@ def coverage_metrics(coverage: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def citation_metrics(sources: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """统计引用的完整度：带路径、带锚点、带原文、原文已验证的比例。
+
+    “已验证”指有 quote 且 `quote_verified` 没有被显式标成 `False`；
+    没有引用时各项比例都是 0.0，而不是缺字段。
+    """
     items = [item for item in (sources or []) if isinstance(item, dict)]
     total = len(items)
     if not total:
@@ -98,6 +114,12 @@ def evidence_coverage(
     claims: list[dict[str, Any]] | None,
     citations: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
+    """计算有多少 claim 能找到对应的证据引用。
+
+    以 `(path, anchor)` 为键：claim 的 `evidence_path`/`anchor` 只有在
+    citations 中出现过才算“有支撑”。空键 `("", "")` 不计入，避免把
+    缺乏证据的 claim 误判为已覆盖。
+    """
     claim_items = [item for item in (claims or []) if isinstance(item, dict)]
     if not claim_items:
         return {"claims": 0, "supported": 0, "coverage_ratio": 0.0}
@@ -125,6 +147,10 @@ def evidence_coverage(
 
 
 def summarize_document_run(result: dict[str, Any]) -> dict[str, Any]:
+    """把一次文档 run 的原始结果压成一行摘要。
+
+    组合覆盖、引用指标与 token 用量，供报告表格直接消费；不改变原始数据。
+    """
     return {
         "task_id": str(result.get("task_id", "")),
         "role": str(result.get("role", "")),

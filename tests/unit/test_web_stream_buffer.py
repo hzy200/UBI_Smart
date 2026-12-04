@@ -26,18 +26,22 @@ from ubismart.web.streaming import StreamManager
 
 
 class FakeRuntime:
+    """可配置异常/审批暂停的假运行时，用于驱动缓冲流。"""
+
     def __init__(
         self,
         *,
         error: Exception | None = None,
         approval: bool = False,
     ) -> None:
+        """记录模拟异常/审批开关与关闭、恢复状态。"""
         self.error = error
         self.approval = approval
         self.closed = False
         self.resumed = False
 
     async def run(self, prompt: str, *, thread_id: str):
+        """按配置产出开始、token、审批或完成事件。"""
         yield RunStarted(thread_id=thread_id)
         yield AssistantToken(node="respond", text="hello")
         if self.error is not None:
@@ -50,18 +54,22 @@ class FakeRuntime:
         yield RunFinished(thread_id=thread_id, answer="hello")
 
     async def resume(self, thread_id: str, decisions: dict[str, bool]):
+        """标记已恢复并返回完成事件。"""
         self.resumed = True
         yield RunFinished(thread_id=thread_id, answer="resumed")
 
     def is_paused(self, thread_id: str) -> bool:
+        """假运行时始终不在暂停态。"""
         return False
 
     async def aclose(self) -> None:
+        """标记运行时已关闭，供生命周期断言。"""
         self.closed = True
 
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
+    """缓冲流测试用的最小配置。"""
     return Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -72,6 +80,7 @@ def settings(tmp_path) -> Settings:
 
 
 def _frames(text: str) -> list[tuple[int | None, dict]]:
+    """把 SSE 文本解析成 (序号, JSON 数据) 列表。"""
     frames: list[tuple[int | None, dict]] = []
     for frame in text.split("\n\n"):
         seq = None
@@ -87,6 +96,7 @@ def _frames(text: str) -> list[tuple[int | None, dict]]:
 
 
 def test_buffered_stream_has_sequence_ids(settings, monkeypatch) -> None:
+    """缓冲流的事件带从 1 起的连续 id，状态接口报告 last_seq。"""
     runtime = FakeRuntime()
     monkeypatch.setattr(local_runtime, "AgentRuntime", lambda *a, **k: runtime)
     client = TestClient(web.create_app(settings, stream_buffer=True))
@@ -105,6 +115,7 @@ def test_buffered_stream_has_sequence_ids(settings, monkeypatch) -> None:
 
 
 def test_buffered_stream_replays_after_sequence(settings, monkeypatch) -> None:
+    """`after=N` 只回放序号大于 N 的事件，可用于断线续传。"""
     monkeypatch.setattr(
         local_runtime, "AgentRuntime", lambda *a, **k: FakeRuntime()
     )
@@ -121,6 +132,7 @@ def test_buffered_stream_replays_after_sequence(settings, monkeypatch) -> None:
 def test_buffered_stream_turns_exceptions_into_run_failed(
     settings, monkeypatch
 ) -> None:
+    """运行中抛出的异常被翻译成 run_failed 事件，并关闭运行时。"""
     runtime = FakeRuntime(error=RuntimeError("boom"))
     monkeypatch.setattr(local_runtime, "AgentRuntime", lambda *a, **k: runtime)
     client = TestClient(web.create_app(settings, stream_buffer=True))
@@ -135,6 +147,7 @@ def test_buffered_stream_turns_exceptions_into_run_failed(
 def test_buffered_approval_keeps_runtime_for_resume(
     settings, monkeypatch
 ) -> None:
+    """审批暂停时保留运行时，resume 从下一个序号继续并最终结束。"""
     runtime = FakeRuntime(approval=True)
     monkeypatch.setattr(local_runtime, "AgentRuntime", lambda *a, **k: runtime)
     client = TestClient(web.create_app(settings, stream_buffer=True))
@@ -160,8 +173,11 @@ def test_buffered_approval_keeps_runtime_for_resume(
 
 
 def test_buffer_evicts_old_events_by_size(settings, monkeypatch) -> None:
+    """缓冲超字符上限时淘汰最旧事件，回放首序号因此大于 1。"""
     class BigRuntime(FakeRuntime):
+        """产出两条超长 token，用于触发缓冲淘汰。"""
         async def run(self, prompt: str, *, thread_id: str):
+            """产出足以超过缓冲上限的事件序列。"""
             yield RunStarted(thread_id=thread_id)
             yield AssistantToken(node="act", text="x" * 300)
             yield AssistantToken(node="act", text="y" * 300)
@@ -184,7 +200,9 @@ def test_replay_reports_a_buffer_gap(settings, monkeypatch) -> None:
     """重连起点早于缓冲头部时不能静默跳过，必须明确报错。"""
 
     class BigRuntime(FakeRuntime):
+        """产出超长事件，用于制造回放缺口。"""
         async def run(self, prompt: str, *, thread_id: str):
+            """产出足以超过缓冲上限的事件序列。"""
             yield RunStarted(thread_id=thread_id)
             yield AssistantToken(node="act", text="x" * 300)
             yield AssistantToken(node="act", text="y" * 300)
@@ -204,14 +222,17 @@ def test_replay_reports_a_buffer_gap(settings, monkeypatch) -> None:
 
 
 def test_events_after_only_scans_from_the_tail() -> None:
+    """`events_after` 从尾部倒序查找，避免每次回放都全量扫描。"""
     from ubismart.events import AssistantToken
     from ubismart.web.sse import StreamEntry
     from ubismart.web.sse import events_after as _events_after
 
     class CountingList(list):
+        """统计 __getitem__ 读取次数的列表，验证尾部扫描开销。"""
         reads = 0
 
         def __getitem__(self, index):
+            """计数后转交父类，记录回放扫描次数。"""
             self.reads += 1
             return super().__getitem__(index)
 
@@ -236,6 +257,7 @@ def test_events_after_only_scans_from_the_tail() -> None:
 
 
 def test_resume_rejects_a_finished_stream(settings, monkeypatch) -> None:
+    """对已结束的流调用 resume 返回 409。"""
     monkeypatch.setattr(
         local_runtime, "AgentRuntime", lambda *a, **k: FakeRuntime()
     )
@@ -246,6 +268,7 @@ def test_resume_rejects_a_finished_stream(settings, monkeypatch) -> None:
 
 
 def test_stream_endpoint_requires_buffer_mode(settings, monkeypatch) -> None:
+    """非缓冲模式下没有回放端点，返回 404。"""
     monkeypatch.setattr(
         local_runtime, "AgentRuntime", lambda *a, **k: FakeRuntime()
     )
@@ -256,6 +279,7 @@ def test_stream_endpoint_requires_buffer_mode(settings, monkeypatch) -> None:
 def test_transport_replays_after_local_stream_is_gone(
     settings, monkeypatch
 ) -> None:
+    """A2 重启后本地流已丢，事件仍可从传输层按序重放。"""
     transport = MemoryEventTransport()
     monkeypatch.setattr(
         local_runtime, "AgentRuntime", lambda *a, **k: FakeRuntime()
@@ -288,6 +312,7 @@ def test_transport_replays_after_local_stream_is_gone(
 def test_transport_sequence_continues_after_restart(
     settings, monkeypatch
 ) -> None:
+    """同一 thread 重启后的新运行从上一个最后序号继续，保持单调。"""
     transport = MemoryEventTransport()
     monkeypatch.setattr(
         local_runtime, "AgentRuntime", lambda *a, **k: FakeRuntime()
@@ -317,7 +342,9 @@ def test_transport_sequence_continues_after_restart(
 
 
 def _stream_manager(drops: list) -> StreamManager:
+    """构造不接外部依赖的 StreamManager，并收集被回收运行时。"""
     async def drop(key, runtime):  # noqa: ANN001
+        """记录被回收的运行时，供启动/消费测试断言。"""
         drops.append(runtime)
 
     return StreamManager(
@@ -369,10 +396,13 @@ def test_transport_publish_does_not_block_the_event_loop() -> None:
     """Redis/慢传输的 publish 放到线程池；事件循环仍能跑 ticker。"""
 
     class _SlowTransport:
+        """publish 会阻塞的传输桩，验证发布不占用事件循环。"""
         def __init__(self) -> None:
+            """初始化已发布记录。"""
             self.published: list[tuple[str, int]] = []
 
         def publish(self, key: str, seq: int, payload: str) -> None:
+            """睡眠后记录发布，模拟慢传输。"""
             time.sleep(0.05)
             self.published.append((key, seq))
 
@@ -390,13 +420,16 @@ def test_transport_publish_does_not_block_the_event_loop() -> None:
     )
 
     async def events():
+        """产出开始与完成两条事件。"""
         yield RunStarted(thread_id="t")
         yield RunFinished(thread_id="t", answer="x")
 
     async def scenario() -> tuple[int, list[int]]:
+        """并发消费事件与 ticker，返回 tick 数与发布序号。"""
         ticks = 0
 
         async def ticker() -> None:
+            """在消费期间定时递增 tick，证明事件循环未被阻塞。"""
             nonlocal ticks
             for _ in range(3):
                 await asyncio.sleep(0.01)
@@ -412,13 +445,16 @@ def test_transport_publish_does_not_block_the_event_loop() -> None:
 
 
 def test_start_consumes_the_reservation() -> None:
+    """start 会把预留转正并移除占位；结束后运行时被回收。"""
     async def scenario():
+        """预留并启动一次流，等待结束后返回回收列表。"""
         drops: list = []
         manager = _stream_manager(drops)
         key = ("u", "t")
         manager.reserve(key)
 
         async def events():
+            """产出单条完成事件。"""
             yield RunFinished(thread_id="t", answer="x")
 
         entry = manager.start(key, "t", FakeRuntime(), events())
@@ -430,7 +466,9 @@ def test_start_consumes_the_reservation() -> None:
 
 
 def test_consume_does_not_close_a_replaced_or_active_runtime() -> None:
+    """仍在流式传输的运行时不会被消费逻辑提前关闭。"""
     async def scenario():
+        """构造活跃运行时并消费事件，返回回收列表与条目。"""
         drops: list = []
         manager = _stream_manager(drops)
         key = ("u", "t")
@@ -440,6 +478,7 @@ def test_consume_does_not_close_a_replaced_or_active_runtime() -> None:
         manager.streams[key] = entry
 
         async def events():
+            """产出单条完成事件。"""
             yield RunFinished(thread_id="t", answer="x")
 
         await manager._consume(entry, events())
@@ -451,6 +490,7 @@ def test_consume_does_not_close_a_replaced_or_active_runtime() -> None:
 
 
 def test_local_registry_does_not_close_an_active_runtime() -> None:
+    """注册表 drop 时活跃运行时保留，停止流式后才真正关闭。"""
     registry = LocalRuntimeRegistry(
         allow_write=False,
         governor=None,
@@ -477,8 +517,11 @@ def test_local_registry_does_not_close_an_active_runtime() -> None:
 
 
 def test_transport_replay_stops_at_approval(settings, monkeypatch) -> None:
+    """从传输层重放时，遇到审批请求即停在那条事件。"""
     class ApprovalRuntime(FakeRuntime):
+        """只产出开始与审批请求，验证重放在审批处停止。"""
         async def run(self, prompt: str, *, thread_id: str):
+            """产出开始事件后停在审批请求。"""
             yield RunStarted(thread_id=thread_id)
             yield ApprovalRequested(
                 request_id="c1", tool="shell_exec", command="ls"

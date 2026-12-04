@@ -28,6 +28,7 @@ _DISTRIBUTIONS = (
 )
 
 def _report(label: str, passed: bool, detail: str = "") -> bool:
+    """打印一行 PASS/FAIL 自检结果，并原样返回是否通过，供 doctor 汇总。"""
     tag = "[green]PASS[/]" if passed else "[red]FAIL[/]"
     suffix = f" — {escape(detail)}" if detail else ""
     console.print(f"{tag}  {label}{suffix}")
@@ -148,6 +149,7 @@ def _check_host_isolation(settings: Settings) -> list[bool]:
     return results
 
 def _check_memory_vectors(settings: Settings) -> list[bool]:
+    """检查记忆向量检索的依赖与配置，转成一行自检结果。"""
     ok, detail = embedding_status(settings)
     return [_report("记忆向量检索", ok, detail)]
 
@@ -284,13 +286,15 @@ def doctor() -> None:
         except metadata.PackageNotFoundError:
             results.append(_report(f"依赖 {dist}", False, "未安装，请 pip install -e ."))
 
-    results.append(
-        _report(
+    # doctor 是环境自检，不依赖模型调用；缺 Key 只影响 chat/run，记为 WARN
+    # 而不是 FAIL，否则 README 的“先 doctor 再 init”会让首次运行必红。
+    if settings.deepseek_api_key:
+        results.append(_report("DEEPSEEK_API_KEY", True, "已配置"))
+    else:
+        _warn(
             "DEEPSEEK_API_KEY",
-            bool(settings.deepseek_api_key),
-            "已配置" if settings.deepseek_api_key else "未配置（agent chat/run 不可用）",
+            "未配置（doctor 不依赖；agent chat/run 需要）",
         )
-    )
     results.extend(_check_langsmith(settings))
     results.extend(_check_memory_vectors(settings))
     results.extend(_check_file_locks(settings))
@@ -298,11 +302,18 @@ def doctor() -> None:
     results.extend(_check_shell_limits(settings))
     results.extend(_check_cost_estimation(settings))
     profile = str(settings.security_profile or "local").strip().lower()
+    sandbox_backend = str(settings.shell_sandbox or "off")
+    # 非 local profile 必须落到 bwrap + 禁网；apply_security_profile 会强制，
+    # 这里再把结果显式报出来，避免“以为开了 profile 其实没生效”。
+    profile_ok = profile == "local" or (
+        sandbox_backend == "bwrap" and not settings.shell_network
+    )
     results.append(
         _report(
             "安全 profile",
-            True,
-            f"{profile} · network={'on' if settings.shell_network else 'off'} · "
+            profile_ok,
+            f"{profile} · sandbox={sandbox_backend} · "
+            f"network={'on' if settings.shell_network else 'off'} · "
             f"repo_instructions={settings.trust_repo_instructions} · "
             f"repo_memory={settings.trust_repo_memory}",
         )
@@ -422,6 +433,15 @@ def sandbox_init() -> None:
         console.print("[dim]当前按 $HOME 自动推导。如需固定，请写入 .env：[/]")
         console.print(f"[dim]AGENT_WSL_WORKSPACE={escape(resolved)}[/]")
 
+def _template_path() -> Path:
+    """优先用当前目录的模板；从子目录运行时回退到仓库根。"""
+    local = Path.cwd() / ".env.example"
+    if local.exists():
+        return local
+    # src/ubismart/cli/commands/setup.py → 仓库根
+    return Path(__file__).resolve().parents[4] / ".env.example"
+
+
 def init(
     force: bool = typer.Option(
         False, "--force", help="覆盖已存在的 .env"
@@ -429,10 +449,13 @@ def init(
     env_file: str = typer.Option(
         ".env", "--env-file", help="目标文件路径"
     ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="只检查模板与目标，不写文件"
+    ),
 ) -> None:
     """从 .env.example 创建本地 .env。"""
     target = Path(env_file)
-    source = Path.cwd() / ".env.example"
+    source = _template_path()
     if not source.exists():
         console.print(
             f"[red]找不到模板 {escape(str(source))}；"
@@ -440,20 +463,29 @@ def init(
         )
         raise typer.Exit(code=1)
     if target.exists() and not force:
+        status = "dry-run：将跳过" if dry_run else "已存在"
         console.print(
-            f"[yellow]{escape(str(target))} 已存在；"
+            f"[yellow]{escape(str(target))} {status}；"
             "如需覆盖请加 --force。[/]"
         )
         return
-    try:
-        target.write_text(
-            source.read_text(encoding="utf-8"), encoding="utf-8"
+    body = source.read_text(encoding="utf-8")
+    if dry_run:
+        console.print(
+            f"[cyan]dry-run[/] 将把 {escape(str(source))} 复制到 "
+            f"{escape(str(target))}（{len(body.splitlines())} 行），未写入。"
         )
+        console.print(
+            "[dim]下一步：去掉 --dry-run 正式创建，再填入 DEEPSEEK_API_KEY。[/]"
+        )
+        return
+    try:
+        target.write_text(body, encoding="utf-8")
     except OSError as exc:
         console.print(f"[red]写入 {escape(str(target))} 失败：{exc}[/]")
         raise typer.Exit(code=1) from exc
     console.print(f"[green]已创建 {escape(str(target))}[/]")
     console.print(
-        "[dim]下一步：填入 DEEPSEEK_API_KEY，然后运行 "
-        "agent doctor 与 agent sandbox-init。[/]"
+        "[dim]下一步：填入 DEEPSEEK_API_KEY，然后运行 agent doctor "
+        "与 agent sandbox-init。[/]"
     )

@@ -27,6 +27,12 @@ from ubismart.control.credentials import (  # noqa: E402
 
 
 def main() -> int:
+    """执行一次控制面备份，并做可选的主密钥泄漏检查。
+
+    退出码：0 成功；1 备份失败或备份目录含主密钥；2 参数缺失
+    （``--url`` 为空，或 ``--prune`` 未同时给 ``--confirm``）。备份成功
+    后若配置了主密钥，会扫描备份目录；发现密钥材料即拒绝完成。
+    """
     parser = argparse.ArgumentParser(description="备份控制面数据库")
     parser.add_argument(
         "--url", default=os.environ.get("AGENT_CONTROL_DB_URL", "")

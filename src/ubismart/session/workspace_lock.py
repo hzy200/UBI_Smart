@@ -47,7 +47,10 @@ _LOCK_UNSUPPORTED_ERRNOS = frozenset(
 
 
 class WorkspaceLock:
+    """同一工作区的单写者锁：进程内注册表 + OS 文件锁双层互斥。"""
+
     def __init__(self, directory: str | Path, workspace: str) -> None:
+        """按工作区路径哈希生成锁文件名，锁文件位于 `directory` 下。"""
         digest = hashlib.sha1(workspace.encode("utf-8")).hexdigest()[:12]
         self.path = Path(directory) / f"workspace-{digest}.lock"
         self._key = str(self.path.resolve())
@@ -56,9 +59,16 @@ class WorkspaceLock:
 
     @property
     def held(self) -> bool:
+        """当前实例是否持有锁。"""
         return self._handle is not None
 
     def acquire(self) -> bool:
+        """尝试获取锁。
+
+        返回 True 表示持有；False 表示被同进程或其它进程占用（明确的「忙」）。
+        无法创建/打开锁文件属于 I/O 错误，抛 `OSError` 交由调用方决定是否降级。
+        文件系统不支持 OS 锁时退化为仅进程内互斥，仍返回 True。
+        """
         with _ACTIVE_LOCK:
             if self._key in _ACTIVE:
                 return False
@@ -118,6 +128,7 @@ class WorkspaceLock:
             return True
 
     def release(self) -> None:
+        """释放 OS 锁、关闭句柄并从进程内注册表移除；可重复调用。"""
         with _ACTIVE_LOCK:
             handle = self._handle
             if handle is None:

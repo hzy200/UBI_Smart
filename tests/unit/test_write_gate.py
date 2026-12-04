@@ -14,12 +14,14 @@ pytestmark = pytest.mark.regression
 
 
 def _settings(**overrides: Any) -> Settings:
+    """构造启用/关闭写计划审批的配置。"""
     base = {"orchestrator_write_plan_approval": True}
     base.update(overrides)
     return Settings(_env_file=None, **base)
 
 
 def _state() -> dict[str, Any]:
+    """构造含两个待调度任务的编排状态。"""
     return {
         "workflow": "orchestrated_implement",
         "tasks": [
@@ -41,9 +43,11 @@ def _state() -> dict[str, Any]:
 
 
 def test_disabled_is_a_noop(monkeypatch) -> None:
+    """关闭写计划审批时不触发 interrupt，也不改动任务状态。"""
     called = False
 
     def _interrupt(payload: Any) -> dict[str, bool]:
+        """记录 interrupt 是否被调用并返回空决策。"""
         nonlocal called
         called = True
         return {}
@@ -58,9 +62,11 @@ def test_disabled_is_a_noop(monkeypatch) -> None:
 
 
 def test_approved_scopes_leave_tasks_pending(monkeypatch) -> None:
+    """全部批准时每个任务各发一张卡，任务保持 pending 等调度。"""
     seen: list[dict[str, Any]] = []
 
     def _interrupt(payload: dict[str, Any]) -> dict[str, bool]:
+        """收集审批请求并返回全部批准。"""
         seen.extend(payload["requests"])
         return {"plan:t1": True, "plan:t2": True}
 
@@ -72,6 +78,7 @@ def test_approved_scopes_leave_tasks_pending(monkeypatch) -> None:
 
 
 def test_denied_scope_is_cancelled_fail_closed(monkeypatch) -> None:
+    """未获批准（含无答复）的写范围按 fail-closed 置为 cancelled。"""
     monkeypatch.setattr(
         write_gate_module,
         "interrupt",

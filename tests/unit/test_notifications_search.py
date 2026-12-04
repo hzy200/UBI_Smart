@@ -13,6 +13,7 @@ from ubismart.web.routes.notifications import notification_payload
 
 
 def _settings(tmp_path: Path) -> Settings:
+    """构造带临时审计、数据与控制库的测试配置。"""
     return Settings(
         _env_file=None,
         deepseek_api_key="sk-test",
@@ -25,6 +26,7 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 def test_notification_payload_maps_domain_events() -> None:
+    """领域事件映射成通知的类型/标题/正文，无对应事件的返回 None。"""
     assert notification_payload(
         {"type": "run_finished", "answer": "完成"}
     ) == ("success", "运行完成", "完成", "")
@@ -44,6 +46,7 @@ def test_notification_payload_maps_domain_events() -> None:
 
 
 def test_notification_store_dedupes_and_tracks_read(tmp_path) -> None:
+    """相同 dedupe_key 的通知只留一条；已读与清空计数正确。"""
     store = ControlStore(_settings(tmp_path).control_db_url)
     try:
         first = store.add_notification(
@@ -77,6 +80,7 @@ def test_notification_store_dedupes_and_tracks_read(tmp_path) -> None:
 
 
 def test_search_index_matches_chinese_substring(tmp_path) -> None:
+    """中文子串搜索命中正文；短查询回退 LIKE；重建保留已有正文索引。"""
     from sqlalchemy import inspect
 
     store = ControlStore(_settings(tmp_path).control_db_url)
@@ -113,6 +117,7 @@ def test_search_index_matches_chinese_substring(tmp_path) -> None:
 
 
 def test_search_covers_last_message_and_audit_index(tmp_path) -> None:
+    """搜索覆盖会话最后消息与审计索引，并按来源标注 match 字段。"""
     from sqlalchemy.orm import Session
 
     from ubismart.control.schema import ControlSession
@@ -158,6 +163,7 @@ def test_search_covers_last_message_and_audit_index(tmp_path) -> None:
 
 
 def test_search_index_keeps_body_when_only_title_changes(tmp_path) -> None:
+    """只更新标题时不清空旧正文索引，关键词仍可命中并返回新标题。"""
     store = ControlStore(_settings(tmp_path).control_db_url)
     try:
         store.index_session_text(
@@ -172,6 +178,7 @@ def test_search_index_keeps_body_when_only_title_changes(tmp_path) -> None:
 
 
 def test_notification_and_search_api(tmp_path) -> None:
+    """Web API 串起通知读取/标记已读/清空与会话搜索。"""
     settings = _settings(tmp_path)
     store = ControlStore(settings.control_db_url)
     try:

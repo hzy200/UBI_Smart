@@ -38,6 +38,12 @@ class ToolArtifact(BaseModel):
 
 
 class ShellArtifact(ToolArtifact):
+    """一次 shell 命令的产物。
+
+    `rejected=True` 表示被安全策略拦下、命令**根本没有执行**；`timed_out`
+    与 `exit_code` 分别表达超时和进程退出码，二者不能混为普通失败。
+    """
+
     kind: Literal["shell"] = "shell"
 
     command: str = ""
@@ -51,6 +57,12 @@ class ShellArtifact(ToolArtifact):
 
 
 class FileArtifact(ToolArtifact):
+    """一次文件工具调用的产物（读、写、编辑、回滚、移动等）。
+
+    `snapshot_id` 是留底标识，供 `file_restore` 回滚；`rejected=True` 表示
+    被路径守卫或写保护拒绝，文件**未被触碰**。
+    """
+
     kind: Literal["file"] = "file"
 
     path: str = ""
@@ -225,6 +237,7 @@ class SubAgentArtifact(ToolArtifact):
     error: str = ""
 
 
+# kind 判别字段 → 具体模型类；parse_artifact 据此还原产物。
 _ARTIFACT_TYPES: dict[str, type[ToolArtifact]] = {
     "shell": ShellArtifact,
     "file": FileArtifact,

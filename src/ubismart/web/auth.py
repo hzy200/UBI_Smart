@@ -32,6 +32,13 @@ _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 @dataclass(frozen=True, slots=True)
 class AuthUser:
+    """一次请求解析出的已认证用户。
+
+    `scopes` 为空表示普通会话（完整权限）；只有个人访问令牌（PAT）会带
+    显式 scope 且 `auth_via_pat=True`。角色（role）决定管理/审批/审计权限，
+    但真正的强制仍在服务端依赖与中间件中，前端隐藏按钮不算授权。
+    """
+
     name: str
     user_id: str = ""
     tenant: str = "local"
@@ -57,6 +64,11 @@ class AuthConfig:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> AuthConfig:
+        """从配置构造静态 token 映射（env 字符串 + 可选 token 文件）。
+
+        两处来源会合并；token 文件读不到直接抛错（fail-closed），避免
+        “以为配了认证其实没加载”。
+        """
         tokens: dict[str, str] = {}
         raw = str(settings.web_auth_tokens or "").strip()
         if raw:
@@ -77,14 +89,21 @@ class AuthConfig:
         )
 
     def bind_accounts(self, accounts: Any, sessions: Any) -> None:
+        """绑定企业账号与会话后端；由 `create_app` 在数据库可用时调用。"""
         self.accounts = accounts
         self.sessions = sessions
 
     @property
     def enabled(self) -> bool:
+        """是否配置了任一认证方式（静态 token 或企业账号）。"""
         return bool(self.tokens) or self.accounts is not None
 
     def authenticate(self, token: str) -> str | None:
+        """用静态 Bearer token 换取用户名；未命中返回 None。
+
+        支持 `sha256:<hex>` 形式：对请求 token 做 sha256 后与存储值比较，
+        存储端不见明文。所有比较用 `secrets.compare_digest` 防止时序侧信道。
+        """
         if not token or not self.tokens:
             return None
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -101,6 +120,7 @@ class AuthConfig:
 
     @staticmethod
     def is_loopback(host: str | None) -> bool:
+        """判断客户端地址是否为本机回环（决定无认证时的匿名准入）。"""
         if not host:
             return False
         # Starlette TestClient 的 client.host 是 "testclient"；它不是可由
@@ -113,6 +133,19 @@ class AuthConfig:
             return False
 
     def user_from_request(self, request: Request) -> AuthUser:
+        """按优先级解析请求身份：Bearer → Cookie 会话 → 仅回环匿名。
+
+        优先级：静态 token / PAT（Bearer）最高；其次 HttpOnly Cookie 会话；
+        都未配置时只允许 loopback 匿名（单用户本地模式）。远程匿名一律 401，
+        避免误把公网端口暴露成无鉴权入口。
+
+        参数:
+            request: FastAPI 请求对象。
+        返回:
+            已认证的 `AuthUser`。
+        异常:
+            HTTPException: 401 认证失败或来源非回环。
+        """
         header = request.headers.get("Authorization", "")
         token = ""
         if header.lower().startswith(_BEARER_PREFIX):
@@ -173,6 +206,7 @@ class AuthConfig:
 
     @staticmethod
     def _normalized_path(path: str) -> str:
+        """把 `/api/v1/*` 归一成 `/api/*`，使 PAT scope 判定不受版本前缀影响。"""
         text = str(path or "")
         if text.startswith("/api/v1/"):
             return "/api/" + text[len("/api/v1/") :]
@@ -216,6 +250,11 @@ class AuthConfig:
         return None
 
     def authorize_pat(self, request: Request, user: AuthUser) -> None:
+        """强制 PAT 的最小 scope；普通会话与静态 token 直接放行。
+
+        PAT 只能访问 read/run/audit 三类最小路径；管理端、令牌/Webhook
+        管理与其它写路径一律 403，不能靠隐藏 UI 绕过。
+        """
         if not user.auth_via_pat:
             return
         required = self.required_pat_scope(
@@ -225,7 +264,12 @@ class AuthConfig:
             raise _forbidden("个人访问令牌权限不足")
 
     def require_csrf(self, request: Request) -> None:
-        """Cookie 身份的非幂等请求必须带双提交 CSRF token。"""
+        """Cookie 身份的非幂等请求必须带双提交 CSRF token。
+
+        双提交：请求头 token、CSRF Cookie、以及服务端会话记录的三者一致。
+        额外用 `Sec-Fetch-Site`/`Origin` 拦截明显跨站请求，形成多层防线；
+        Bearer 身份天然不受 CSRF 影响，故不校验。
+        """
         if request.method.upper() not in _UNSAFE_METHODS:
             return
         if not getattr(request.state, "auth_via_cookie", False):
@@ -250,6 +294,7 @@ class AuthConfig:
 
 
 def _unauthorized() -> HTTPException:
+    """返回带 Bearer 挑战的 401 认证错误。"""
     return HTTPException(
         status_code=401,
         detail="需要认证",
@@ -258,6 +303,7 @@ def _unauthorized() -> HTTPException:
 
 
 def _forbidden(message: str) -> HTTPException:
+    """返回结构化 403 权限错误。"""
     return HTTPException(
         status_code=403,
         detail={"code": "auth.forbidden", "message": message},
@@ -265,6 +311,11 @@ def _forbidden(message: str) -> HTTPException:
 
 
 def _origin_matches(request: Request, origin: str) -> bool:
+    """判断 Origin 头是否与请求的 Host / 转发 Host 一致。
+
+    只接受 http/https 且有 netloc 的 Origin；比对 Host、X-Forwarded-Host
+    与 URL netloc 三者，任一命中即视为同源（兼容反代场景）。
+    """
     try:
         parsed = urlparse(origin)
     except ValueError:
@@ -280,6 +331,11 @@ def _origin_matches(request: Request, origin: str) -> bool:
 
 
 def _parse_tokens(raw: str, *, source: str) -> dict[str, str]:
+    """解析 `{token: user}` JSON；任何非法条目都抛错（fail-closed）。
+
+    用户名会进入租户/工作区路径，因此限制字符集并拒绝空值与 `.`/`..`，
+    避免路径穿越；token 也禁止为空。
+    """
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:

@@ -38,18 +38,22 @@ class _FakeLLM:
     """只实现 replan 用到的那几个方法。"""
 
     def __init__(self, decision: ReplanDecision | None = None, *, raises: bool = False) -> None:
+        """保存决策与抛错标志，并初始化调用计数与消息记录。"""
         self.decision = decision
         self.raises = raises
         self.calls = 0
         self.seen: list[list] = []
 
     def with_structured_output(self, _schema, **_kwargs):
+        """结构化输出桩：返回自身。"""
         return self
 
     def with_retry(self, **_kwargs):
+        """重试配置桩：返回自身。"""
         return self
 
     def invoke(self, messages, config=None):  # noqa: ARG002
+        """记录调用与消息；按抛错标志返回决策或抛错。"""
         self.calls += 1
         self.seen.append(list(messages))
         if self.raises:
@@ -57,10 +61,12 @@ class _FakeLLM:
         return self.decision
 
     async def ainvoke(self, messages, config=None):  # noqa: ARG002
+        """同步实现的异步入口：转调 invoke。"""
         return self.invoke(messages, config)
 
 
 def _state(**overrides):
+    """构造带已完成前缀与三步步进的最小状态，可覆盖个别字段。"""
     state = {
         "messages": [
             HumanMessage(content="把三个文件里的函数改名"),
@@ -76,6 +82,7 @@ def _state(**overrides):
 
 
 def test_revision_preserves_step_kinds() -> None:
+    """重写剩余步骤时，各步的 kind 与重规划给出的一致，已完成步不动。"""
     node, _ = _node(
         ReplanDecision(
             revise=True,
@@ -128,6 +135,7 @@ def test_replan_goes_through_the_async_llm_api() -> None:
 def _sync(node):  # noqa: ANN001
     """replan 是 async 节点（走 ainvoke 才能取消），单测里同步驱动。"""
     def wrapper(state, config=None):
+        """把异步 replan 节点包成同步调用，供单测直接驱动。"""
         return asyncio.run(node(state, config))
     return wrapper
 
@@ -136,19 +144,24 @@ class _AsyncOnlyLLM:
     """只实现 `ainvoke`：一旦 replan 退回同步调用，这里立刻炸。"""
 
     def __init__(self, decision: ReplanDecision) -> None:
+        """保存决策并清零调用计数。"""
         self.decision = decision
         self.calls = 0
 
     def invoke(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        """同步入口一律报错，确保节点只能走 ainvoke。"""
         raise AssertionError("不该走同步 invoke —— 那样 Ctrl-C 取消不了")
 
     def with_structured_output(self, _schema, **_kwargs):
+        """结构化输出桩：返回自身。"""
         return self
 
     def with_retry(self, **_kwargs):
+        """重试配置桩：返回自身。"""
         return self
 
     async def ainvoke(self, messages, config=None):
+        """累计调用次数并返回预置决策。"""
         self.calls += 1
         return self.decision
 
@@ -192,6 +205,7 @@ def test_no_revision_counts_toward_the_budget() -> None:
 
 
 def test_noop_tweaks_stop_asking_after_the_budget() -> None:
+    """「不用改」的微调也计入额度，用完后再不调用模型。"""
     node, llm = _node(ReplanDecision(revise=False), max_replans=2)
 
     assert node(_state(tweak_count=0), {})["tweak_count"] == 1
@@ -201,6 +215,7 @@ def test_noop_tweaks_stop_asking_after_the_budget() -> None:
 
 
 def test_revision_replaces_only_the_remaining_steps() -> None:
+    """只替换 step_idx 之后的步骤，已完成的前缀保留，避免与 step_idx 错位。"""
     node, _ = _node(ReplanDecision(revise=True, steps=["改调用点并补一个测试"]))
     out = node(_state(), {})
     # 已完成的第 1 步必须原样保留，否则 step_idx 与计划就错位了
@@ -216,6 +231,7 @@ def test_finished_work_clears_the_remaining_steps() -> None:
 
 
 def test_revision_is_capped_by_the_total_step_budget() -> None:
+    """重写后的计划总长度受 max_plan_steps 约束（剩余预算 = 上限 - 已完成）。"""
     node, _ = _node(
         ReplanDecision(revise=True, steps=[f"第 {i} 步" for i in range(10)]),
         max_plan_steps=5,
@@ -226,6 +242,7 @@ def test_revision_is_capped_by_the_total_step_budget() -> None:
 
 
 def test_blank_steps_are_dropped() -> None:
+    """空白步骤被丢弃，不进入计划。"""
     node, _ = _node(ReplanDecision(revise=True, steps=["有用的", "   ", ""]))
     assert node(_state(), {})["plan"] == ["读代码", "有用的"]
 
@@ -242,6 +259,7 @@ def test_step_cap_stops_asking_the_model() -> None:
 
 
 def test_only_the_last_step_of_the_budget_still_replans() -> None:
+    """额度还剩最后一步时仍会问一次模型。"""
     node, llm = _node(ReplanDecision(revise=True, steps=["改了"]), max_replans=2)
     assert node(_state(tweak_count=1), {})["tweak_count"] == 2
     assert llm.calls == 1
@@ -277,6 +295,7 @@ def test_failure_revisions_do_not_consume_the_tweak_budget() -> None:
 
 
 def test_the_two_counters_are_independent() -> None:
+    """失败入口只推进 replan_count，不碰 tweak_count。"""
     node, _ = _node(ReplanDecision(revise=True, steps=["改了"]))
     out = node(_failed_state(replan_count=1, tweak_count=1), {})
     assert out["replan_count"] == 2
@@ -291,6 +310,7 @@ def test_structured_failure_keeps_the_old_plan() -> None:
 
 
 def test_no_remaining_steps_skips_the_model() -> None:
+    """已无剩余步骤时不调用模型（step_idx 越过计划末尾）。"""
     node, llm = _node(ReplanDecision(revise=True, steps=["改了"]))
     assert node(_state(step_idx=3), {}) == {}
     assert llm.calls == 0
@@ -317,6 +337,7 @@ def test_prompt_carries_the_plan_and_the_last_summary() -> None:
 # --------------------------------------------------------------------------
 
 def test_route_after_replan() -> None:
+    """还有剩余步骤回 act；步骤被清空则直接收尾。"""
     assert route_after_replan(_state()) == ACT
     # 剩余步骤被清空 → 当前步不存在了 → 直接收尾
     assert route_after_replan(_state(plan=["读代码"], step_idx=1)) == RESPOND
@@ -342,6 +363,7 @@ FAILED = {
 
 
 def _failed_state(**overrides):
+    """在基础状态上注入失败校验结果与已耗尽的修复轮次。"""
     state = _state(**overrides)
     state["verification"] = dict(FAILED)
     state["retry"] = 3  # 修复预算已用尽
@@ -349,6 +371,7 @@ def _failed_state(**overrides):
 
 
 def test_failure_entry_offers_a_new_approach() -> None:
+    """失败入口采纳模型给出的「换做法」，替换剩余步骤并推进 replan_count。"""
     node, llm = _node(ReplanDecision(revise=True, steps=["换用整数分做计算", "跑测试"]))
     out = node(_failed_state(), {})
     assert out["plan"] == ["读代码", "换用整数分做计算", "跑测试"]
@@ -376,6 +399,7 @@ def test_failure_entry_without_an_idea_drops_the_rest() -> None:
 
 
 def test_failure_entry_at_the_cap_gives_up_without_asking() -> None:
+    """失败入口额度耗尽时直接砍掉剩余步骤，不再问模型。"""
     node, llm = _node(ReplanDecision(revise=True, steps=["再试"]), max_replans=2)
     out = node(_failed_state(replan_count=2), {})
     assert out["plan"] == ["读代码"]
@@ -392,12 +416,14 @@ def test_failure_entry_returning_nothing_is_not_allowed_at_the_cap() -> None:
 
 
 def test_failure_entry_survives_a_model_error_by_giving_up() -> None:
+    """失败入口遇模型异常时放弃剩余步骤，图不中断。"""
     node, _ = _node(raises=True)
     out = node(_failed_state(), {})
     assert out["plan"] == ["读代码"]
 
 
 def test_failure_entry_prompt_carries_the_failure_detail() -> None:
+    """失败入口的提示词带上失败位置、摘要与已尝试修复次数。"""
     node, llm = _node(ReplanDecision(revise=False))
     node(_failed_state(), {})
     body = llm.seen[0][-1].content
@@ -418,6 +444,7 @@ def test_cleared_plan_skips_act_and_finishes() -> None:
     """把剩余步骤清空后必须**不进 act** —— 否则 act 会去做一个不存在的步骤。"""
 
     async def scenario() -> None:
+        """构建真实小图验证清空计划后直接收尾、不进入 act。"""
         node, _ = _node(ReplanDecision(revise=True, steps=[]))
         reached: list[str] = []
 
@@ -447,7 +474,9 @@ def test_cleared_plan_skips_act_and_finishes() -> None:
 
 
 def test_revised_plan_continues_to_act() -> None:
+    """重写出新步骤后，路由把控制流交回 act 继续执行。"""
     async def scenario() -> None:
+        """构建真实小图验证重写计划后路由回 act 继续执行。"""
         node, _ = _node(ReplanDecision(revise=True, steps=["新的第 2 步", "新的第 3 步"]))
         reached: list[str] = []
 
@@ -481,6 +510,7 @@ def test_revised_plan_continues_to_act() -> None:
 # 「不用改」，路由于是把控制流送回 act 重试一个已经确定不合格的步骤，空转到额度耗尽。
 
 def test_blocking_failure_recognizes_both_quality_gates() -> None:
+    """verify 失败与 review blocked 都算阻断；仅 warned 或没有结论不算。"""
     assert blocking_failure(_state(verification={"status": "failed"}))[0] == "verify"
     assert blocking_failure(_state(review={"status": "blocked"}))[0] == "review"
     assert blocking_failure(_state()) is None

@@ -23,6 +23,7 @@ from ubismart.host_broker.transport import memory_transport_pair
 
 
 def _workspace() -> dict[str, str]:
+    """最小工作区帧字段：A2L 只需 workspace_id/kind/root_handle 即可路由。"""
     return {"workspace_id": "ws-1", "kind": "host", "root_handle": "h-1"}
 
 
@@ -35,9 +36,11 @@ def test_forged_response_cannot_hijack_an_in_flight_request() -> None:
     """
 
     async def scenario() -> None:
+        """驱动伪造响应注入场景。"""
         client_t, server_t = memory_transport_pair()
 
         async def handler(frame):
+            """把请求原样应答并带上 op_id。"""
             return make_response(frame, data={"served": frame.op_id})
 
         server = HostBrokerServer(server_t, broker_id="b-1", handler=handler)
@@ -75,6 +78,7 @@ def test_forged_response_cannot_hijack_an_in_flight_request() -> None:
 
 
 async def _error_of(task: asyncio.Task) -> BaseException | None:
+    """等待任务结束并返回其抛出的异常（若成功则返回 None），便于断言失败类型。"""
     try:
         await task
     except Exception as exc:  # noqa: BLE001 - 这里就是要拿异常本身
@@ -90,11 +94,13 @@ def test_client_fails_closed_when_link_drops() -> None:
     """
 
     async def scenario() -> None:
+        """驱动链路断开场景。"""
         client_t, server_t = memory_transport_pair()
         stalled = asyncio.Event()
 
         async def handler(frame):
             # 模拟"命令正在执行、还没返回"——此时服务端断开。
+            """挂起直到链路断开，模拟执行中失联。"""
             await stalled.wait()
             return make_response(frame, data={})
 
@@ -139,6 +145,7 @@ def test_handshake_is_required_before_any_request() -> None:
     """没握手就发请求：本地直接拒，不发往服务端。"""
 
     async def scenario() -> None:
+        """验证未握手请求在本地被拒。"""
         client_t, _server_t = memory_transport_pair()
         client = HostBrokerClient(client_t, client_id="c-1", a2l_id="b-1")
         try:

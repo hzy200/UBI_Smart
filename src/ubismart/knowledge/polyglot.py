@@ -65,6 +65,7 @@ _JVM_SYMBOL = re.compile(
 
 
 def language_of(path: str) -> str:
+    """按后缀归入语言组；未知后缀返回 `"other"`。"""
     lowered = str(path).lower()
     for name, suffixes in LANGUAGE_GROUPS.items():
         if lowered.endswith(suffixes):
@@ -73,6 +74,7 @@ def language_of(path: str) -> str:
 
 
 def _quota(total_budget: int, counts: dict[str, int]) -> dict[str, int]:
+    """按各语言文件数比例分配配额；每组至少 1，最后一组吃掉余量。"""
     total = sum(counts.values())
     if total <= 0:
         return {}
@@ -93,6 +95,12 @@ def _quota(total_budget: int, counts: dict[str, int]) -> dict[str, int]:
 def collect_arch_sources(
     sandbox: WslSandbox, root: str, settings: Any
 ) -> tuple[dict[str, str], dict[str, Any]]:
+    """抽样收集架构源码，返回 `(path→源码, 统计)`。
+
+    先按语言组计数再按比例分配 `arch_max_files`；总文件数超过实际抽样时
+    统计里的 `truncated=True`，调用方必须知道影响分析可能不完整。读取受
+    单文件/总字节上限约束，沙箱错误降级为空结果而非抛出。
+    """
     fs = SandboxFs(sandbox, root)
     max_files = max(
         1, int(getattr(settings, "arch_max_files", 2_000) or 2_000)
@@ -175,6 +183,7 @@ def collect_arch_sources(
 
 
 def _symbol_pattern(path: str) -> re.Pattern[str] | None:
+    """按语言选择符号定义正则；Python/未知语言返回 None。"""
     lowered = str(path).lower()
     if lowered.endswith((".ts", ".tsx", ".js", ".jsx")):
         return _JS_SYMBOL

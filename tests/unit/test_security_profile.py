@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
+
 from ubismart.config import Settings, apply_security_profile
 from ubismart.memory.longterm import resolve_memory_root
 from ubismart.sandbox.policy import CommandLevel, classify
@@ -14,11 +16,15 @@ from ubismart.security.read_policy import (
 
 
 class _HomeSandbox:
+    """只需提供固定 home 路径的沙箱桩，用于记忆根解析。"""
+
     def home(self) -> str:
+        """返回固定 home 路径。"""
         return "/home/tester"
 
 
 def test_untrusted_profile_forces_hard_controls() -> None:
+    """untrusted profile 会强制覆盖用户配置的沙箱/网络/审批/信任项。"""
     raw = Settings(
         _env_file=None,
         security_profile="untrusted",
@@ -42,6 +48,7 @@ def test_untrusted_profile_forces_hard_controls() -> None:
 
 
 def test_production_profile_is_read_only_and_offline() -> None:
+    """production profile 强制离线、deny 审批，并清空 allow_rules。"""
     raw = Settings(
         _env_file=None,
         security_profile="production",
@@ -64,6 +71,7 @@ def test_production_profile_is_read_only_and_offline() -> None:
 
 
 def test_production_profile_forces_runtime_read_only(tmp_path) -> None:
+    """即使构造时显式允许写入，production 下运行时仍被强制只读。"""
     from ubismart.audit import AuditLogger
     from ubismart.runtime import AgentRuntime
 
@@ -87,6 +95,7 @@ def test_production_profile_forces_runtime_read_only(tmp_path) -> None:
 
 
 def test_local_profile_is_unchanged() -> None:
+    """local profile 是默认值：返回同一对象，不做任何覆盖。"""
     raw = Settings(
         _env_file=None,
         security_profile="local",
@@ -99,6 +108,7 @@ def test_local_profile_is_unchanged() -> None:
 
 
 def test_protected_read_paths_and_templates() -> None:
+    """常见凭据文件禁止读取，模板文件放行。"""
     assert protected_read_reason(".env")
     assert protected_read_reason("config/.env")
     assert protected_read_reason(".ssh/id_rsa")
@@ -118,6 +128,7 @@ def test_protected_read_paths_and_templates() -> None:
 
 
 def test_shell_reads_of_secret_files_are_escalated() -> None:
+    """shell 读敏感文件（含 glob 与配置追加的规则）被提升到 MUTATE 及以上。"""
     assert classify("cat .env").level >= CommandLevel.MUTATE
     assert classify("head -n 5 config/.env.local").level >= CommandLevel.MUTATE
     assert classify("cat .env.example").level == CommandLevel.READ
@@ -137,6 +148,7 @@ def test_shell_reads_of_secret_files_are_escalated() -> None:
 
 
 def test_environment_dump_and_secret_searches_require_confirmation() -> None:
+    """环境变量转储与疑似命中密钥的检索按 L3 处理，需用户确认。"""
     assert classify("printenv").level is CommandLevel.DANGER
     assert classify("env").level is CommandLevel.DANGER
     # 疑似命中秘密文件的检索按 L3：`approve` 模式会自动放行 L2，自动放行等于
@@ -148,6 +160,7 @@ def test_environment_dump_and_secret_searches_require_confirmation() -> None:
 
 
 def test_memory_root_moves_outside_untrusted_workspace() -> None:
+    """不可信仓库的记忆根迁到 home 下的哈希目录，避免被仓库内容污染。"""
     trusted = Settings(_env_file=None, trust_repo_memory=True)
     untrusted = Settings(_env_file=None, trust_repo_memory=False, memory_root="")
     explicit = Settings(
@@ -168,3 +181,24 @@ def test_memory_root_moves_outside_untrusted_workspace() -> None:
         == f"/home/tester/.agent-memory/{other}"
     )
     assert resolve_memory_root(explicit, _HomeSandbox(), "/repo") == "/var/lib/memory"
+
+
+def test_unknown_security_profile_fails_closed() -> None:
+    """拼错/未知的 profile 名不能静默当 local，必须报错。"""
+    raw = Settings(_env_file=None, security_profile="prod")
+    with pytest.raises(ValueError, match="未知的 AGENT_SECURITY_PROFILE"):
+        apply_security_profile(raw)
+
+
+def test_nonlocal_profile_result_is_explicitly_enforced() -> None:
+    """所有非 local profile 都显式落成 bwrap 沙箱 + 断网。"""
+    for profile in ("untrusted", "production", "ops"):
+        raw = Settings(
+            _env_file=None,
+            security_profile=profile,
+            shell_sandbox="off",
+            shell_network=True,
+        )
+        settings = apply_security_profile(raw)
+        assert settings.shell_sandbox == "bwrap"
+        assert settings.shell_network is False

@@ -29,6 +29,14 @@ from ubismart.session.steering import SteeringController
 
 
 class SubOrchestratorRunner:
+    """在父编排器内运行动态的只读子编排器（`MAX_DEPTH=1`）。
+
+    注意区分并发实体：这里递归的是**编排子图**，不是“委派子智能体”，
+    也不是同消息并发只读工具。它以父切片为预算上限强制只读
+    （`allow_write=False`）、`suppress_events=True`，因此不推前端卡片、
+    审批仍只在 Root；子结果以 `SubResult` 回填父预算，不写父状态。
+    """
+
     def __init__(
         self,
         *,
@@ -41,6 +49,7 @@ class SubOrchestratorRunner:
         governor: ConcurrencyGovernor | None = None,
         graph_factory: Callable[..., Any],
     ) -> None:
+        """`graph_factory` 用于递归构造同构子图（即 `build_orchestrator_subgraph`）。"""
         self.llm = llm
         self.planning_llm = planning_llm or llm
         self.settings = settings
@@ -62,6 +71,13 @@ class SubOrchestratorRunner:
         plan_version: int,
         depth: int,
     ) -> SubResult:
+        """运行一个子编排器并返回结构化 `SubResult`。
+
+        流程：校验子契约 → 构造 `SubTask` 切片 → 以 `parallel_readonly`
+        工作流编译并 `ainvoke` 同构子图 → 汇总 worker 结果为
+        success/partial/failed → 生成 `SubSignal` 与 `actual_cost` 回填父
+        预算。任何子图/契约异常都局部化为失败 `SubResult`，不上抛打断父。
+        """
         sub_id = f"sub:{task.get('id', 'task')}"
         raw_contract = task.get("sub_contract") or {}
         try:

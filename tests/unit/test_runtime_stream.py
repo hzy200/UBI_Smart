@@ -20,6 +20,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command, Interrupt
 
+from ubismart.agents.policy import RepoProfile
 from ubismart.audit import AuditError, AuditLogger, read_records
 from ubismart.config import Settings
 from ubismart.events import (
@@ -42,6 +43,7 @@ from ubismart.events import (
     WorkflowSelected,
 )
 from ubismart.runtime import AgentRuntime
+from ubismart.scenarios import resolve_scenario
 from ubismart.tools.artifacts import CallArtifact, FileArtifact, ShellArtifact
 
 THREAD = "t-1"
@@ -55,13 +57,16 @@ class _NullMemory:
     """
 
     def load(self) -> list[str]:
+        """返回空记忆列表，屏蔽对 WSL 记忆文件的读取。"""
         return []
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """返回空检索结果，屏蔽记忆检索。"""
         return []
 
 
 def _no_wsl(runtime: AgentRuntime) -> AgentRuntime:
+    """把 runtime 的记忆替换为空实现，避免无 WSL 环境读文件。"""
     runtime._memory = _NullMemory()  # type: ignore[assignment]
     return runtime
 
@@ -70,12 +75,14 @@ class FakeGraph:
     """按脚本回放 LangGraph 的流；可选在某个位置抛异常。"""
 
     def __init__(self, script: list[tuple[str, Any]], *, error: Exception | None = None):
+        """保存脚本、可选注入异常与调用记录。"""
         self.script = script
         self.error = error
         self.payloads: list[Any] = []
         self.configs: list[dict] = []
 
     async def astream(self, payload, config=None, stream_mode=None, subgraphs=None):  # noqa: ANN001
+        """按脚本回放流；遇到注入的异常对象时抛出。"""
         self.payloads.append(payload)
         self.configs.append(config or {})
         for chunk in self.script:
@@ -86,19 +93,23 @@ class FakeGraph:
 
 
 def _token(text: str, node: str) -> tuple[str, tuple]:
+    """构造 messages 模式下的 (AIMessageChunk, 元数据) 二元组。"""
     return ("messages", (AIMessageChunk(content=text), {"langgraph_node": node}))
 
 
 def _updates(**kwargs) -> tuple[str, dict]:
+    """构造 updates 模式的流片段。"""
     return ("updates", kwargs)
 
 
 def _tool_call(name: str, args: dict, call_id: str) -> AIMessage:
+    """构造带单个工具调用的 AIMessage。"""
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 
 def _shell_result(call_id: str, *, ok: bool = True, rejected: bool = False,
                   decision: str = "auto") -> ToolMessage:
+    """构造带 ShellArtifact 的工具结果 ToolMessage。"""
     artifact = ShellArtifact(
         command="ls", ok=ok, rejected=rejected, decision=decision,
         exit_code=0 if ok else 1, duration_ms=12, level=0, level_label="L0 只读",
@@ -110,6 +121,7 @@ def _shell_result(call_id: str, *, ok: bool = True, rejected: bool = False,
 
 
 def _runtime(tmp_path, script: list, *, error: Exception | None = None, **overrides):
+    """构造注入假图与空记忆的 runtime，绕开建图。"""
     settings = Settings(_env_file=None, audit_dir=str(tmp_path), **overrides)
     runtime = AgentRuntime(
         settings, workspace="/mnt/d/proj", audit=AuditLogger(tmp_path)
@@ -120,25 +132,30 @@ def _runtime(tmp_path, script: list, *, error: Exception | None = None, **overri
 
 
 async def _collect(runtime: AgentRuntime, prompt: str = "干活") -> list[Event]:
+    """收集一次全新 run 产出的全部事件。"""
     return [event async for event in runtime.run(prompt, thread_id=THREAD)]
 
 
 async def _collect_resume(runtime: AgentRuntime, decisions: dict[str, bool]) -> list[Event]:
+    """收集一次 resume 产出的全部事件。"""
     return [event async for event in runtime.resume(THREAD, decisions)]
 
 
 def _run(coro) -> Any:
+    """用 asyncio.run 同步执行协程并返回结果。"""
     return asyncio.run(coro)
 
 
 def _kinds(events: list[Event]) -> list[str]:
     # 卡片是通知面的叠加层，不改变原有领域事件的顺序；序列断言忽略它。
+    """提取事件类型序列，忽略通知卡片。"""
     return [e.type for e in events if e.type != "card"]
 
 
 # ---------------- 完整一轮 ----------------
 
 def test_full_run_event_sequence(tmp_path) -> None:
+    """完整一轮（规划→act→工具→验证→收尾）产出的事件顺序与配对。"""
     script = [
         _updates(planner={"plan": ["看目录", "改文件"]}),
         ("messages", (AIMessageChunk(content="先看看"), {"langgraph_node": "act"})),
@@ -177,6 +194,7 @@ def test_full_run_event_sequence(tmp_path) -> None:
 
 
 def test_run_finished_carries_the_final_answer(tmp_path) -> None:
+    """RunFinished 带上 respond 产出的完整答复与 thread_id。"""
     script = [
         ("messages", (AIMessageChunk(content="答案"), {"langgraph_node": "respond"})),
         _updates(respond={"messages": [AIMessage(content="完整答案")]}),
@@ -202,6 +220,7 @@ def test_answer_falls_back_to_streamed_tokens(tmp_path) -> None:
 
 
 def test_planner_emits_plan_then_first_step(tmp_path) -> None:
+    """planner 更新同时发出计划与第一步 StepStarted。"""
     runtime, _ = _runtime(
         tmp_path,
         [
@@ -223,6 +242,7 @@ def test_planner_emits_plan_then_first_step(tmp_path) -> None:
 
 
 def test_advance_emits_step_with_plan_text(tmp_path) -> None:
+    """advance 推进时用计划文案构造下一步 StepStarted。"""
     script = [_updates(planner={"plan": ["甲", "乙"]}), _updates(advance={"step_idx": 1})]
     runtime, _ = _runtime(tmp_path, script)
     events = _run(_collect(runtime))
@@ -245,6 +265,7 @@ def test_only_act_and_respond_tokens_are_forwarded(tmp_path) -> None:
 
 
 def test_empty_token_chunks_are_skipped(tmp_path) -> None:
+    """空 token 分片不转发，避免前端收到空帧。"""
     script = [
         ("messages", (AIMessageChunk(content=""), {"langgraph_node": "act"})),
         ("messages", (AIMessageChunk(content="有内容"), {"langgraph_node": "act"})),
@@ -257,6 +278,7 @@ def test_empty_token_chunks_are_skipped(tmp_path) -> None:
 # ---------------- 工具调用 ----------------
 
 def test_tool_call_started_is_annotated_with_level(tmp_path) -> None:
+    """工具开始事件按命令分级标注 level 与 summary。"""
     script = [_updates(act={"messages": [
         _tool_call("shell_exec", {"command": "git commit -m x"}, "c1")
     ]})]
@@ -286,6 +308,7 @@ def test_tool_pairing_uses_call_id_not_order(tmp_path) -> None:
 
 
 def test_denied_tool_call_is_marked(tmp_path) -> None:
+    """被拒绝的工具调用在完成事件里标记 rejected 与 decision。"""
     script = [
         _updates(act={"messages": [_tool_call("shell_exec", {"command": "rm -rf /"}, "c1")]}),
         _updates(tools={"messages": [_shell_result("c1", ok=False, rejected=True,
@@ -341,7 +364,9 @@ def test_run_started_opens_the_stream_but_resume_does_not(tmp_path) -> None:
 
 
 def test_file_change_is_emitted_only_for_mutations(tmp_path) -> None:
+    """只有变更类文件操作发 FileChanged，只读操作不发。"""
     def _file_msg(action: str) -> ToolMessage:
+        """构造指定 action 的文件操作结果消息。"""
         artifact = FileArtifact(path="a.py", action=action, ok=True, added=1, removed=1,
                                 diff="--- a\n+++ b\n", snapshot_id="s1")
         return ToolMessage(content="x", tool_call_id="c1", name="file_edit",
@@ -363,6 +388,7 @@ def test_file_change_is_emitted_only_for_mutations(tmp_path) -> None:
 
 
 def test_step_finished_flags_budget_exhaustion(tmp_path) -> None:
+    """act 更新中的 budget_exhausted 透传到 StepFinished。"""
     script = [_updates(act={"messages": [AIMessage(content="停下了")],
                             "budget_exhausted": True})]
     runtime, _ = _runtime(tmp_path, script)
@@ -376,6 +402,7 @@ def test_step_finished_flags_budget_exhaustion(tmp_path) -> None:
 # ---------------- 验证与修复 ----------------
 
 def test_verification_failure_is_forwarded_with_issues(tmp_path) -> None:
+    """验证失败事件带上合并后的 issues 文案。"""
     script = [_updates(verify={"verification": {
         "status": "failed", "command": "pytest -q", "summary": "1 failed",
         "issues": [{"location": "a.py:3", "message": "boom"}],
@@ -397,6 +424,7 @@ def test_empty_verification_update_is_ignored(tmp_path) -> None:
 
 
 def test_repair_event_carries_the_failure_context(tmp_path) -> None:
+    """repair 事件携带上一次验证的摘要与问题清单。"""
     script = [
         _updates(verify={"verification": {
             "status": "failed", "summary": "1 failed",
@@ -416,11 +444,14 @@ def test_repair_event_carries_the_failure_context(tmp_path) -> None:
 # ---------------- 挂起与恢复 ----------------
 
 class _Interrupt:
+    """极简中断替身，只保留 value 供事件翻译读取 requests。"""
     def __init__(self, value: dict) -> None:
+        """保存中断的 value 供事件翻译读取。"""
         self.value = value
 
 
 def test_interrupt_emits_approval_and_stops_without_run_finished(tmp_path) -> None:
+    """触发审批挂起时只发 approval_requested，不发 run_finished。"""
     request = {"call_id": "c1", "tool": "shell_exec", "command": "pip install x",
                "level": "L2 变更性", "reason": "装依赖"}
     script = [
@@ -443,6 +474,7 @@ def test_interrupt_emits_approval_and_stops_without_run_finished(tmp_path) -> No
 
 
 def test_resume_sends_a_command_payload(tmp_path) -> None:
+    """resume 以 Command 负载恢复，并产出 run_finished。"""
     runtime, graph = _runtime(
         tmp_path, [_updates(respond={"messages": [AIMessage(content="好了")]})]
     )
@@ -455,6 +487,7 @@ def test_resume_sends_a_command_payload(tmp_path) -> None:
 
 
 def test_resume_does_not_emit_run_start_audit(tmp_path) -> None:
+    """resume 不重复写 run_start 审计记录。"""
     runtime, _ = _runtime(tmp_path, [_updates(respond={"messages": [AIMessage(content="x")]})])
     _run(_collect(runtime))
     _run(_collect_resume(runtime, {"c1": True}))
@@ -483,6 +516,7 @@ def test_run_end_audit_records_token_usage(tmp_path) -> None:
 
 
 def test_finish_events_records_grounding_metrics(tmp_path) -> None:
+    """收尾按 grounding_evidence 累计答复数、引用数与未验证比例。"""
     from ubismart.platform import observability
 
     before_answers = observability.snapshot().get(
@@ -530,6 +564,7 @@ def test_run_without_grounding_evidence_is_not_counted(tmp_path) -> None:
 
 
 def test_run_end_has_no_token_fields_when_provider_omits_usage(tmp_path) -> None:
+    """provider 未回报用量时 run_end 的 token 字段为空。"""
     runtime, _ = _runtime(tmp_path, [_updates(respond={"messages": [AIMessage(content="x")]})])
     _run(_collect(runtime))
     end = next(r for r in read_records(runtime.audit_path) if r.kind == "run_end")
@@ -606,6 +641,7 @@ def test_resume_is_capped_per_thread(tmp_path) -> None:
 
 
 def test_fresh_run_resets_resume_counter(tmp_path) -> None:
+    """新 run 把恢复计数清零，之后的 resume 仍可用。"""
     runtime, _ = _runtime(
         tmp_path, [_updates(respond={"messages": [AIMessage(content="x")]})], max_resumes=1
     )
@@ -743,6 +779,7 @@ def test_pending_call_args_survive_a_process_restart(tmp_path) -> None:
     runtime._pending_calls.clear()
 
     async def _prior(_thread_id: str) -> dict:
+        """模拟重启后从 checkpoint 读回的历史状态。"""
         return {"messages": [AIMessage(
             content="",
             tool_calls=[{
@@ -782,6 +819,7 @@ def test_plan_survives_resume_after_process_restart(tmp_path) -> None:
     runtime, _ = _runtime(tmp_path, resume_script)
 
     async def _prior(_thread_id: str) -> dict:
+        """模拟重启后含计划与步号的 checkpoint 状态。"""
         return {
             "messages": [
                 AIMessage(
@@ -824,18 +862,22 @@ def test_plan_survives_resume_after_process_restart(tmp_path) -> None:
 def test_resume_restores_deadline_and_tolerates_old_checkpoints(
     tmp_path, monkeypatch
 ) -> None:
+    """resume 从 checkpoint 恢复并顺延 deadline；旧 checkpoint 无字段时不报错。"""
     runtime, _ = _runtime(tmp_path, [])
 
     async def prior_with_deadline(_thread_id: str) -> dict:
+        """返回含 deadline 与旧时间戳的 checkpoint。"""
         return {
             "run_deadline_at": time.time() + 30,
             "__checkpoint_ts__": time.time() - 1000,
         }
 
     async def prior_without_deadline(_thread_id: str) -> dict:
+        """返回不含 deadline 的旧格式 checkpoint。"""
         return {}
 
     async def drain(progress: dict) -> None:
+        """消费 _prepare_stream_state 的输出以触发状态准备。"""
         async for _ in runtime._prepare_stream_state(
             THREAD, {}, progress, False
         ):
@@ -866,6 +908,7 @@ def test_resume_extends_deadline_by_the_suspension_wait(
     }
 
     async def _prior(_thread_id: str) -> dict:
+        """返回含 deadline 与挂起前时间戳的 checkpoint。"""
         return {
             "run_deadline_at": now_wall + 100,
             "__checkpoint_ts__": now_wall - 1000,
@@ -887,6 +930,7 @@ def test_resume_extends_deadline_by_the_suspension_wait(
 
 
 def test_graph_recursion_error_reports_actionable_message(tmp_path) -> None:
+    """GraphRecursionError 转成含 recursion_limit/checkpoint 提示的 RunFailed。"""
     error = GraphRecursionError("Recursion limit reached")
     runtime, _ = _runtime(tmp_path, [("updates", error)], error=error)
 
@@ -914,6 +958,7 @@ def test_a_second_concurrent_stream_is_rejected(tmp_path) -> None:
 
 
 def test_stream_flag_is_released_after_a_run(tmp_path) -> None:
+    """run 结束后释放流活跃标记。"""
     runtime, _ = _runtime(
         tmp_path,
         [_updates(respond={"messages": [AIMessage(content="完成")]})],
@@ -930,9 +975,11 @@ def test_two_real_resumes_cannot_drive_the_same_graph(tmp_path) -> None:
     release = asyncio.Event()
 
     class _BlockingGraph:
+        """卡在 astream 里的假图，用于验证并发 resume 被拒绝。"""
         async def astream(
             self, payload, config=None, stream_mode=None, subgraphs=None
         ):  # noqa: ANN001
+            """卡在 astream 中，直到外部释放才继续。"""
             started.set()
             await release.wait()
             yield _updates(respond={"messages": [AIMessage(content="完成")]})
@@ -941,6 +988,7 @@ def test_two_real_resumes_cannot_drive_the_same_graph(tmp_path) -> None:
     runtime._graph = _BlockingGraph()
 
     async def scenario() -> None:
+        """并发发起两次 resume，断言第二次被拒绝。"""
         first = asyncio.create_task(_collect(runtime))
         await asyncio.wait_for(started.wait(), 2)
 
@@ -958,12 +1006,15 @@ def test_two_real_resumes_cannot_drive_the_same_graph(tmp_path) -> None:
 # ---------------- 异常 ----------------
 
 class _BoomMemory:
+    """读取即抛异常的记忆替身，用于验证降级路径。"""
     last_unsafe: list[str] = []
 
     def load(self) -> list[str]:
+        """读取即抛错，用于验证降级路径。"""
         raise RuntimeError("记忆文件读不了")
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """检索即抛错，用于验证降级路径。"""
         raise RuntimeError("记忆文件读不了")
 
 
@@ -986,6 +1037,7 @@ def test_thread_state_is_released_when_the_run_finishes(tmp_path) -> None:
 
 
 def test_thread_state_is_released_when_the_run_fails(tmp_path) -> None:
+    """run 失败后同样清理按 thread 累积的状态。"""
     boom = RuntimeError("模型炸了")
     script = [_updates(act={"messages": [AIMessage(content="x")]})]
     script.append(("updates", boom))
@@ -1037,6 +1089,7 @@ def test_memory_read_failure_degrades_to_empty(tmp_path) -> None:
 
 
 def test_graph_failure_becomes_run_failed(tmp_path) -> None:
+    """图执行异常转成携带异常类型与信息的 RunFailed。"""
     boom = RuntimeError("模型炸了")
     script = [_updates(act={"messages": [AIMessage(content="x")]})]
     script.append(("updates", boom))
@@ -1069,6 +1122,7 @@ def test_audit_write_failure_surfaces_as_run_failed(tmp_path) -> None:
 def test_failed_run_cancels_active_tools_before_releasing_the_lock(
     tmp_path, monkeypatch
 ) -> None:
+    """失败收尾先取消活跃工具、再释放工作区锁。"""
     boom = RuntimeError("boom")
     runtime, _ = _runtime(
         tmp_path,
@@ -1094,6 +1148,7 @@ def test_failed_run_cancels_active_tools_before_releasing_the_lock(
 
 
 def test_normal_run_does_not_cancel_active_tools(tmp_path, monkeypatch) -> None:
+    """正常结束不触发工具取消。"""
     runtime, _ = _runtime(
         tmp_path,
         [_updates(respond={"messages": [AIMessage(content="x")]})],
@@ -1115,6 +1170,7 @@ def test_normal_run_does_not_cancel_active_tools(tmp_path, monkeypatch) -> None:
 def test_closing_the_stream_cancels_active_tools(
     tmp_path, monkeypatch
 ) -> None:
+    """消费方提前关闭流时取消仍在运行的工具。"""
     runtime, _ = _runtime(
         tmp_path,
         [_updates(respond={"messages": [AIMessage(content="x")]})],
@@ -1129,6 +1185,7 @@ def test_closing_the_stream_cancels_active_tools(
     )
 
     async def scenario() -> None:
+        """取一个事件后关闭流，触发工具取消。"""
         stream = runtime.run("x", thread_id=THREAD)
         await stream.__anext__()
         await stream.aclose()
@@ -1144,6 +1201,7 @@ def test_regression_capture_failure_does_not_escape(
     runtime, _ = _runtime(tmp_path, [])
 
     def boom(*_args, **_kwargs):
+        """模拟回归采集写盘失败。"""
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(
@@ -1167,6 +1225,7 @@ def test_audit_flush_failure_at_finish_becomes_run_failed(
     )
 
     def boom(*_args, **_kwargs):
+        """模拟审计刷盘失败。"""
         raise AuditError("审计异步写入失败：disk full")
 
     monkeypatch.setattr(runtime.audit, "flush", boom)
@@ -1182,6 +1241,7 @@ def test_audit_flush_failure_at_finish_becomes_run_failed(
 # ---------------- trace 配置 ----------------
 
 def test_run_config_carries_trace_metadata(tmp_path) -> None:
+    """传给图的 config 带 run_name/tags/metadata 与 thread_id。"""
     runtime, graph = _runtime(tmp_path, [])
     _run(_collect(runtime))
 
@@ -1195,6 +1255,7 @@ def test_run_config_carries_trace_metadata(tmp_path) -> None:
 # ---------------- 审计完整性 ----------------
 
 def test_audit_records_the_whole_run(tmp_path) -> None:
+    """整轮审计覆盖 run_start→run_end，并统一补齐 workspace。"""
     script = [
         _updates(planner={"plan": ["一步"]}),
         _updates(act={"messages": [_tool_call("shell_exec", {"command": "ls"}, "c1")]}),
@@ -1224,6 +1285,7 @@ def test_audit_records_the_whole_run(tmp_path) -> None:
 
 
 def test_audit_records_approved_decision(tmp_path) -> None:
+    """审批通过的调用落审计，记 decision/call_id/args。"""
     script = [
         _updates(act={"messages": [_tool_call("shell_exec", {"command": "pip install x"}, "c1")]}),
         _updates(tools={"messages": [_shell_result("c1", decision="approved")]}),
@@ -1238,6 +1300,7 @@ def test_audit_records_approved_decision(tmp_path) -> None:
 
 
 def test_audit_record_for_unknown_tool_has_no_level(tmp_path) -> None:
+    """未登记工具审计的 level 为空。"""
     script = [
         _updates(act={"messages": [_tool_call("nope", {}, "c1")]}),
         _updates(tools={"messages": [
@@ -1254,6 +1317,7 @@ def test_audit_record_for_unknown_tool_has_no_level(tmp_path) -> None:
 
 @pytest.mark.parametrize("prompt", ["短", "很长" * 500])
 def test_prompt_is_recorded_within_limits(tmp_path, prompt: str) -> None:
+    """不同长度 prompt 都被截断到审计可接受范围内。"""
     runtime, _ = _runtime(tmp_path, [])
     _run(_collect(runtime, prompt))
 
@@ -1442,6 +1506,7 @@ def test_subgraph_interrupt_is_not_emitted_twice(tmp_path) -> None:
 
 
 def test_cards_are_emitted_alongside_domain_events(tmp_path) -> None:
+    """通知卡片与领域事件并存，首卡与完成卡都在。"""
     script = [
         _updates(planner={"plan": ["做"]}),
         _updates(respond={"messages": [AIMessage(content="好了")]}),
@@ -1458,9 +1523,11 @@ def test_cards_are_emitted_alongside_domain_events(tmp_path) -> None:
 
 
 def test_rollback_rewinds_after_the_stream_stops(tmp_path, monkeypatch) -> None:
+    """流停止后执行回退，并写终态提示不再承诺 resume。"""
     calls: list[int] = []
 
     async def fake_rewind(thread_id, *, checkpoint_id="", steps=1):
+        """记录回退步数并返回固定的检查点 ID。"""
         calls.append(steps)
         return "ckpt-1"
 
@@ -1492,3 +1559,79 @@ def test_rollback_rewinds_after_the_stream_stops(tmp_path, monkeypatch) -> None:
     # 回退是终态：收尾会清掉暂停标记，不能再承诺 resume。
     assert "本次运行已结束" in rollbacks[-1].detail
     assert "可 resume 继续" not in rollbacks[-1].detail
+
+
+# ---------------- 场景画像（RFC-0013 P0） ----------------
+
+def test_default_scenario_is_general_fallback(tmp_path) -> None:
+    """无匹配时场景回退到 general 并标记来源。"""
+    script = [
+        ("messages", (AIMessageChunk(content="答案"), {"langgraph_node": "respond"})),
+        _updates(respond={"messages": [AIMessage(content="答案")]}),
+    ]
+    runtime, graph = _runtime(tmp_path, script)
+
+    _run(_collect(runtime, "把这个函数改快一点"))
+
+    payload = graph.payloads[0]
+    assert payload["scenario"] == "general"
+    assert payload["scenario_source"] == "fallback"
+
+
+def test_scenario_is_injected_and_audited(tmp_path) -> None:
+    """用户指定场景注入 payload 并写入 run_start 审计。"""
+    script = [
+        ("messages", (AIMessageChunk(content="答案"), {"langgraph_node": "respond"})),
+        _updates(respond={"messages": [AIMessage(content="答案")]}),
+    ]
+    runtime, graph = _runtime(tmp_path, script, scenario_profile="research")
+
+    _run(_collect(runtime, "读一下这篇论文"))
+
+    payload = graph.payloads[0]
+    assert payload["scenario"] == "research"
+    assert payload["scenario_source"] == "user"
+    assert payload["scenario_signals"] == []
+    assert "科研" in payload["scenario_prompt"]
+
+    start = next(
+        record
+        for record in read_records(runtime.audit_path)
+        if record.kind == "run_start"
+    )
+    assert start.scenario == "research"
+    assert start.scenario_source == "user"
+
+
+def test_workflow_override_forces_orchestrated(tmp_path) -> None:
+    """workflow_override 强制 execution_mode 为 orchestrated。"""
+    script = [
+        ("messages", (AIMessageChunk(content="答案"), {"langgraph_node": "respond"})),
+        _updates(respond={"messages": [AIMessage(content="答案")]}),
+    ]
+    runtime, graph = _runtime(tmp_path, script, workflow_override="orchestrated")
+
+    _run(_collect(runtime, "把这个功能做完"))
+
+    assert graph.payloads[0]["execution_mode"] == "orchestrated"
+
+
+def test_explicit_script_scenario_forces_direct(tmp_path) -> None:
+    """script 场景即使文件多也走 direct 执行路径。"""
+    script = [
+        ("messages", (AIMessageChunk(content="答案"), {"langgraph_node": "respond"})),
+        _updates(respond={"messages": [AIMessage(content="答案")]}),
+    ]
+    runtime, _ = _runtime(tmp_path, script)
+    decision = resolve_scenario(
+        "写个脚本，同时处理 a.csv 和 b.csv", requested="script", file_count=100
+    )
+
+    _, execution_mode, _ = runtime._delegation_plan(
+        "写个脚本，同时处理 a.csv 和 b.csv",
+        RepoProfile(file_count=100),
+        decision,
+        plan_only=False,
+    )
+
+    assert execution_mode == "direct"

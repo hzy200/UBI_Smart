@@ -39,6 +39,9 @@ DEFAULT_READ_DENY_GLOBS = (
 
 # 这些 profile 面向生产/只读审计：命令变更一律拒绝，写能力也被强制关闭。
 PRODUCTION_PROFILES = frozenset({"production", "ops"})
+# 只有 `local` 允许沿用“无内核隔离 + 可联网”的默认值；其余 profile 必须
+# 落到 bwrap + 禁网。未知 profile 直接报错，避免拼错后退回不安全的默认。
+KNOWN_SECURITY_PROFILES = frozenset({"local", "untrusted", *PRODUCTION_PROFILES})
 
 
 class _NonEmptyDotEnvSource(PydanticBaseSettingsSource):
@@ -52,18 +55,32 @@ class _NonEmptyDotEnvSource(PydanticBaseSettingsSource):
     """
 
     def __init__(self, inner: PydanticBaseSettingsSource) -> None:
+        """保存被委托的内层 `.env` 源。"""
         super().__init__(inner.settings_cls)
         self._inner = inner
 
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        """pydantic-settings 源协议要求的取值入口；本包装源不使用它。"""
         return None, field_name, False  # 不使用：取值全部委托给 _inner
 
     def __call__(self) -> dict[str, Any]:
+        """调用内层源并过滤掉空字符串与 None。"""
         data = self._inner()
         return {k: v for k, v in data.items() if v not in ("", None)}
 
 
 class Settings(BaseSettings):
+    """全局运行时配置。
+
+    取值优先级：**构造函数参数 > `.env` > 环境变量 > 默认值**（理由见模块
+    docstring）。字段名是 snake_case，对外环境变量经 `alias` 映射；大多数
+    `AGENT_` 前缀字段是 Agent 自有配置。
+
+    安全相关字段不要只看这里的默认值：`apply_security_profile` 会在
+    `untrusted` / `production` / `ops` profile 下强制覆盖沙箱、网络、审批
+    与仓库信任开关，运行时以覆盖后的最终形态为准。
+    """
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -81,6 +98,7 @@ class Settings(BaseSettings):
         dotenv_settings: Any,
         file_secret_settings: Any,
     ) -> tuple[Any, ...]:
+        """定制 pydantic-settings 的取值源顺序，落地本项目的优先级。"""
         # 构造函数参数仍然最高优先 —— 测试与嵌入式用法依赖这一点
         return (
             init_settings,
@@ -90,12 +108,58 @@ class Settings(BaseSettings):
         )
 
     # ---------- DeepSeek ----------
+    # 上游 DeepSeek Key；默认空 = 该 provider 不可用。密钥只进内存/密钥环，
+    # 不写审计也不回灌前端。优先从 `.env` 读取（见模块 docstring 的优先级）。
     deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY")
+    # OpenAI 兼容的 API 根，默认官方端点；指向自建网关时保持 https。
     deepseek_base_url: str = Field(default="https://api.deepseek.com", alias="DEEPSEEK_BASE_URL")
+    # 主模型名，默认 deepseek-chat；orchestrator 各角色可再覆盖（见下方 *_model）。
     deepseek_model: str = Field(default="deepseek-chat", alias="DEEPSEEK_MODEL")
     # 问答收尾专用模型；空串 = 沿用主模型。解释/对比/原理类问答可用更强的
     # 模型换取深度，代价是额外一次调用与更高延迟。
     answer_model: str = Field(default="", alias="AGENT_ANSWER_MODEL")
+    # ---- 最终答复的可选语义核对（RFC-0013 P3 / ADR-0047）----
+    # 默认关闭：只在最终答复上多一次结构化调用，异常退化为“没有核对结果”。
+    answer_judge_enabled: bool = Field(
+        default=False, alias="AGENT_ANSWER_JUDGE_ENABLED"
+    )
+    answer_judge_max_evidence_chars: int = Field(
+        default=6_000, alias="AGENT_ANSWER_JUDGE_MAX_EVIDENCE_CHARS"
+    )
+    # 核对分数下限；0 = 只看 unsupported/contradicted 列表。用
+    # `scripts/calibrate_answer_judge.py` 在标注集上校准后写入。
+    answer_judge_min_score: int = Field(
+        default=0, alias="AGENT_ANSWER_JUDGE_MIN_SCORE"
+    )
+    # 核对专用模型；空串 = 沿用答复模型。建议指向非 thinking 或更便宜的模型：
+    # 核对是“对照证据”，不需要长推理，用 reasoning 模型只会增加延迟与成本。
+    answer_judge_model: str = Field(
+        default="", alias="AGENT_ANSWER_JUDGE_MODEL"
+    )
+    # 主图 planner 专用模型；空串 = 沿用主模型。规划只需要结构化 JSON，
+    # 简单任务可指向非 thinking 模型，避免每个小请求都长思考。
+    planner_model: str = Field(default="", alias="AGENT_PLANNER_MODEL")
+    # 单步问答（plan 只有一步且不要求改动）专用模型；空串 = 沿用主模型。
+    # 用来把“解释/概念/改写”这类请求挡在 thinking 模型之外。
+    qa_model: str = Field(default="", alias="AGENT_QA_MODEL")
+    # 严格证据模式：发现无证据引用时**重写一次**答复；仍不做无限重试。
+    answer_strict_grounding: bool = Field(
+        default=False, alias="AGENT_ANSWER_STRICT_GROUNDING"
+    )
+    # 可选推理参数：provider 支持时才透传。空串/0 = 不发送，保持默认行为。
+    # `reasoning_effort` 通常接受 low/medium/high；`reasoning_max_tokens`
+    # 会放进 extra_body.max_reasoning_tokens（具体键名因 provider 而异）。
+    reasoning_effort: str = Field(
+        default="", alias="AGENT_REASONING_EFFORT"
+    )
+    reasoning_max_tokens: int = Field(
+        default=0, alias="AGENT_REASONING_MAX_TOKENS"
+    )
+    # 额外请求体 JSON（对象），与上面的推理参数合并进 extra_body。
+    # 用于 provider 特有的推理开关，例如 {"thinking": {"type": "enabled"}}。
+    llm_extra_body: str = Field(
+        default="", alias="AGENT_LLM_EXTRA_BODY_JSON"
+    )
     # 可选多 provider JSON；空 = 只用 DEEPSEEK_* 单 provider。
     # [{"name":"deepseek","base_url":"...","api_key":"...","model":"...",
     #   "priority":0}, {"name":"backup","api_key_env":"BACKUP_API_KEY",...}]
@@ -145,11 +209,17 @@ class Settings(BaseSettings):
     )
 
     # ---------- LangSmith ----------
+    # 追踪导出默认关闭：开启会把提示词/工具参数发往外部 SaaS，仅在确认
+    # 可外发敏感内容后启用。
     langsmith_tracing: bool = Field(default=False, alias="LANGSMITH_TRACING")
+    # 追踪 Key；不落审计、不回灌前端。
     langsmith_api_key: str = Field(default="", alias="LANGSMITH_API_KEY")
+    # 追踪项目名，默认 coding-agent（见 `apply_tracing_env` 回写）。
     langsmith_project: str = Field(default="coding-agent", alias="LANGSMITH_PROJECT")
 
     # ---------- WSL2 沙箱 ----------
+    # 专用 WSL2 发行版名（默认 Ubuntu）；应非 root 且 appendWindowsPath=false，
+    # 这是 T2/T3 威胁模型下默认隔离面的前提（见 ARCHITECTURE §14）。
     wsl_distro: str = Field(default="Ubuntu", alias="AGENT_WSL_DISTRO")
     # 留空表示自动使用沙箱内 $HOME/agent-ws，避免与真实用户名不匹配
     wsl_workspace: str = Field(default="", alias="AGENT_WSL_WORKSPACE")
@@ -254,16 +324,25 @@ class Settings(BaseSettings):
     workspace_kind_default: str = Field(
         default="sandbox", alias="AGENT_WORKSPACE_KIND_DEFAULT"
     )
+    # 客户端 grant 机制（路径前缀 × 动词，带 TTL、可撤销）；默认关闭，
+    # 关闭时 host 写路径不可用。服务端只持有 grant_id，不持有 scope。
     grants_enabled: bool = Field(
         default=False, alias="AGENT_GRANTS_ENABLED"
     )
+    # ZX 绝对禁止根（系统目录/其他用户/凭据/浏览器 profile）；Deny 优先于
+    # 任何 grant，仍需 OS ACL 兜底。
     host_deny_roots: str = Field(default="", alias="AGENT_HOST_DENY_ROOTS")
+    # host 工作区根策略，默认 local_ntfs_only：拒绝 OneDrive/云占位、网络/
+    # 映射盘、UNC、reparse 与设备路径，只允许本地固定 NTFS。
     host_root_policy: str = Field(
         default="local_ntfs_only", alias="AGENT_HOST_ROOT_POLICY"
     )
+    # 敏感根（Documents/Desktop/OneDrive/.ssh 等）；需逐次本地确认，
+    # 不允许长 TTL 宽 scope。
     host_sensitive_roots: str = Field(
         default="", alias="AGENT_HOST_SENSITIVE_ROOTS"
     )
+    # 允许探测工具链的根；模型只看到 ToolchainRef 摘要，不暴露绝对路径。
     host_toolchain_roots: str = Field(
         default="", alias="AGENT_HOST_TOOLCHAIN_ROOTS"
     )
@@ -293,12 +372,25 @@ class Settings(BaseSettings):
     # 仅 bwrap 模式生效：false 时加 --unshare-net，命令完全无网络。
     # off 模式没有内核级隔离，词法策略无法禁止 curl/wget 出网。
     shell_network: bool = Field(default=True, alias="AGENT_SHELL_NETWORK")
+    # ---- 显式网络实验档（RFC-0013 P3 / ADR-0046）----
+    # default = 原策略；lab = 仅把少数实验命令在显式 CIDR 内降到 L2。
+    # lab 必须同时配置 AGENT_NET_ALLOW_CIDRS，否则启动时报错。
+    net_profile: str = Field(default="default", alias="AGENT_NET_PROFILE")
+    net_allow_cidrs: str = Field(default="", alias="AGENT_NET_ALLOW_CIDRS")
+    net_allow_ports: str = Field(
+        default="53,80,443", alias="AGENT_NET_ALLOW_PORTS"
+    )
+    # 抓包默认关闭；开启后仍只允许 stdout，禁止 -w/-r。
+    net_allow_capture: bool = Field(
+        default=False, alias="AGENT_NET_ALLOW_CAPTURE"
+    )
     # 常驻 WSL bash 会话池。默认开启：实测读/检索从 ~170ms 降到 ~20ms。
     # 会话异常时会自动退回逐命令 wsl.exe，因此可安全地作为默认值。
     persistent_shell: bool = Field(default=True, alias="AGENT_PERSISTENT_SHELL")
     persistent_shell_pool: int = Field(
         default=4, alias="AGENT_PERSISTENT_SHELL_POOL"
     )
+    # 单条 shell 命令的默认超时（秒）；自动验证用独立的 verify_timeout。
     shell_timeout: int = Field(default=60, alias="AGENT_SHELL_TIMEOUT")
     # WSL 健康检查与熔断。连续失败达到阈值后，短时间内直接 fail fast，
     # 避免每个工具调用都去拉起一个注定失败的 wsl.exe；冷却后放一个探测请求。
@@ -339,6 +431,8 @@ class Settings(BaseSettings):
     shell_memory_mb: int = Field(default=0, alias="AGENT_SHELL_MEMORY_MB")
     shell_max_file_mb: int = Field(default=512, alias="AGENT_SHELL_MAX_FILE_MB")
     shell_max_processes: int = Field(default=1024, alias="AGENT_SHELL_MAX_PROCESSES")
+    # 回灌给模型的工具输出文本上限（字符）；捕获阶段的字节上限另见
+    # max_capture_bytes，二者作用在不同阶段。
     max_output_chars: int = Field(default=20_000, alias="AGENT_MAX_OUTPUT_CHARS")
     # 宿主从沙箱捕获单条命令输出的字节上限（stdout/stderr 各自）。
     # `max_output_chars` 只控制回灌给模型的文本；捕获阶段若不设上限，
@@ -346,6 +440,7 @@ class Settings(BaseSettings):
     max_capture_bytes: int = Field(
         default=1_000_000, alias="AGENT_MAX_CAPTURE_BYTES"
     )
+    # 单次文件读取上限（字节）；必须在读取前生效，避免先把超大文件整份拉进内存。
     max_file_read_bytes: int = Field(default=2_000_000, alias="AGENT_MAX_FILE_READ_BYTES")
     # 文档解析上限。解析在宿主进程完成，不进入 WSL 沙箱。
     document_max_bytes: int = Field(
@@ -555,6 +650,17 @@ class Settings(BaseSettings):
     )
     context_keep_recent: int = Field(default=12, alias="AGENT_CONTEXT_KEEP_RECENT")
     context_tool_chars: int = Field(default=1_500, alias="AGENT_CONTEXT_TOOL_CHARS")
+    # 最近一条 assistant 的推理内容上限；历史推理在发送副本里降为占位符。
+    # 0 = 不裁剪推理。thinking 模型的长推理同样占输入 token，必须有上限。
+    context_reasoning_chars: int = Field(
+        default=8_000, alias="AGENT_CONTEXT_REASONING_CHARS"
+    )
+    # 检索类工具结果（search/library/knowledge/memory）的字符上限；0 = 沿用
+    # `context_tool_chars`。检索一次可能返回数千字证据，按普通工具压到
+    # 1.5k 会把支持结论的片段截掉。
+    context_retrieval_chars: int = Field(
+        default=4_000, alias="AGENT_CONTEXT_RETRIEVAL_CHARS"
+    )
     # run 级文件内容缓存的字节上限（LRU）。0 = 关闭缓存。
     read_cache_max_bytes: int = Field(
         default=64 * 1024 * 1024, alias="AGENT_READ_CACHE_MAX_BYTES"
@@ -578,6 +684,40 @@ class Settings(BaseSettings):
     # 这里从 checkpoint 抽最近若干轮压缩后注入；0 表示关闭。
     session_brief_chars: int = Field(
         default=4_000, alias="AGENT_SESSION_BRIEF_CHARS"
+    )
+
+    # ---------- 技能包（RFC-0012） ----------
+    # 管理员在 A2 上传/审批/激活；A3 只读共享卷。默认关闭，灰度上线。
+    skills_enabled: bool = Field(
+        default=False, alias="AGENT_SKILLS_ENABLED"
+    )
+    # A2 可写、A3/A4 只读挂载的技能仓库根目录；空 = 未配置，管理端不可用。
+    skills_repo: str = Field(default="", alias="AGENT_SKILLS_REPO")
+    # 激活必须由非上传者的 approver 批准。
+    skills_require_four_eyes: bool = Field(
+        default=True, alias="AGENT_SKILLS_REQUIRE_FOUR_EYES"
+    )
+    skills_max_package_bytes: int = Field(
+        default=5_242_880, alias="AGENT_SKILLS_MAX_PACKAGE_BYTES"
+    )
+    skills_max_unpacked_bytes: int = Field(
+        default=20_971_520, alias="AGENT_SKILLS_MAX_UNPACKED_BYTES"
+    )
+    skills_max_files: int = Field(
+        default=256, alias="AGENT_SKILLS_MAX_FILES"
+    )
+    skills_max_file_bytes: int = Field(
+        default=2_097_152, alias="AGENT_SKILLS_MAX_FILE_BYTES"
+    )
+    # 提示词索引只放名称/描述/when_to_use；正文由 skill_read 按需读取。
+    skills_max_skills: int = Field(
+        default=32, alias="AGENT_SKILLS_MAX_SKILLS"
+    )
+    skills_index_max_chars: int = Field(
+        default=4_000, alias="AGENT_SKILLS_INDEX_MAX_CHARS"
+    )
+    skills_file_max_chars: int = Field(
+        default=16_000, alias="AGENT_SKILLS_FILE_MAX_CHARS"
     )
 
     # ---------- 验证 ----------
@@ -739,6 +879,15 @@ class Settings(BaseSettings):
     knowledge_search_mode: str = Field(
         default="lexical", alias="AGENT_KNOWLEDGE_SEARCH_MODE"
     )
+    # 绝对分数下限：低于它不注入（0 = 不过滤绝对分）。
+    knowledge_search_min_score: float = Field(
+        default=0.0, alias="AGENT_KNOWLEDGE_SEARCH_MIN_SCORE"
+    )
+    # 相对分数下限：低于本次最高分的该比例不注入（0 = 不启用）。
+    # 默认 0.1 用来挡掉“只沾到一个常见字”的低相关片段。
+    knowledge_search_min_relative: float = Field(
+        default=0.1, alias="AGENT_KNOWLEDGE_SEARCH_MIN_RELATIVE"
+    )
     # 空串 = 继承 memory_embedding_provider；支持 hash/local/remote/none。
     # remote 仍受 memory_allow_remote_embeddings + base_url/key 双重门禁。
     knowledge_embedding_provider: str = Field(
@@ -777,6 +926,13 @@ class Settings(BaseSettings):
     )
     library_search_max_chars: int = Field(
         default=8_000, alias="AGENT_LIBRARY_SEARCH_MAX_CHARS"
+    )
+    # 绝对/相对分数下限；语义同 knowledge（0 = 不启用该维度）。
+    library_search_min_score: float = Field(
+        default=0.0, alias="AGENT_LIBRARY_SEARCH_MIN_SCORE"
+    )
+    library_search_min_relative: float = Field(
+        default=0.1, alias="AGENT_LIBRARY_SEARCH_MIN_RELATIVE"
     )
     # MMR 多样性权重：1 = 纯相关度，越小越去重。
     library_mmr_lambda: float = Field(
@@ -823,6 +979,29 @@ class Settings(BaseSettings):
     # deep 模式下允许的写波次上限（仍受总预算/截止时间约束）。
     deep_max_write_stages: int = Field(
         default=4, alias="AGENT_DEEP_MAX_WRITE_STAGES"
+    )
+
+    # ---------- 场景画像（RFC-0013 / ADR-0044）----------
+    # auto = 确定性规则解析；显式值必须在内置 profile 内，非法值回退 general
+    # 并留痕（不中断运行、不扩大权限）。P0 只用于观测，不改变路径选择。
+    scenario_profile: str = Field(default="auto", alias="AGENT_SCENARIO_PROFILE")
+    # 可选 JSON 覆盖文件；只允许覆盖内置 profile 字段，不允许新增 id。
+    scenario_config_path: str = Field(default="", alias="AGENT_SCENARIO_CONFIG")
+    # 规则不确定时的一次结构化 LLM 兜底；P0 默认关，后续阶段再启用。
+    scenario_llm_resolve: bool = Field(
+        default=False, alias="AGENT_SCENARIO_LLM_RESOLVE"
+    )
+    # 用户显式覆盖执行路径：auto（默认）/ direct / orchestrated。
+    # orchestrated 仍受 orchestrator_enabled、只读档与 plan_only 约束。
+    workflow_override: str = Field(
+        default="auto", alias="AGENT_WORKFLOW_OVERRIDE"
+    )
+    # 场景提示模块：显式场景始终注入；规则命中需达到下面的置信度。
+    scenario_prompts_enabled: bool = Field(
+        default=True, alias="AGENT_SCENARIO_PROMPTS_ENABLED"
+    )
+    scenario_prompt_min_confidence: float = Field(
+        default=0.8, alias="AGENT_SCENARIO_PROMPT_MIN_CONFIDENCE"
     )
 
     # ---------- Orchestrator（Phase 3A）----------
@@ -948,8 +1127,10 @@ class Settings(BaseSettings):
     orchestrator_estimation_enabled: bool = Field(
         default=True, alias="AGENT_ORCHESTRATOR_ESTIMATION_ENABLED"
     )
+    # 历史分桶需要的最小样本数。5 条样本的 p90 几乎是最大值，噪声大；
+    # 默认 10 条，避免一次偶发长任务触发模型升级。
     orchestrator_estimation_min_samples: int = Field(
-        default=5, alias="AGENT_ORCHESTRATOR_ESTIMATION_MIN_SAMPLES"
+        default=10, alias="AGENT_ORCHESTRATOR_ESTIMATION_MIN_SAMPLES"
     )
     # 阶段门/轻量控制检查点：只存契约/计划/产物引用/预算，不存全量消息。
     orchestration_control_checkpoints: bool = Field(
@@ -980,6 +1161,11 @@ class Settings(BaseSettings):
     # 它只是质量加固，不替代 write_scope 与审批这些安全边界。
     orchestrator_patch_review: bool = Field(
         default=True, alias="AGENT_ORCHESTRATOR_PATCH_REVIEW"
+    )
+    # 补丁审查专用模型；空串 = 沿用 review worker 模型。审查只读 diff，
+    # 可指向更便宜/非 thinking 的模型，避免合并尾部每次都长思考。
+    patch_review_model: str = Field(
+        default="", alias="AGENT_PATCH_REVIEW_MODEL"
     )
     orchestrator_patch_review_max_lines: int = Field(
         default=400, alias="AGENT_ORCHESTRATOR_PATCH_REVIEW_MAX_LINES"
@@ -1663,6 +1849,8 @@ class Settings(BaseSettings):
             max_tokens=self.context_max_tokens,
             keep_recent=self.context_keep_recent,
             tool_chars=self.context_tool_chars,
+            reasoning_chars=self.context_reasoning_chars,
+            retrieval_chars=self.context_retrieval_chars,
         )
 
     @property
@@ -1672,10 +1860,12 @@ class Settings(BaseSettings):
 
     @property
     def resolved_audit_dir(self) -> Path:
+        """审计目录；空配置落到 `<cwd>/.agent/audit`。"""
         return Path(self.audit_dir) if self.audit_dir else Path.cwd() / ".agent" / "audit"
 
     @property
     def resolved_snapshot_manifest_dir(self) -> Path:
+        """快照校验清单根；空配置落到用户主目录下（工作区外，防篡改）。"""
         return (
             Path(self.snapshot_manifest_dir)
             if self.snapshot_manifest_dir
@@ -1684,6 +1874,7 @@ class Settings(BaseSettings):
 
     @property
     def resolved_steering_dir(self) -> Path:
+        """未消费 steering 指令的持久化目录；空配置落到 `<cwd>/.agent/steering`。"""
         return (
             Path(self.steering_dir)
             if self.steering_dir
@@ -1692,6 +1883,7 @@ class Settings(BaseSettings):
 
     @property
     def resolved_rate_limit_state_path(self) -> str | None:
+        """跨进程限流状态文件路径；`:memory:` 返回 None 表示关闭持久化。"""
         raw = str(self.rate_limit_state_path or "").strip()
         if raw == ":memory:":
             return None
@@ -1716,6 +1908,33 @@ def apply_security_profile(settings: Settings) -> Settings:
     L2/L3 全部人工确认、不注入仓库自带的指令/记忆、清空持久放行规则。
     """
     profile = str(settings.security_profile or "").strip().lower()
+    if profile and profile not in KNOWN_SECURITY_PROFILES:
+        raise ValueError(
+            f"未知的 AGENT_SECURITY_PROFILE={profile!r}；可选："
+            + "、".join(sorted(KNOWN_SECURITY_PROFILES))
+        )
+    net_profile = str(settings.net_profile or "default").strip().lower()
+    if net_profile not in {"default", "lab"}:
+        raise ValueError(
+            f"未知的 AGENT_NET_PROFILE={net_profile!r}；可选：default、lab"
+        )
+    if net_profile == "lab":
+        if profile in {"untrusted", *PRODUCTION_PROFILES}:
+            raise ValueError(
+                "AGENT_NET_PROFILE=lab 不能与 untrusted/production/ops 同时使用"
+            )
+        if not str(settings.net_allow_cidrs or "").strip():
+            raise ValueError(
+                "AGENT_NET_PROFILE=lab 必须同时配置 AGENT_NET_ALLOW_CIDRS"
+            )
+        from ubismart.security.lab_network import build_lab_network
+
+        build_lab_network(
+            net_profile,
+            settings.net_allow_cidrs,
+            settings.net_allow_ports,
+            allow_capture=settings.net_allow_capture,
+        )
     if profile == "untrusted":
         update = {
             "shell_sandbox": "bwrap",
@@ -1731,7 +1950,9 @@ def apply_security_profile(settings: Settings) -> Settings:
         }
         if not str(settings.read_deny_globs or "").strip():
             update["read_deny_globs"] = DEFAULT_READ_DENY_GLOBS
-        return settings.model_copy(update=update)
+        return _enforce_nonlocal_sandbox(
+            settings.model_copy(update=update), profile
+        )
 
     if profile in PRODUCTION_PROFILES:
         # production/ops 是**只读审计档**：任何 L2/L3 变更都直接拒绝，
@@ -1749,8 +1970,21 @@ def apply_security_profile(settings: Settings) -> Settings:
         }
         if not str(settings.read_deny_globs or "").strip():
             update["read_deny_globs"] = DEFAULT_READ_DENY_GLOBS
-        return settings.model_copy(update=update)
+        return _enforce_nonlocal_sandbox(
+            settings.model_copy(update=update), profile
+        )
 
+    return settings
+
+
+def _enforce_nonlocal_sandbox(settings: Settings, profile: str) -> Settings:
+    """非 local profile 的最终沙箱形态必须显式符合预期，而不是“记得配”。"""
+    if settings.shell_sandbox != "bwrap" or settings.shell_network:
+        raise RuntimeError(
+            f"安全 profile {profile} 要求 shell_sandbox=bwrap 且禁网；"
+            f"当前 sandbox={settings.shell_sandbox!r}、"
+            f"network={settings.shell_network}"
+        )
     return settings
 
 
@@ -1779,6 +2013,7 @@ def shadowed_env_keys(env_file: str = ".env") -> dict[str, str]:
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    """进程内单例：应用安全 profile 后回写 tracing 环境，供各层共享。"""
     settings = apply_security_profile(Settings())
     settings.apply_tracing_env()
     return settings

@@ -1,3 +1,10 @@
+"""工具产物信封的编解码与 kind 判别。
+
+`pack` 把可读文本与结构化 artifact 合成一个 JSON 信封，`unpack` 容错地拆回；
+`parse_artifact` 再按 kind 分派到具体产物模型。重点是：非信封输入原样透传，
+畸形 artifact 不抛异常，避免拖垮事件层。
+"""
+
 from __future__ import annotations
 
 import json
@@ -14,6 +21,7 @@ from ubismart.tools.artifacts import (
 
 
 def test_pack_is_json_with_both_keys() -> None:
+    """信封只有 text 与 artifact 两个键，artifact 是模型序列化后的 dict。"""
     raw = pack("hello", ShellArtifact(command="ls", ok=True, exit_code=0))
     data = json.loads(raw)
     assert set(data) == {"text", "artifact"}
@@ -22,12 +30,14 @@ def test_pack_is_json_with_both_keys() -> None:
 
 
 def test_pack_keeps_chinese_readable_and_accepts_plain_dict() -> None:
+    """中文不转义、可直接传 dict，便于日志与审计阅读。"""
     raw = pack("命令被拒绝", {"ok": False})
     assert "命令被拒绝" in raw  # ensure_ascii=False，日志里可读
     assert unpack(raw) == ("命令被拒绝", {"ok": False})
 
 
 def test_roundtrip() -> None:
+    """pack 后 unpack 能还原文本与 artifact 字段。"""
     artifact = ShellArtifact(
         command="echo hi", ok=True, exit_code=0, level=0, level_label="L0 只读"
     )
@@ -42,6 +52,7 @@ def test_plain_string_passes_through() -> None:
 
 
 def test_other_json_is_not_mistaken_for_envelope() -> None:
+    """普通 JSON、缺键或多余键都不被误判为信封，原样返回。"""
     assert unpack('{"a": 1}') == ('{"a": 1}', None)
     assert unpack('{"text": "x"}') == ('{"text": "x"}', None)
     assert unpack('{"text": "x", "artifact": 1, "extra": 2}') == (
@@ -52,17 +63,20 @@ def test_other_json_is_not_mistaken_for_envelope() -> None:
 
 
 def test_non_dict_artifact_is_discarded() -> None:
+    """artifact 不是 dict 时只取文本，丢弃 artifact。"""
     raw = json.dumps({"text": "t", "artifact": "not-a-dict"})
     assert unpack(raw) == ("t", None)
 
 
 def test_non_string_input() -> None:
+    """非字符串输入转成字符串，不抛异常。"""
     assert unpack(None) == ("None", None)
 
 
 # ---------------- kind 判别 ----------------
 
 def test_parse_artifact_dispatches_on_kind() -> None:
+    """按 kind 字段分派到 shell/file/call/interrupted 对应模型。"""
     shell = parse_artifact(ShellArtifact(command="ls", ok=True).model_dump())
     assert isinstance(shell, ShellArtifact)
     assert shell.command == "ls"
@@ -87,6 +101,7 @@ def test_parse_artifact_dispatches_on_kind() -> None:
 
 
 def test_parse_artifact_rejects_unknown_and_malformed() -> None:
+    """未知 kind 与字段类型非法的情况都返回 None，不抛异常。"""
     assert parse_artifact(None) is None
     assert parse_artifact("nope") is None
     assert parse_artifact({}) is None
@@ -96,6 +111,7 @@ def test_parse_artifact_rejects_unknown_and_malformed() -> None:
 
 
 def test_file_artifact_defaults_are_safe() -> None:
+    """默认值偏向「未成功、未快照」，避免缺字段时被误读为成功写。"""
     artifact = FileArtifact()
     assert artifact.ok is False
     assert artifact.rejected is False

@@ -109,6 +109,7 @@ assistant 标成「最终回答」，真正的答案反而被降级成过程消�
 | `verification` | 本步最近一次验证 | planner / advance 清空 |
 | `retry` | 本步修复次数 | planner / advance 清零、repair 递增 |
 | `same_failure_count` / `last_failure_signature` | 连续同一失败签名的次数与签名 | verify 写入；repair / replan 不清；只有 planner / advance 归零 |
+| `scenario` / `scenario_source` / `scenario_signals` / `scenario_prompt` | 场景画像、解析依据与注入的短提示（RFC-0013） | runtime 每轮 `run()` 注入；显式或高置信才注入提示 |
 | `repo_profile` / `delegation_allowed` / `delegation_budget` | 仓库画像与委派预算 | runtime 注入 |
 | `session_brief` | 从 checkpoint 抽取的有界会话约束摘要（独立子图不复制 messages） | runtime 每轮注入；`AGENT_SESSION_BRIEF_CHARS=0` 关闭 |
 | `transient_retries` | 节点内瞬时错误重试次数 | runtime 每轮归零；节点写入，runtime 累加进审计 |
@@ -154,10 +155,18 @@ assistant 标成「最终回答」，真正的答案反而被降级成过程消�
 的直接修复。
 
 整轮收尾前还有一道 `ensure_write`：`write_expected` 为真（计划曾经包含
-implement）但 `file_dirty` 仍为假（一次 file_write/file_edit 都没发生）时，
-补一个明确的实现步回到 act；只补一次（`write_gate_nudged`），补完仍无文件改动
-才进入 respond。`write_expected` 跨 replan 保留 —— 否则一次 replan 删掉剩余
-implement 步，就能绕过整轮护栏。
+implement）但 `code_dirty` 仍为假（没有改过任何源码/配置文件）时，补一个明确
+的实现步回到 act；只补一次（`write_gate_nudged`），补完仍无源码改动才进入
+respond。`file_dirty` 仍表示“任意文件工具改动”——写报告/文档只会置它，不会
+置 `code_dirty`，所以不能用它证明实现完成。`write_expected` 跨 replan 保留，
+否则一次 replan 删掉剩余 implement 步就能绕过整轮护栏。
+
+`ensure_write` 也会重置 per-step 的 `budget_exhausted`/`tool_rounds`：探索把
+工具轮次吃光、但还没有落笔时，仍给最后一次有界实现机会。全局 token/墙钟不受
+它影响，仍由 BudgetGuard / run_deadline 约束。
+
+补步期间 `require_code_write=True`：tools 直接拒绝写报告/文档等非代码文件，
+直到 `code_dirty` 变真才释放。这样“补实现”不能再被拿去写审计报告。
 
 ### 2.3 路由决策（全部条件边）
 
@@ -172,7 +181,7 @@ implement 步，就能绕过整轮护栏。
 | `route_after_review` | `kind in (explore, verify)` → **advance/respond** | 这两类步骤本来就不产生改动 |
 | | `kind=implement` 且 `not dirty` 且未 nudge → **nudge** | 给一次真正落笔的机会 |
 | | `kind=implement` 且 nudge 过仍 `not dirty` → **respond** | 不能把"只读了"当成实现完成（不变量 29） |
-| `route_after_steering_final` | `allow_write` + (`write_expected` 或计划含 implement) + `file_dirty=False` + 未补过 → **ensure_write** | 整轮没有文件工具改动，补一次实现步；cancel/budget/契约待澄清 → **respond** |
+| `route_after_steering_final` | `allow_write` + (`write_expected` 或计划含 implement) + `code_dirty=False` + 未补过 → **ensure_write** | 整轮没有源码/配置文件改动，补一次实现步；即使 per-step 工具预算耗尽也放行这一次。cancel/loop_abort/已补过/契约待澄清 → **respond** |
 
 路由是**纯函数、无 I/O、无副作用**，因此可单独测（`tests/unit/test_routing.py` 覆盖每个分支）。
 

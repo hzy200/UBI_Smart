@@ -22,6 +22,12 @@ _ABS_PATH = re.compile(
 
 
 def redact_text(value: Any, *, workspace: str = "") -> str:
+    """脱敏单段文本：替换 workspace 路径、常见绝对路径与已知秘密。
+
+    先精确替换会话 workspace 字符串，再用正则兜底 Windows 盘符路径与
+    常见 Linux 目录，最后交给 `redact_secrets` 处理凭据，最后按 `MAX_TEXT`
+    截断。分享页匿名可访问，因此任何原样路径都不能外泄。
+    """
     text = str(value or "")
     if workspace:
         text = text.replace(workspace, "<workspace>")
@@ -35,6 +41,11 @@ def build_share_payload(
     title: str = "",
     workspace: str = "",
 ) -> dict[str, Any]:
+    """从 transcript 生成已脱敏、冻结的分享快照。
+
+    只保留 user/assistant 文本与工具摘要；去掉 system 消息与工具原始输出，
+    每条文本都经 `redact_text`。消息数与单条长度都设上限，防止分享快照膨胀。
+    """
     items: list[dict[str, Any]] = []
     for raw in messages or []:
         if not isinstance(raw, dict):
@@ -74,6 +85,7 @@ def build_share_payload(
 
 
 def _role_label(role: str) -> str:
+    """把消息 role 映射为页面展示标签。"""
     if role == "user":
         return "提问"
     if role == "assistant":
@@ -82,6 +94,11 @@ def _role_label(role: str) -> str:
 
 
 def render_share_html(data: dict[str, Any]) -> str:
+    """把分享快照渲染为静态只读 HTML。
+
+    所有动态内容都经 `html.escape`，只输出转义文本、不拼接模型 HTML；
+    页面不加载脚本并带 `noindex`，配合服务端 `no-store` 防止被缓存/收录。
+    """
     title = html.escape(str(data.get("title") or "UBISmart 会话"))
     created = html.escape(str(data.get("created_at") or ""))
     expires = html.escape(str(data.get("expires_at") or ""))

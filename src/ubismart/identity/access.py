@@ -34,6 +34,8 @@ def access_mode_from_allow_write(allow_write: bool) -> str:
     return ACCESS_WRITE_AUTO if allow_write else ""
 
 
+# 权限强弱排序：数值越大权限越宽。clamp 用「取较小者」把请求压到账号上限内，
+# 因此顺序本身就是边界定义，调整顺序会直接改变授权语义。
 _ACCESS_RANK = {
     ACCESS_READ_ONLY: 0,
     ACCESS_WRITE_ASK: 1,

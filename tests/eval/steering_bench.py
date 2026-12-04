@@ -56,10 +56,14 @@ from ubismart.runtime import AgentRuntime  # noqa: E402
 
 
 class _NullMemory:
+    """空记忆替身：加载与检索都返回空，隔离记忆注入对延迟测量的干扰。"""
+
     def load(self) -> list[str]:
+        """返回空记忆，避免真实记忆读写拉长被测时间。"""
         return []
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """返回空检索结果；签名与真实记忆一致，供 runtime 直接替换。"""
         return []
 
 
@@ -75,6 +79,7 @@ def _build_graph(
     async def work(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """模拟一次正在执行的轮次：延时后记录真正的执行边界时刻。"""
         started.set()
         await asyncio.sleep(delay_seconds)
         # 节点返回前的那一刻 = 真正的执行边界。之后到 steering 事件之间的
@@ -85,6 +90,7 @@ def _build_graph(
     async def respond(
         state: AgentState, config: RunnableConfig
     ) -> dict[str, Any]:
+        """收尾节点：产生一条消息，让图在 steering 之后正常结束。"""
         return {"messages": [AIMessage(content="done")]}
 
     graph = StateGraph(AgentState)
@@ -103,6 +109,11 @@ def _build_graph(
 def _make_runtime(
     settings: Settings, delay_seconds: float
 ) -> tuple[AgentRuntime, asyncio.Event, dict[str, float]]:
+    """构造只含合成图的 runtime，并替换记忆为空实现。
+
+    返回 `(runtime, started, boundary)`：`started` 在 work 节点开始时置位，
+    `boundary` 由 work 节点写入执行边界时刻，供测量 wait/apply 使用。
+    """
     runtime = AgentRuntime(
         settings,
         workspace="/tmp/steering-bench",
@@ -126,6 +137,7 @@ async def _pause_once_precise(delay_seconds: float) -> dict[str, float]:
     pause_at: float | None = None
 
     async def consume() -> None:
+        """消费 run 事件流，记录 pause 指令被应用的时刻。"""
         nonlocal pause_at
         async for event in runtime.run("bench", thread_id=thread_id):
             if isinstance(event, SteeringApplied) and event.action == "pause":
@@ -158,12 +170,14 @@ async def _pause_once_precise(delay_seconds: float) -> dict[str, float]:
 
 
 async def _cancel_once(delay_seconds: float) -> dict[str, float]:
+    """测一次 cancel：提交到边界为 wait、边界到事件为 apply。"""
     settings = Settings(_env_file=None)
     runtime, started, boundary = _make_runtime(settings, delay_seconds)
     thread_id = f"bench-cancel-{time.perf_counter_ns()}"
     cancel_at: float | None = None
 
     async def consume() -> None:
+        """消费 run 事件流，记录 cancel 指令被应用的时刻。"""
         nonlocal cancel_at
         async for event in runtime.run("bench", thread_id=thread_id):
             if isinstance(event, SteeringApplied) and event.action == "cancel":
@@ -187,6 +201,7 @@ async def _cancel_once(delay_seconds: float) -> dict[str, float]:
 
 
 def _aggregate(rows: list[dict[str, float]]) -> dict[str, dict[str, float]]:
+    """按指标聚合多次采样：给出 min / median / max（毫秒，保留 3 位）。"""
     keys = sorted({key for row in rows for key in row})
     return {
         key: {
@@ -199,6 +214,7 @@ def _aggregate(rows: list[dict[str, float]]) -> dict[str, dict[str, float]]:
 
 
 async def _run(repeat: int, delay_seconds: float) -> dict[str, Any]:
+    """分别重复跑 pause/resume 与 cancel，聚合后返回带口径说明的报告。"""
     pauses = [await _pause_once_precise(delay_seconds) for _ in range(repeat)]
     cancels = [await _cancel_once(delay_seconds) for _ in range(repeat)]
     return {
@@ -219,6 +235,7 @@ def run_benchmark(*, repeat: int = 3, delay_ms: float = 200.0) -> dict[str, Any]
 
 
 def _print(report: dict[str, Any]) -> None:
+    """把基准报告按场景分行打印（毫秒）。"""
     print(
         f"干预延迟基准（delay={report['delay_ms']}ms，repeat={report['repeat']}）"
     )
@@ -233,6 +250,7 @@ def _print(report: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：按 `--repeat`/`--delay-ms` 运行，`--json` 切换输出格式。"""
     parser = argparse.ArgumentParser(description="steering 干预延迟基准")
     parser.add_argument("--repeat", type=int, default=3, help="每个场景重复次数")
     parser.add_argument("--delay-ms", type=float, default=200.0, help="work 节点的模拟耗时")

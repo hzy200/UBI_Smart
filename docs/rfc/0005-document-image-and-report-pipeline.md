@@ -518,7 +518,7 @@ Then  返回“请先转为 docx/pptx”，不启动任何外部转换进程
 
 验收锚点已写入
 [`../acceptance/acceptance-criteria.yaml`](../acceptance/acceptance-criteria.yaml)
-的 REQ-214 至 REQ-220（`status: planned`）；实现完成后补上对应的
+的 REQ-214 至 REQ-220（`status: implemented`），并已补上对应的
 `tests:` 字段与测试用例。
 
 ## 10. 替代方案与代价

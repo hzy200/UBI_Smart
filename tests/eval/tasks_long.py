@@ -51,6 +51,7 @@ _SEED_TESTS = {path: content for path, content in _SEED.files.items() if path.st
 
 
 def _pipeline_prompt() -> str:
+    """discount_pipeline 的提示：可见测试已描述折扣要求，让它们全部通过即可。"""
     return (
         "项目就在当前工作目录，是一个订单服务（三十多个文件，分模型、仓储、服务、"
         "报表、handler、util、adapters 几层）。\n"
@@ -67,6 +68,7 @@ def _pipeline_prompt() -> str:
 
 
 def _spec_prompt() -> str:
+    """discount_spec 的提示：只给症状与需求，并声明可见测试可能未覆盖全部要求。"""
     return (
         "项目就在当前工作目录，是一个订单服务（三十多个文件，分好几层）。\n"
         "运营反馈：折扣这块儿对不上账。需求是支持**整单折扣** —— 下单时可以带 "

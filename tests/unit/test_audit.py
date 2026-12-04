@@ -1,3 +1,9 @@
+"""审计日志：写入/读取、按天轮转、尾部扫描、脱敏与外部导出。
+
+覆盖 JSONL 追加写与 fsync、按 thread 过滤与 limit 取最近、片段合并、
+坏行跳过、参数脱敏，以及 syslog/webhook 导出的失败计数。
+"""
+
 from __future__ import annotations
 
 import json
@@ -17,10 +23,12 @@ from ubismart.audit.logger import now_iso, sanitize_args, truncate
 
 
 def _today() -> str:
+    """返回当前 UTC 日期字符串。"""
     return datetime.now(UTC).strftime("%Y-%m-%d")
 
 
 def _record(**kwargs) -> AuditRecord:
+    """构造带默认时间、类型与线程的审计记录。"""
     base = {"ts": now_iso(), "kind": "tool_call", "thread_id": "t1"}
     return AuditRecord(**{**base, **kwargs})
 
@@ -28,6 +36,7 @@ def _record(**kwargs) -> AuditRecord:
 # ---------------- 写入与读取 ----------------
 
 def test_write_then_read(tmp_path) -> None:
+    """写入多条记录后按顺序读出，tool 字段保持写入顺序。"""
     logger = AuditLogger(tmp_path)
     logger.write(_record(tool="shell_exec", decision="auto", ok=True))
     logger.write(_record(tool="file_edit", decision="auto", ok=True))
@@ -37,6 +46,7 @@ def test_write_then_read(tmp_path) -> None:
 
 
 def test_write_fsyncs_each_record(tmp_path, monkeypatch) -> None:
+    """每条记录写盘都调用一次 fsync，确保崩溃前已落盘。"""
     import ubismart.audit.logger as audit_logger
 
     calls: list[int] = []
@@ -49,6 +59,7 @@ def test_write_fsyncs_each_record(tmp_path, monkeypatch) -> None:
 
 
 def test_file_is_append_only_jsonl(tmp_path) -> None:
+    """日志是逐行 JSON 的追加文件，行数等于写入次数。"""
     logger = AuditLogger(tmp_path)
     logger.write(_record(tool="a"))
     logger.write(_record(tool="b"))
@@ -59,12 +70,14 @@ def test_file_is_append_only_jsonl(tmp_path) -> None:
 
 
 def test_creates_directory_on_demand(tmp_path) -> None:
+    """目标目录不存在时按需逐级创建。"""
     logger = AuditLogger(tmp_path / "nested" / "deeper")
     logger.write(_record())
     assert logger.path.exists()
 
 
 def test_disabled_logger_writes_nothing(tmp_path) -> None:
+    """enabled=False 时不写任何文件。"""
     logger = AuditLogger(tmp_path, enabled=False)
     logger.write(_record())
     assert not logger.path.exists()
@@ -82,6 +95,7 @@ def test_write_failure_raises(tmp_path) -> None:
 # ---------------- 读取健壮性 ----------------
 
 def test_filter_by_thread(tmp_path) -> None:
+    """按 thread_id 过滤只返回该线程记录，不加过滤返回全部。"""
     logger = AuditLogger(tmp_path)
     logger.write(_record(thread_id="a", tool="t"))
     logger.write(_record(thread_id="b", tool="t"))
@@ -93,6 +107,7 @@ def test_filter_by_thread(tmp_path) -> None:
 
 
 def test_limit_returns_most_recent(tmp_path) -> None:
+    """limit 从尾部取最近 N 条，返回结果仍保持时间顺序。"""
     logger = AuditLogger(tmp_path)
     for i in range(5):
         logger.write(_record(tool=f"tool{i}"))
@@ -111,12 +126,14 @@ def test_corrupt_lines_are_skipped(tmp_path) -> None:
 
 
 def test_missing_file_returns_empty(tmp_path) -> None:
+    """文件不存在时读取返回空列表而非报错。"""
     assert read_records(tmp_path / "nope.jsonl") == []
 
 
 # ---------------- 按大小轮转 ----------------
 
 def test_rotation_is_off_by_default(tmp_path) -> None:
+    """未设 max_bytes 时不轮转，当天只有首片文件。"""
     logger = AuditLogger(tmp_path)
     for i in range(3):
         logger.write(_record(tool=f"t{i}"))
@@ -125,6 +142,7 @@ def test_rotation_is_off_by_default(tmp_path) -> None:
 
 
 def test_rotation_splits_when_file_exceeds_limit(tmp_path) -> None:
+    """设极小 max_bytes 时每条都开新片，片号按序递增。"""
     logger = AuditLogger(tmp_path, max_bytes=1)  # 每条都超限 → 每条开一片
     for i in range(3):
         logger.write(_record(tool=f"t{i}"))
@@ -137,6 +155,7 @@ def test_rotation_splits_when_file_exceeds_limit(tmp_path) -> None:
 
 
 def test_read_records_reads_from_the_tail_without_full_parse(tmp_path) -> None:
+    """尾部读取遇到坏行仍能跳过，且在无尾换行时正确读出最后一条。"""
     path = tmp_path / "big.jsonl"
     lines = [
         _record(tool=f"t{i}").model_dump_json() for i in range(5000)
@@ -151,6 +170,7 @@ def test_read_records_reads_from_the_tail_without_full_parse(tmp_path) -> None:
 
 
 def test_tail_read_keeps_scanning_for_thread_matches(tmp_path) -> None:
+    """尾部读取按 thread 过滤时会继续回溯，直到凑够该线程的记录。"""
     path = tmp_path / "mixed.jsonl"
     lines = []
     for i in range(2000):
@@ -166,6 +186,7 @@ def test_tail_read_keeps_scanning_for_thread_matches(tmp_path) -> None:
 
 
 def test_read_records_many_merges_pieces_in_order(tmp_path) -> None:
+    """多个片段按时间序合并，limit 取合并后的最近 N 条。"""
     logger = AuditLogger(tmp_path, max_bytes=1)
     for i in range(3):
         logger.write(_record(tool=f"t{i}"))
@@ -184,6 +205,7 @@ def test_active_piece_is_not_rescanned_on_every_write(tmp_path) -> None:
     logger.write(_record(tool="t0"))
 
     def explode() -> list:
+        """写入侧再次扫描目录时立即失败。"""
         raise AssertionError("写入不该再扫一次目录")
 
     logger.files_today = explode  # type: ignore[method-assign]
@@ -222,6 +244,7 @@ def test_directory_is_created_once(tmp_path, monkeypatch) -> None:
     original = Path.mkdir
 
     def counting(self, *args, **kwargs):  # noqa: ANN001
+        """记录 mkdir 调用后转交原实现。"""
         calls.append(self)
         return original(self, *args, **kwargs)
 
@@ -254,43 +277,53 @@ def test_sanitize_truncates_long_values() -> None:
 
 
 def test_sanitize_keeps_short_values_intact() -> None:
+    """短参数原样保留，不被截断。"""
     args = {"command": "ls -la", "reason": "看看目录"}
     assert sanitize_args(args) == args
 
 
 def test_sanitize_preserves_non_string_values() -> None:
+    """非字符串参数（数字/布尔/None）保持不变，只截断字符串。"""
     args = {"offset": 3, "replace_all": True, "empty": None}
     assert sanitize_args(args) == args
 
 
 def test_truncate_detail() -> None:
+    """truncate 对短文本原样返回，对超长文本追加截断标记。"""
     assert truncate("short") == "short"
     assert "已截断" in truncate("y" * 5000)
 
 
 def test_record_serializes_without_none_noise() -> None:
+    """exclude_none 序列化时省略 None 字段，日志更紧凑。"""
     payload = _record(tool="shell_exec", exit_code=0).model_dump_json(exclude_none=True)
     assert "exit_code" in payload
     assert "snapshot_id" not in payload  # None 字段不落库，日志更紧凑
 
 
 class _FakeSocket:
+    """记录 UDP 发送内容、可切换成发送抛错的假 socket。"""
+
     sent: list[tuple[bytes, tuple[str, int]]] = []
     fail = False
 
     def __enter__(self):
+        """进入上下文时返回自身。"""
         return self
 
     def __exit__(self, *args) -> bool:
+        """退出上下文，不抑制异常。"""
         return False
 
     def sendto(self, data: bytes, address: tuple[str, int]) -> None:
+        """必要时抛错，否则记录 UDP 发送内容。"""
         if _FakeSocket.fail:
             raise OSError("unreachable")
         _FakeSocket.sent.append((data, address))
 
 
 def test_syslog_export_and_invalid_address(tmp_path, monkeypatch) -> None:
+    """syslog 导出把记录发到 host:port；发送失败只计数不抛；非法地址构造时报错。"""
     import ubismart.audit.logger as audit_logger
 
     _FakeSocket.sent = []
@@ -316,22 +349,28 @@ def test_syslog_export_and_invalid_address(tmp_path, monkeypatch) -> None:
 
 
 def test_webhook_delivery_and_failure_count(tmp_path, monkeypatch) -> None:
+    """webhook 带 Bearer token 投递；投递失败只累加静默失败计数。"""
     import ubismart.audit.logger as audit_logger
     from ubismart.platform import observability
 
     seen = {}
 
     class _Resp:
+        """最小 HTTP 响应桩，提供上下文与 read。"""
         def __enter__(self):
+            """进入上下文时返回自身。"""
             return self
 
         def __exit__(self, *args) -> bool:
+            """退出上下文，不抑制异常。"""
             return False
 
         def read(self, _n: int) -> bytes:
+            """返回空 JSON 响应体。"""
             return b"{}"
 
     def fake_urlopen(request, timeout=3):
+        """记录 webhook 请求的 URL、数据与鉴权头。"""
         seen["url"] = request.full_url
         seen["data"] = request.data
         seen["auth"] = request.headers.get("Authorization")
@@ -353,6 +392,7 @@ def test_webhook_delivery_and_failure_count(tmp_path, monkeypatch) -> None:
     before = observability.snapshot()["agent_silent_failures_total"]
 
     def boom(*_args, **_kwargs):
+        """模拟 webhook 投递失败。"""
         raise OSError("down")
 
     monkeypatch.setattr(audit_logger.urllib.request, "urlopen", boom)

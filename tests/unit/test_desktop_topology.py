@@ -15,6 +15,7 @@ from ubismart.servers import agent_server
 
 
 def test_agent_server_cancel_all_and_shutdown(tmp_path) -> None:
+    """cancel_all/shutdown 需 Bearer token：缺省 401，合法时返回预期响应。"""
     settings = Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -33,6 +34,7 @@ def test_agent_server_cancel_all_and_shutdown(tmp_path) -> None:
 
 
 def _config() -> LauncherConfig:
+    """构造固定的桌面启动配置（发行版/工作区/解释器）。"""
     return LauncherConfig(
         distro="Ubuntu",
         workspace="/home/me/ws",
@@ -43,6 +45,7 @@ def _config() -> LauncherConfig:
 def test_start_control_injects_agent_endpoint(
     tmp_path, monkeypatch
 ) -> None:
+    """启动控制面时注入内部 agent 地址与 token，并以 desktop 模式传参。"""
     import ubismart.desktop.supervisor as supervisor
 
     captured: dict = {}
@@ -50,6 +53,7 @@ def test_start_control_injects_agent_endpoint(
     def fake_spawn(
         command, *, token, event, port, log_path, env=None, timeout=20.0
     ):
+        """spawn 桩：记录命令/端口/环境并返回占位进程。"""
         captured.update(
             command=command,
             token=token,
@@ -80,34 +84,48 @@ def test_start_control_injects_agent_endpoint(
 
 
 class _Proc:
+    """进程桩：poll 固定返回预设退出码。"""
+
     def __init__(self, code: int | None) -> None:
+        """保存退出码。"""
         self.code = code
 
     def poll(self) -> int | None:
+        """返回预设退出码（None 表示仍在运行）。"""
         return self.code
 
 
 class _Server:
+    """控制面服务器桩：只暴露被看门狗读取的 proc。"""
+
     def __init__(self, code: int | None) -> None:
+        """用给定退出码构造进程桩。"""
         self.proc = _Proc(code)
 
 
 class _Event:
+    """停止事件桩：用布尔标记模拟 threading.Event。"""
+
     def __init__(self) -> None:
+        """初始为未停止。"""
         self.stopped = False
 
     def is_set(self) -> bool:
+        """返回是否已停止。"""
         return self.stopped
 
     def wait(self, timeout: float) -> bool:
+        """忽略超时，直接返回停止状态。"""
         return self.stopped
 
 
 def test_supervise_many_restarts_crashed_target() -> None:
+    """目标进程崩溃时看门狗调用 restart，重启成功并停止。"""
     event = _Event()
     restarted: list[str] = []
 
     def restart():
+        """重启桩：记录调用、置停止标记并返回新服务器。"""
         restarted.append("agent")
         event.stopped = True
         return _Server(None)
@@ -125,9 +143,11 @@ def test_supervise_many_restarts_crashed_target() -> None:
 
 
 def test_supervise_many_reports_failed_target() -> None:
+    """重启持续失败时看门狗返回 failed:<name>。"""
     event = _Event()
 
     def restart():
+        """重启桩：始终抛错以模拟无法恢复。"""
         raise RuntimeError("always")
 
     target = WatchTarget("control", _Server(1), restart)
@@ -142,10 +162,14 @@ def test_supervise_many_reports_failed_target() -> None:
 
 
 class _FakeAgent:
+    """agent 客户端桩：首次探测失败、之后返回兼容元数据。"""
+
     def __init__(self) -> None:
+        """初始化调用计数。"""
         self.calls = 0
 
     async def probe(self) -> AgentMeta:
+        """首次抛错模拟宕机，之后返回兼容的 AgentMeta。"""
         self.calls += 1
         if self.calls == 1:
             raise RuntimeError("agent down")
@@ -160,12 +184,14 @@ class _FakeAgent:
         )
 
     async def aclose(self) -> None:
+        """关闭客户端；桩无资源需释放。"""
         return None
 
 
 def test_a2_probe_recovers_after_agent_restart(
     tmp_path, monkeypatch
 ) -> None:
+    """agent 重启后 A2 周期探测能把健康状态从宕机恢复为 ok。"""
     from ubismart import web
     from ubismart.web import app as web_app
 

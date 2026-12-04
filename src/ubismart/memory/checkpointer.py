@@ -26,15 +26,23 @@ class CheckpointStore:
     """
 
     def __init__(self, path: str | None) -> None:
+        """记录路径并初始化空的连接与 saver。"""
         self.path = (path or "").strip()
         self._connection: Any = None
         self.saver: Any = None
 
     @property
     def persistent(self) -> bool:
+        """是否落盘：非空且不是 `:memory:` 时才是持久化后端。"""
         return bool(self.path) and self.path != IN_MEMORY
 
     async def aopen(self) -> Any:
+        """惰性初始化并返回 saver；重复调用返回同一实例。
+
+        内存模式直接给 MemorySaver；持久化模式才延迟导入 aiosqlite 与
+        AsyncSqliteSaver，避免不需要落盘时也拉起 SQLite 依赖。数据库连接
+        绑定当前事件循环，必须与 `aclose()` 在同一循环内使用。
+        """
         if self.saver is not None:
             return self.saver
 
@@ -118,6 +126,11 @@ class CheckpointStore:
         return max(removed, 0)
 
     async def aclose(self) -> None:
+        """关闭持久化连接并清空 saver；对内存后端是空操作。
+
+        幂等：可在异常清理路径重复调用。每次写入都已 commit，因此异常退出
+        不会丢失已落盘的 checkpoint。
+        """
         # 每次写入都已 commit，所以异常退出也不会丢已落盘的 checkpoint
         if self._connection is not None:
             await self._connection.close()

@@ -25,6 +25,10 @@ from ubismart.control.credentials import (  # noqa: E402
 
 
 def main() -> int:
+    """扫描备份目录是否泄漏主密钥，输出 JSON 结果。
+
+    退出码：0 未发现；1 发现密钥材料；2 目录不存在或主密钥不可用。
+    """
     parser = argparse.ArgumentParser(description="检查备份目录是否含主密钥")
     parser.add_argument("--dir", required=True, help="备份目录")
     parser.add_argument(

@@ -10,6 +10,17 @@
 
 与 act / respond 一致，这里是 **async 节点**（`ainvoke`），理由同上：
 同步调用在异步图里会被丢进线程池，取消信号传不进去。
+
+读写状态
+--------
+- 读：`messages`（最后一条人类文本）、`orchestration_handoff`/`worker_context`、
+  `memories`、`recovery_notice`、`pending_verification` 等。
+- 写：`plan`/`plan_kinds`、`step_idx=0`、`plan_version+1`、`plan_degraded`，
+  以及一批任务级/每步计数字段的归零（`replan_count`、`tweak_count`、
+  `delegate_calls`、`tool_rounds`、`retry` 等）。
+
+被路由到：图入口（direct 路径）或编排 fan-in 之后。它负责整轮初始化，
+是唯一会把 `review_watermark` 归零的节点。
 """
 
 from __future__ import annotations
@@ -45,11 +56,21 @@ from ubismart.session.recovery import retry_async
 
 
 class TaskPlan(BaseModel):
-    """规划结果。"""
+    """规划结构化输出：有序步骤，每步含文本与 kind。
+
+    走 pydantic 校验 + 重试；校验失败会降级为单步计划并标记 `plan_degraded`。
+    """
 
     steps: list[PlanStepModel] = Field(
         default_factory=list,
         description="有序子任务列表，每项含 text 与 kind",
+    )
+    ambiguities: list[str] = Field(
+        default_factory=list,
+        description=(
+            "会阻断执行的错误前提、矛盾约束或缺失信息；"
+            "能通过探索自行确认的不要放这里"
+        ),
     )
 
 
@@ -160,12 +181,24 @@ def _plan_delta(
     *,
     degraded: bool,
     retry_events: list[dict[str, Any]],
+    ambiguities: list[str] | None = None,
 ) -> dict[str, Any]:
+    """把计划与所有整轮初始化字段组装成 planner 的状态增量。
+
+    `kinds` 先对齐到 `steps` 长度。`dirty` 继承 `run_dirty`：编排合并过补丁时
+    第一步必须被视为“有改动”，否则 verify/review 会短路。`file_dirty` /
+    `code_dirty` / `write_expected` 只做“或”累加，replan 与 planner 都不能
+    抹掉它们；`require_code_write` 只由 ensure_write 打开，这里原样保留。
+    `review_watermark` 在此归零，是整轮唯一的重置点。
+
+    `ambiguities` 写入 `contract_unknowns`：路由据此在执行前停下向用户澄清。
+    """
     aligned_kinds = align_kinds(steps, kinds)
     return {
         "plan": steps,
         "plan_kinds": aligned_kinds,
         "plan_degraded": degraded,
+        "contract_unknowns": list(ambiguities or []),
         "plan_version": int(state.get("plan_version", 0) or 0) + 1,
         "transient_retries": len(retry_events),
         "step_idx": 0,
@@ -187,6 +220,11 @@ def _plan_delta(
         # 否则后续 shell 缓存变动会重新污染“源码是否改过”的判断。
         "file_dirty": bool(state.get("file_dirty"))
         or bool(state.get("pending_verification")),
+        # 已合并的编排补丁按源码改动处理；replan 不能把它清掉。
+        "code_dirty": bool(state.get("code_dirty"))
+        or bool(state.get("pending_verification")),
+        # 硬性闸门只由 ensure_write 打开；planner 不得擅自清掉。
+        "require_code_write": bool(state.get("require_code_write")),
         # 计划可以变，但“任务需要写代码”这件事不能因为 replan 删掉实现步就消失。
         # 已合并的编排补丁同样说明本轮是写任务。
         "write_expected": bool(state.get("write_expected"))
@@ -219,12 +257,20 @@ def make_planner_node(
     retry_max_total_wait: float = 60.0,
     context_budget: ContextBudget | None = None,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """构造 planner 节点。
+
+    参数：`llm` 为规划模型；`max_steps` 限制步数并与 recursion limit 推导一致；
+    `allow_write` 决定权限提示与 handoff 快捷映射的取舍；`context_budget` 用于
+    截断过长的 `worker_context`；`retry_*` 控制结构化调用的瞬时错误重试。
+    返回一个 async 节点函数。
+    """
     structured = with_json_output(llm, TaskPlan).with_retry(stop_after_attempt=3)
     permission_note = (
         PLANNER_PERMISSION_WRITE if allow_write else PLANNER_PERMISSION_READONLY
     )
 
     async def plan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """图节点入口：优先走 handoff 确定性映射，否则调用结构化规划模型。"""
         request = last_human_text(state["messages"])
         worker_context = str(state.get("worker_context") or "").strip()
         if (
@@ -244,6 +290,7 @@ def make_planner_node(
             )
         degraded = False
         retry_events: list[dict[str, Any]] = []
+        ambiguities: list[str] = []
         # 委派提示依赖本次运行的仓库规模策略，所以按调用时组装。
         delegation_note = (
             PLANNER_DELEGATION_NOTE
@@ -290,6 +337,11 @@ def make_planner_node(
             ][:max_steps]
             steps = [text for text, _kind in parsed]
             kinds = [kind for _text, kind in parsed]
+            ambiguities = [
+                str(item).strip()
+                for item in (result.ambiguities or [])
+                if str(item).strip()
+            ][:5]
         except Exception:  # noqa: BLE001 - 规划失败不能拖垮整张图
             steps = []
             kinds = []
@@ -300,9 +352,9 @@ def make_planner_node(
             # 降级计划不知道任务类型：用 unknown 保留原有的宽松行为，
             # 避免把只读问答误判成「必须改文件」。
             kinds = [UNKNOWN]
-            # 模型给了合法 JSON 但 steps 为空，同样是「没规划出来」，
-            # 与抛异常走的是同一条降级路径，也要如实标记。
-            degraded = True
+            # 有歧义时返回空 steps 是**预期**的澄清路径，不算规划失败；
+            # 没歧义却没给出步骤，才是真的降级。
+            degraded = not ambiguities
 
         return _plan_delta(
             state,
@@ -310,6 +362,7 @@ def make_planner_node(
             kinds,
             degraded=degraded,
             retry_events=retry_events,
+            ambiguities=ambiguities,
         )
 
     return plan

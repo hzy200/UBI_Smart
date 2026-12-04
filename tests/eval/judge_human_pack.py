@@ -19,6 +19,11 @@ LABELS = {"pass", "fail"}
 
 
 def build_pending_pack(target: int = 150) -> list[dict[str, Any]]:
+    """生成 `target` 条待人工审核的候选样本。
+
+    `label` 为空、`label_source=pending-human`，**不能**直接用于校准；
+    主题按 8 个循环轮换，`round_no` 标记是第几轮，便于人工分批审核。
+    """
     target = max(1, int(target))
     topics = (
         ("折扣", "pricing", "page=3", "折扣逻辑位于 pricing.py 的 apply_discount"),
@@ -68,6 +73,11 @@ def promote_case(
     reviewer: str,
     reviewed_at: str,
 ) -> dict[str, Any]:
+    """把一条人工审核过的候选转成正式标注（`label_source=human`）。
+
+    返回新的 dict，不修改入参。`label` 必须为 pass/fail、`reviewer` 非空，
+    否则抛 `ValueError` —— 缺字段的标注不能进标注集。
+    """
     if str(label) not in LABELS:
         raise ValueError(f"label 必须是 pass/fail：{label!r}")
     if not str(reviewer).strip():
@@ -85,6 +95,7 @@ def promote_case(
 
 
 def export_pending(path: str | Path, target: int = 150) -> None:
+    """把待审包写成 JSONL 文件；父目录不存在时自动创建。"""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(
         "\n".join(

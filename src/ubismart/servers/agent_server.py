@@ -3,14 +3,34 @@
 A2 只通过内部 token + `X-Agent-Context` 调用本进程；这里持有 AgentRuntime、
 checkpoint、工作区与 SSE。默认只绑 loopback，不暴露给浏览器。
 
+职责边界：A2 负责认证/租户/会话目录并代理请求，A3 决定“做什么、是否批准”
+并持有运行状态；真正的 shell/文件/Git 副作用由 A3 经 A4（execution）产生。
+A3 不信任 context：除内部 token 外，跨机时还要求 `X-Agent-Signature` HMAC，
+并校验 workspace 是否落在 `AGENT_WORKSPACE_ROOT` 内。
+
+路由分组（各自 `register_*`，见 `agent_server_routes/`）：
+
+- lifecycle：runs/stream/resume/resume_steering/steer/approvals/status 等运行生命周期；
+- workspace：文件/Git/项目探测、快照恢复、上传；
+- workspace_import：目录导入/归档上传/回滚/归档恢复（RFC-0001）；
+- state：checkpoint/fork/rewind、记忆、审计、会话索引、恢复中心；
+- library：每用户资料库的异步上传/重建、状态与检索（RFC-0010）。
+
+SSE 透传：本地缓冲（单实例环形缓冲 + 订阅者队列）与共享事件传输
+（Redis Streams，按 `seq` 重放）二选一；`after`/`Last-Event-ID` 由
+`/v1/stream` 解析。握手：`/v1/meta` 返回版本与能力；生命周期：首信号
+停止接单并 drain 在飞运行，第二次信号强制退出。
+
+历史迁移说明（Phase B4 早期，后续切片已补齐）：
+
+    当前迁移范围是运行生命周期：runs / stream / resume / resume_steering /
+    steer / approvals / status / history。文件、快照、上传等 A2 路由仍走原实现，
+    后续切片继续迁移。
+
 启动：
 
     python -m ubismart.servers.agent_server --port 8790
     AGENT_INTERNAL_TOKEN=... AGENT_INTERNAL_URL=...（A2 侧）
-
-当前迁移范围是运行生命周期：runs / stream / resume / resume_steering /
-steer / approvals / status / history。文件、快照、上传等 A2 路由仍走原实现，
-后续切片继续迁移。
 """
 
 from __future__ import annotations
@@ -143,6 +163,10 @@ _KEEPALIVE = object()
 def _events_after(
     state: RunState, last: int
 ) -> AsyncIterator[tuple[int, Event]]:
+    """产出缓冲中 `seq > last` 的事件（按 seq 升序）。
+
+    用于重连/重放：调用方传入客户端已收到的最大序号。
+    """
     # events 是 deque（按 seq 升序）。从尾部反向扫到 last 即停，
     # 避免每个新事件都把整段 5000 条缓冲复制一遍（O(n²)）。
     recent: list[tuple[int, Event]] = []
@@ -155,6 +179,7 @@ def _events_after(
 
 
 async def _next_event(queue: asyncio.Queue) -> Any:
+    """等待下一事件；15s 无数据返回 `_KEEPALIVE`（驱动心跳帧）。"""
     try:
         return await asyncio.wait_for(queue.get(), timeout=15)
     except TimeoutError:
@@ -162,6 +187,7 @@ async def _next_event(queue: asyncio.Queue) -> Any:
 
 
 def _discard_subscriber(state: RunState, queue: asyncio.Queue) -> None:
+    """从订阅者列表移除队列；重复移除静默忽略。"""
     try:
         state.subscribers.remove(queue)
     except ValueError:
@@ -171,6 +197,12 @@ def _discard_subscriber(state: RunState, queue: asyncio.Queue) -> None:
 async def _buffered_stream(
     state: RunState, after: int
 ) -> AsyncIterator[str]:
+    """把本地环形缓冲转成 SSE 帧流，支持重放与实时订阅。
+
+    `after` 为客户端已收到的最大 seq。若起点早于缓冲头部，先发一条
+    `RunFailed` 明确告知“缺了一段”，而不是静默从尾部续上。
+    连接断开（取消）时在 `finally` 摘除订阅者。
+    """
     last = max(0, int(after))
     # 重连起点早于缓冲头部：不能静默从尾部继续，否则前端缺一段状态。
     if last > 0 and state.seq > 0 and (
@@ -224,6 +256,11 @@ class _AgentAppHandlers:
         agent_factory: AgentRuntimeFactory,
         transport: Any,
     ) -> None:
+        """保存 app、鉴权/上下文配置、runtime 工厂与事件传输。
+
+        `runs`/`states` 按 `(tenant, thread)` 索引；`states` 与 app.state 共享，
+        供 /metrics、drain 与路由复用。
+        """
         self.app = app
         self.settings = settings
         self.expected = expected
@@ -238,6 +275,7 @@ class _AgentAppHandlers:
         }
 
     def drain_guard(self) -> None:
+        """draining 时对“新运行”类接口返回 503（读接口不调用本方法）。"""
         if self.app.state.draining:
             raise HTTPException(
                 status_code=503,
@@ -276,6 +314,7 @@ class _AgentAppHandlers:
         }
 
     def require_token(self, request: Request) -> None:
+        """校验内部 Bearer token；不匹配抛 401。用常量时间比较防时序侧信道。"""
         header = request.headers.get("authorization", "")
         provided = (
             header[7:].strip() if header.lower().startswith("bearer ") else ""
@@ -290,6 +329,13 @@ class _AgentAppHandlers:
         require_host_handle: bool = True,
         require_workspace_root: bool = True,
     ) -> AgentContext:
+        """验 token + context 签名，解析并校验 `AgentContext`。
+
+        `require_host_handle`/`require_workspace_root` 允许注册类接口放宽
+        handle/根校验（此时还没有目录）。host 走词法兜底，sandbox 要求绝对
+        路径；启用注册表时再用 `ensure_inside` 限制在 `AGENT_WORKSPACE_ROOT`。
+        异常：401（token/签名）、400/403（context/路径非法）。
+        """
         self.require_token(request)
         raw = request.headers.get("x-agent-context", "")
         signature = request.headers.get("x-agent-signature", "")
@@ -346,14 +392,17 @@ class _AgentAppHandlers:
         return context
 
     def key(self, context: AgentContext, thread_id: str) -> tuple[str, str]:
+        """运行索引键：`(归一化租户, thread_id)`，杜绝跨租户读取。"""
         return (_safe_tenant(context.tenant), thread_id)
 
     def event_key(self, context: AgentContext, thread_id: str) -> str:
+        """共享事件传输的 stream 键：`<tenant>:<thread>`。"""
         return f"{_safe_tenant(context.tenant)}:{thread_id}"
 
     def runtime_for(
         self, context: AgentContext, thread_id: str, *, create: bool = True
     ) -> AgentRuntime | None:
+        """取会话对应的 runtime；`create=True` 时按需构造并登记。"""
         key = self.key(context, thread_id)
         runtime = self.runs.get(key)
         if runtime is None and create:
@@ -364,6 +413,7 @@ class _AgentAppHandlers:
     async def drop_runtime(
         self, key: tuple[str, str], runtime: AgentRuntime
     ) -> None:
+        """从索引摘除并关闭 runtime；只有当前登记的就是它时才移除（防误删新实例）。"""
         if self.runs.get(key) is runtime:
             self.runs.pop(key, None)
         try:
@@ -372,6 +422,11 @@ class _AgentAppHandlers:
             pass
 
     def append(self, state: RunState, event: Event) -> int:
+        """给事件分配递增 seq、写入环形缓冲并推送给订阅者，返回该 seq。
+
+        双重上限（字节 + 条数）防长会话把内存撑爆；裁剪只丢弃最旧的帧，
+        客户端若从更早位置重连会收到“缓冲已裁剪”的明确失败帧。
+        """
         state.seq += 1
         state.events.append((state.seq, event))
         state.chars += len(event.model_dump_json())
@@ -410,6 +465,11 @@ class _AgentAppHandlers:
     async def consume(
         self, state: RunState, events: AsyncIterator[Event]
     ) -> None:
+        """后台消费 runtime 事件流：缓冲 + 发布，并在结束时收尾状态。
+
+        挂起（审批/暂停）时保留 runtime 供 resume；否则关闭并移除。
+        取消向上传播；其它异常转成 `RunFailed` 事件后正常收尾。
+        """
         try:
             async for event in events:
                 if _is_suspended(event):
@@ -440,6 +500,11 @@ class _AgentAppHandlers:
         runtime: AgentRuntime,
         events: AsyncIterator[Event],
     ) -> RunState:
+        """为一次运行建立 `RunState` 并启动后台消费任务。
+
+        seq 起点取本地旧状态与共享传输 `latest_seq` 的较大值，保证同一
+        thread 的事件序号跨实例单调；旧状态对应的订阅者不会自动迁移。
+        """
         key = self.key(context, thread_id)
         old = self.states.pop(key, None)
         base_seq = old.seq if old is not None else 0
@@ -467,6 +532,7 @@ class _AgentAppHandlers:
     def buffered_sse(
         self, state: RunState, *, after: int = 0
     ) -> StreamingResponse:
+        """用本地缓冲构造 SSE 响应（单实例路径，带 `id` 供续传）。"""
         return StreamingResponse(
             _buffered_stream(state, after),
             media_type="text/event-stream",
@@ -476,7 +542,14 @@ class _AgentAppHandlers:
     def transport_sse(
         self, event_key: str, *, after: int = 0
     ) -> StreamingResponse:
+        """从共享事件传输按 seq 轮询重放（A2 本地流缺失时的透传路径）。
+
+        以 0.5s 轮询；15s 无数据发心跳注释帧；300s 静默后结束订阅。
+        起点早于已裁剪窗口时先发失败帧并结束，避免前端拼出错误状态。
+        """
+
         async def stream() -> AsyncIterator[str]:
+            """轮询共享传输并转发事件，静默超时后结束。"""
             last = max(0, int(after))
             idle = silent = 0.0
             while True:
@@ -521,6 +594,7 @@ class _AgentAppHandlers:
     def stream_guard(
         self, context: AgentContext, thread_id: str
     ) -> RunState | None:
+        """同一会话已有未结束的流时拒绝新运行（409）；返回现存状态。"""
         state = self.states.get(self.key(context, thread_id))
         if state is not None and not state.done:
             raise HTTPException(
@@ -556,12 +630,14 @@ class _AgentAppHandlers:
             return False, "probe_error"
 
     async def close_runtime(self, runtime: AgentRuntime) -> None:
+        """尽力关闭 runtime；关闭失败不影响调用方（多为一次性临时实例）。"""
         try:
             await runtime.aclose()
         except Exception:  # noqa: BLE001
             pass
 
     def reject_active(self, context: AgentContext, thread_id: str) -> None:
+        """会话运行中/挂起时拒绝会改动其状态的写操作（409）。"""
         state = self.states.get(self.key(context, thread_id))
         if state is not None and not state.done:
             raise HTTPException(
@@ -570,6 +646,7 @@ class _AgentAppHandlers:
             )
 
     def audit_dir(self, context: AgentContext) -> Path:
+        """返回该租户的审计目录（用于直接读取审计/会话索引）。"""
         return Path(
             self.agent_factory.tenant_settings(
                 context
@@ -591,10 +668,17 @@ async def _flush_runtime_audits(app: FastAPI) -> None:
 
 
 def _make_lifespan(acceptor: Any):
+    """构造 FastAPI lifespan：启动 A2L acceptor，退出前排空审计并停线程池。
+
+    需要把运行中的 event loop 存到 `app.state.loop`，供信号处理器跨线程
+    调度 drain 协程。
+    """
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         # 信号处理器在独立线程里调用 handle_exit，必须拿到跑在事件循环里的
         # loop 才能把 drain 协程排进去。
+        """启动 acceptor，退出时停机并排空审计。"""
         _app.state.loop = asyncio.get_running_loop()
         if acceptor is not None:
             acceptor.start()
@@ -611,6 +695,11 @@ def _make_lifespan(acceptor: Any):
 
 
 def _build_server_components(settings: Settings) -> tuple[Any, Any]:
+    """构建共享事件传输与（可选的）A2L acceptor。
+
+    仅当配置了 TLS 证书/私钥或显式启用 host broker 时才创建 acceptor；
+    `enforce` 设备策略会加载设备台账，加载失败直接抛错（不静默降级）。
+    """
     transport = build_event_transport(settings)
     tls = None
     server_fingerprint = ""
@@ -657,6 +746,7 @@ def _build_server_components(settings: Settings) -> tuple[Any, Any]:
 
 
 def _register_healthz(app: FastAPI) -> None:
+    """注册 `/healthz` 存活探针。"""
     @app.get("/healthz")
     async def healthz() -> dict:
         """公开存活探针；只暴露版本，不返回配置或工作区。
@@ -674,6 +764,7 @@ def _register_healthz(app: FastAPI) -> None:
 
 
 def _register_readyz(app: FastAPI, handlers: _AgentAppHandlers) -> None:
+    """注册 `/readyz` 就绪探针。"""
     @app.get("/readyz")
     async def readyz(request: Request) -> Any:
         """就绪探针：依赖不健康就返回 503，让编排把实例摘出流量。"""
@@ -704,6 +795,7 @@ def _register_readyz(app: FastAPI, handlers: _AgentAppHandlers) -> None:
 
 
 def _register_metrics(app: FastAPI, handlers: _AgentAppHandlers) -> None:
+    """注册 `/metrics` Prometheus 导出。"""
     @app.get("/metrics")
     async def metrics(request: Request) -> PlainTextResponse:
         """Prometheus 文本导出；需要内部 token（指标含运行与失败计数）。"""
@@ -716,6 +808,7 @@ def _register_metrics(app: FastAPI, handlers: _AgentAppHandlers) -> None:
 
 
 def _register_meta(app: FastAPI, handlers: _AgentAppHandlers) -> None:
+    """注册 `/v1/meta` 握手信息。"""
     @app.get("/v1/meta")
     async def meta(request: Request) -> dict:
         """A2 握手：需要内部 token，不要求 X-Agent-Context。"""
@@ -737,10 +830,13 @@ def _register_meta(app: FastAPI, handlers: _AgentAppHandlers) -> None:
 def _register_host_workspace(
     app: FastAPI, handlers: _AgentAppHandlers
 ) -> None:
+    """注册 host 工作区：经 A2L 执行 `host.workspace.register` 并回传句柄。"""
+
     @app.post("/v1/host-workspaces/register")
     async def register_host_workspace(request: Request) -> dict[str, Any]:
         # 注册请求还没有目录：workspace 为空，路径校验发生在后续真正带
         # workspace 的请求上（那里同样会走 ensure_inside）。
+        """经 A2L 注册宿主工作区并回传句柄。"""
         context = handlers.context(
             request,
             require_host_handle=False,
@@ -776,6 +872,13 @@ def create_agent_app(
     runtime_factory: Any = AgentRuntime,
     hmac_required: bool | None = None,
 ) -> FastAPI:
+    """构造 A3 Agent Server 的 FastAPI 应用（不启动 uvicorn）。
+
+    参数 `token` 缺省读 `AGENT_INTERNAL_TOKEN`；为空直接拒绝启动（不接受
+    无鉴权实例）。`hmac_required` 为 None 时回退配置，True 时要求已配置
+    `AGENT_INTERNAL_HMAC_KEY`。返回的 app 注册了探针、元数据、host 注册与
+    五组领域路由。
+    """
     settings = settings or get_settings()
     expected = str(token or os.environ.get("AGENT_INTERNAL_TOKEN", "")).strip()
     if not expected:
@@ -907,6 +1010,12 @@ def create_agent_app(
 
 
 def main() -> None:
+    """A3 进程入口：校验 token/HMAC，构造 app 并以 uvicorn 运行。
+
+    非 loopback 绑定强制要求 HMAC 验签（否则 token 持有者可伪造 tenant/
+    workspace/a2l_id）。退出路径：第一次 SIGTERM 或 `/v1/shutdown` 触发
+    drain，第二次 SIGTERM 交给 uvicorn 强制退出。
+    """
     parser = argparse.ArgumentParser(description="UBISmart Agent Server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)
@@ -985,6 +1094,7 @@ def main() -> None:
             return
 
         async def _finish() -> None:
+            """执行 drain、输出结果并请求 uvicorn 退出。"""
             result = await app.state.drain(drain_timeout)
             print(
                 json.dumps(
@@ -999,6 +1109,7 @@ def main() -> None:
         loop.call_soon_threadsafe(lambda: loop.create_task(_finish()))
 
     def handle_exit(sig: Any, frame: Any) -> None:
+        """信号处理：首次请求排空，再次交回原处理器强制退出。"""
         if app.state.draining:
             # 第二次信号：不再等待，交给 uvicorn 原有逻辑强制退出。
             original_handle_exit(sig, frame)

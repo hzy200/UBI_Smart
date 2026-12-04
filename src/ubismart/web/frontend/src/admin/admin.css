@@ -759,3 +759,51 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
     transition-duration: .01ms !important;
   }
 }
+
+/* 技能包管理 */
+.skill-upload {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.skill-upload p { margin: 4px 0 0; }
+
+.skill-card { margin-bottom: 16px; }
+
+.skill-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.skill-head p { margin: 4px 0; }
+
+.skill-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.skill-card .table-card { margin: 0; }
+
+.skill-preview { width: min(880px, 92vw); }
+.skill-preview ul { margin: 8px 0; padding-left: 18px; }
+.skill-md {
+  max-height: 50vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 12px;
+}

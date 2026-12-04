@@ -64,6 +64,12 @@ _STEP_HINTS = {
 
 @dataclass(frozen=True, slots=True)
 class InstructionChunk:
+    """一份指令文件按 Markdown 标题切出的一块。
+
+    `file` 是工作区相对路径，`heading` 是标题栈拼出的层级路径，
+    `level` 是最末级标题的层级，用于排序与去重。
+    """
+
     file: str
     heading: str
     text: str
@@ -79,6 +85,7 @@ def parse_instruction_chunks(text: str, file: str) -> list[InstructionChunk]:
     buffer: list[str] = []
 
     def flush() -> None:
+        """把当前缓冲写成一个块并清空缓冲。"""
         body = "\n".join(buffer).strip()
         if body:
             chunks.append(
@@ -109,10 +116,12 @@ def parse_instruction_chunks(text: str, file: str) -> list[InstructionChunk]:
 
 
 def _tokens(text: str) -> set[str]:
+    """把文本切成小写 token 集合；中文按单字切，便于后续粗粒度匹配。"""
     return set(_TOKEN_RE.findall(str(text or "").lower()))
 
 
 def _path_tokens(paths: list[str] | None) -> set[str]:
+    """把任务路径展开成用于打分的 token（全路径、各级目录名、去扩展名的词干）。"""
     tokens: set[str] = set()
     for path in paths or []:
         text = str(path).strip().replace("\\", "/").lstrip("./")
@@ -135,12 +144,31 @@ def _chunk_score(
     step_tokens: set[str],
     query_tokens: set[str],
 ) -> int:
+    """给一块指令打分：命中任务路径权重最高，其次步骤类型，再次用户查询词。"""
     haystack = f"{chunk.heading}\n{chunk.text}".lower()
     score = 0
     score += 3 * sum(1 for token in path_tokens if token in haystack)
     score += 2 * sum(1 for token in step_tokens if token in haystack)
     score += sum(1 for token in query_tokens if token in haystack)
     return score
+
+
+def _seed_selected(
+    root_chunks: list[InstructionChunk],
+) -> list[InstructionChunk]:
+    """根指令里始终保留安全规则与第一条，避免被检索裁剪掉。"""
+    safety = [
+        chunk
+        for chunk in root_chunks
+        if any(
+            hint in f"{chunk.heading}\n{chunk.text}".lower()
+            for hint in _SAFETY_HINTS
+        )
+    ]
+    selected: list[InstructionChunk] = list(safety)
+    if root_chunks and root_chunks[0] not in selected:
+        selected.append(root_chunks[0])
+    return selected
 
 
 def select_instruction_text(
@@ -175,17 +203,7 @@ def select_instruction_text(
         return text
 
     root_chunks = [chunk for chunk in chunks if "/" not in chunk.file]
-    safety = [
-        chunk
-        for chunk in root_chunks
-        if any(
-            hint in f"{chunk.heading}\n{chunk.text}".lower()
-            for hint in _SAFETY_HINTS
-        )
-    ]
-    selected: list[InstructionChunk] = list(safety)
-    if root_chunks and root_chunks[0] not in selected:
-        selected.append(root_chunks[0])
+    selected = _seed_selected(root_chunks)
 
     path_tokens = _path_tokens(paths)
     step_tokens = set(_STEP_HINTS.get(step_kind, ()))
@@ -231,6 +249,7 @@ def select_instruction_text(
 
 
 def _truncate(text: str, limit: int) -> str:
+    """超出字符上限时截断，并附上「请直接读取原文件」的提示，避免误以为完整。"""
     text = text.strip()
     if len(text) <= limit:
         return text

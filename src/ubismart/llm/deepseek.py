@@ -43,6 +43,10 @@ class DeepSeekChatOpenAI(ChatOpenAI):
 
     @staticmethod
     def _promote_full_reasoning(result: Any) -> Any:
+        """把流式期间暂存的完整推理提升为 `reasoning_content`。
+
+        清理临时键，避免它泄漏进后续请求载荷；非 AIMessage 原样返回。
+        """
         if isinstance(result, AIMessage):
             extra = dict(getattr(result, "additional_kwargs", {}) or {})
             full = extra.pop(_FULL_REASONING_KEY, "")
@@ -51,22 +55,31 @@ class DeepSeekChatOpenAI(ChatOpenAI):
                 result.additional_kwargs = extra
         return result
 
-    def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+    # 覆盖 LangChain Runnable.invoke 的 input 参数名，不能改名。
+    def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:  # noqa: A002
+        """同步调用基类，并把完整 reasoning 内容提升为最终输出。"""
         return self._promote_full_reasoning(
             super().invoke(input, config, **kwargs)
         )
 
-    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+    # 同上：覆盖 Runnable.ainvoke，保持签名一致。
+    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:  # noqa: A002
+        """异步调用基类，并把完整 reasoning 内容提升为最终输出。"""
         return self._promote_full_reasoning(
             await super().ainvoke(input, config, **kwargs)
         )
 
     def _convert_chunk_to_generation_chunk(
         self,
-        chunk: dict,
+        chunk: dict[str, Any],
         default_chunk_class: type,
-        base_generation_info: dict | None,
+        base_generation_info: dict[str, Any] | None,
     ) -> Any:
+        """在转换为 generation 时捕获逐块 `reasoning_content`。
+
+        兼容 OpenAI 原始 `choices` 与包装后的 `chunk.choices` 两种结构；
+        只写 delta 供 UI 实时显示，完整拼接在 `_stream` 里另处理。
+        """
         generation = super()._convert_chunk_to_generation_chunk(
             chunk, default_chunk_class, base_generation_info
         )
@@ -89,6 +102,7 @@ class DeepSeekChatOpenAI(ChatOpenAI):
 
     @staticmethod
     def _reasoning_delta(generation: Any) -> str:
+        """从单个流式 chunk 取出本块新增的推理文本；无则返回空串。"""
         message = getattr(generation, "message", None)
         if isinstance(message, AIMessageChunk):
             value = message.additional_kwargs.get("reasoning_content")
@@ -98,6 +112,7 @@ class DeepSeekChatOpenAI(ChatOpenAI):
 
     @staticmethod
     def _stamp_full_reasoning(generation: Any, parts: list[str]) -> None:
+        """把累计的完整推理写到最后一个 chunk 的临时键上。"""
         message = getattr(generation, "message", None)
         if isinstance(message, AIMessageChunk) and parts:
             message.additional_kwargs[_FULL_REASONING_KEY] = "".join(
@@ -113,6 +128,7 @@ class DeepSeekChatOpenAI(ChatOpenAI):
         stream_usage: bool | None = None,
         **kwargs: Any,
     ) -> Iterator[Any]:
+        """同步流式：缓存一个 chunk，待看到下一块后再决定是否附加完整推理。"""
         parts: list[str] = []
         pending = None
         for generation in super()._stream(
@@ -141,6 +157,7 @@ class DeepSeekChatOpenAI(ChatOpenAI):
         stream_usage: bool | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
+        """异步流式：逻辑同 `_stream`，最后一块附加完整推理。"""
         parts: list[str] = []
         pending = None
         async for generation in super()._astream(
@@ -161,8 +178,12 @@ class DeepSeekChatOpenAI(ChatOpenAI):
             yield pending
 
     def _create_chat_result(
-        self, response: Any, generation_info: dict | None = None
+        self, response: Any, generation_info: dict[str, Any] | None = None
     ) -> Any:
+        """非流式：从原始响应里补回 `reasoning_content` 到 AIMessage。
+
+        兼容 dict 与 pydantic 两种响应对象；解析失败时保留原结果不报错。
+        """
         result = super()._create_chat_result(response, generation_info)
         if isinstance(response, dict):
             choices = response.get("choices") or []
@@ -200,7 +221,13 @@ class DeepSeekChatOpenAI(ChatOpenAI):
         *,
         stop: list[str] | None = None,
         **kwargs: Any,
-    ) -> dict:
+    ) -> dict[str, Any]:
+        """构造请求载荷，把 assistant 的推理回写到 wire messages。
+
+        只有最近一条 assistant 保留真实推理，更早的压成占位符以省输入成本；
+        thinking 模式下所有 assistant 都必须带 `reasoning_content` 字段。
+        wire 与源消息数量不一致时不做改写，避免错位。
+        """
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         try:
             messages = self._convert_input(input_).to_messages()
@@ -276,6 +303,13 @@ def _provider_specs(
     secret_store: SecretStore | None = None,
     provider_name: str = "",
 ) -> list[dict[str, Any]]:
+    """解析并归一化 provider 配置，按 priority 升序返回。
+
+    优先读 `AGENT_LLM_PROVIDERS`；未配置时回退到单个 deepseek 默认项。
+    `provider_name` 非空时只保留同名 provider。密钥依次取内联、环境变量、
+    最后是密钥环（GUI 显式保存的密钥优先于 .env）。任一启用 provider 缺 key
+    或 JSON 非法时抛 `MissingApiKeyError` / `ProviderConfigError`，不静默跳过。
+    """
     store = secret_store or SecretStore()
     raw = str(settings.llm_providers or "").strip()
     if not raw:
@@ -361,6 +395,42 @@ def _provider_specs(
     return sorted(specs, key=lambda spec: spec["priority"])
 
 
+def _reasoning_kwargs(settings: Settings) -> dict[str, Any]:
+    """把可选的推理参数转成 ChatOpenAI 构造参数。
+
+    - `reasoning_effort`：顶层参数，provider 支持时生效；
+    - `reasoning_max_tokens`：放进 `extra_body.max_reasoning_tokens`；
+    - `llm_extra_body`：JSON 对象，合并进 `extra_body`，用于 provider 特有键。
+
+    全部为空时返回 `{}`，不改变既有请求。非法 JSON 静默忽略，避免一个
+    配置笔误让整个 LLM 不可用。
+    """
+    kwargs: dict[str, Any] = {}
+    effort = str(getattr(settings, "reasoning_effort", "") or "").strip()
+    if effort:
+        kwargs["reasoning_effort"] = effort
+    extra: dict[str, Any] = {}
+    try:
+        max_tokens = int(
+            getattr(settings, "reasoning_max_tokens", 0) or 0
+        )
+    except (TypeError, ValueError):
+        max_tokens = 0
+    if max_tokens > 0:
+        extra["max_reasoning_tokens"] = max_tokens
+    raw = str(getattr(settings, "llm_extra_body", "") or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            extra.update(parsed)
+    if extra:
+        kwargs["extra_body"] = extra
+    return kwargs
+
+
 def build_llm(
     settings: Settings,
     *,
@@ -372,12 +442,25 @@ def build_llm(
     governor: Any | None = None,
     secret_store: SecretStore | None = None,
 ) -> Any:
+    """构建 LLM 客户端：单 provider 直返，多 provider 或需计量时包 Router。
+
+    参数：
+        streaming: 是否流式；流式仍带 usage 供审计记账。
+        model_override: 覆盖配置里的模型名。
+        provider_name: 限定到指定 provider。
+        task_type / required_capabilities: 用于过滤不支持该用途的 provider。
+        governor: 注入共享并发池；存在时即使单 provider 也走 Router 以挂租约。
+
+    副作用：配置全局限流器的共享状态文件路径。
+    异常：缺 key / 配置非法 / 无可用 provider 时抛对应错误，绝不静默降级。
+    """
     GLOBAL_LIMITER.configure(settings.resolved_rate_limit_state_path)
     specs = _provider_specs(settings, secret_store, provider_name)
     if provider_name and not specs:
         raise ProviderConfigError(
             f"没有名为 {provider_name!r} 的 provider。"
         )
+    # 空 task_types / capabilities 视为“不限制”；只有显式声明时才做过滤。
     required = set(required_capabilities)
     specs = [
         spec
@@ -419,6 +502,8 @@ def build_llm(
                 streaming=streaming,
                 # 流式响应也带回 usage，运行结束才能在审计里记 token 用量
                 stream_usage=True,
+                # provider 支持时才发送；全空时 kwargs 为空，行为不变。
+                **_reasoning_kwargs(settings),
             )
         )
         names.append(str(spec["name"]))

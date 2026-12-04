@@ -19,6 +19,7 @@ from ubismart.tools.files import LIST_TOOL_NAME, READ_TOOL_NAME
 from ubismart.tools.knowledge import KNOWLEDGE_READ, KNOWLEDGE_SEARCH
 from ubismart.tools.memory import MEMORY_SEARCH
 from ubismart.tools.search import FIND_FILES, SEARCH_CODE
+from ubismart.tools.skills import SKILL_READ_TOOL
 from ubismart.tools.symbols import SYMBOL_SEARCH
 from ubismart.tools.vision import IMAGE_INSPECT
 
@@ -29,6 +30,9 @@ DELEGATE_EXPLORE = "delegate_explore"
 # - search_code / find_files：检索
 # - symbol_search：AST 符号定位（只读）
 # - memory_search：项目长期记忆检索（只读）
+# - document_read / pdf_page_image / image_inspect：只看文档/图像，不执行
+# - knowledge_read / knowledge_search：本 run 的知识产物检索（读宿主拼好的路径）
+# - skill_read：按需读取技能正文，不执行包内脚本
 # 写工具、shell、run_tests 一律不放开 —— 特别是 run_tests 会执行工作区里的代码，
 # 而子智能体的输入包含仓库内容，不能让它获得执行/写入能力。
 EXPLORE_TOOL_NAMES = frozenset(
@@ -45,6 +49,7 @@ EXPLORE_TOOL_NAMES = frozenset(
         MEMORY_SEARCH,
         KNOWLEDGE_READ,
         KNOWLEDGE_SEARCH,
+        SKILL_READ_TOOL,
     }
 )
 

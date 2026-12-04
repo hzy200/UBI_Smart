@@ -17,6 +17,7 @@ SCRIPT = ROOT / "scripts" / "phase_d_smoke.py"
 
 
 def _load():
+    """按文件路径动态加载 smoke 脚本模块，便于直接调用其辅助函数。"""
     spec = importlib.util.spec_from_file_location("phase_d_smoke", SCRIPT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -25,6 +26,7 @@ def _load():
 
 
 def test_help_lists_failure_drill_options() -> None:
+    """脚本 --help 正常退出，并列出 --keep/--timeout 等故障演练选项。"""
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--help"],
         capture_output=True,
@@ -39,6 +41,7 @@ def test_help_lists_failure_drill_options() -> None:
 
 
 def test_free_ports_are_distinct_and_bindable() -> None:
+    """申请到的空闲端口数量正确且互不相同。"""
     module = _load()
     ports = module._free_ports(2)
     assert len(ports) == 2
@@ -46,6 +49,7 @@ def test_free_ports_are_distinct_and_bindable() -> None:
 
 
 def test_clean_env_removes_internal_overrides(monkeypatch) -> None:
+    """清理环境剥掉内部覆盖变量，只保留 PYTHONUNBUFFERED=1 等基础设置。"""
     module = _load()
     monkeypatch.setenv("AGENT_INTERNAL_URL", "http://example.invalid")
     monkeypatch.setenv("AGENT_CONTROL_DB_URL", "sqlite:///x.db")
@@ -56,6 +60,7 @@ def test_clean_env_removes_internal_overrides(monkeypatch) -> None:
 
 
 def test_script_is_valid_python() -> None:
+    """smoke 脚本可被 py_compile 编译（无语法错误）。"""
     if not shutil.which(sys.executable):
         return
     result = subprocess.run(

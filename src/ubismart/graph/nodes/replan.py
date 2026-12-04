@@ -143,6 +143,8 @@ def _last_summary(messages: list[AnyMessage]) -> str:
 
 @dataclass
 class _ReplanDeps:
+    """构造时冻结的依赖：结构化决策模型与两个上限。"""
+
     structured: Any
     max_replans: int
     max_plan_steps: int
@@ -151,6 +153,7 @@ class _ReplanDeps:
 def _replan_head(
     failed: bool, failure_source: str, user_requested: bool
 ) -> str:
+    """生成请求正文的引导句，说明这次重规划是由什么触发的。"""
     if not failed:
         return (
             "用户明确要求重新规划剩余步骤"
@@ -174,6 +177,11 @@ def _replan_request(
     user_requested: bool,
     max_plan_steps: int,
 ) -> tuple[str, str]:
+    """组装重规划的系统提示与用户正文。
+
+    失败入口带失败详情，步进入口带上一步小结；契约存在时把当前契约前置，
+    因为用户 patch 后它应以契约为准。返回 `(system_prompt, user_body)`。
+    """
     if failed:
         prompt = REPLAN_AFTER_FAILURE_PROMPT.format(
             max_steps=max(max_plan_steps - step_idx, 1)
@@ -213,6 +221,11 @@ def _exhausted_update(
     cleared: dict[str, Any],
     plan_version: int,
 ) -> dict[str, Any]:
+    """失败入口耗尽额度时的收尾更新：砍掉剩余步骤并如实结束。
+
+    必须返回一个改过的 plan；返回空字典会被路由送回 act 重试一个已经
+    确定做不成的步骤，形成死循环。
+    """
     # 从「修复用尽」进来时，额度用尽就等于没辙了 —— 砍掉剩余步骤，
     # 让任务如实收尾。**必须返回一个改过的 plan**：返回 {} 会被路由送回 act，
     # 而这一步已经确定做不成，那就成了死循环。
@@ -238,6 +251,12 @@ def _apply_decision(
     max_plan_steps: int,
     plan_version: int,
 ) -> dict[str, Any]:
+    """把模型的重规划决定落到 state。
+
+    只替换 `plan[:step_idx]` 之后的剩余步骤，已完成的既成事实不动。失败入口
+    换了新做法时额外重置 `retry`/`tool_rounds`/旧质量关结论，但**不清
+    `same_failure_count`/`last_failure_signature`**，让停滞检测跨 replan 继续累积。
+    """
     if not decision.revise and not failed:
         # 步进入口说“不用改”也要计入额度：否则每个步进都会固定多一次
         # 模型调用。返回里没有 plan，所以不会触发 PlanRevised；也不递增
@@ -281,6 +300,12 @@ def _apply_decision(
 async def _replan_impl(
     state: AgentState, config: RunnableConfig, deps: _ReplanDeps
 ) -> dict[str, Any]:
+    """replan 的主体：判定入口、检查额度、按需调用模型并应用决定。
+
+    两个入口各自结算额度（失败用 `replan_count`、步进用 `tweak_count`）。
+    步进入口在额度耗尽或模型失败时返回空更新以沿用原计划；失败入口没有退路，
+    只能砍掉剩余步骤收尾。模型异常一律降级，不拖垮整张图。
+    """
     plan = [step for step in (state.get("plan") or []) if step]
     kinds = align_kinds(plan, state.get("plan_kinds"))
     step_idx = state.get("step_idx", 0)
@@ -365,6 +390,11 @@ def make_replan_node(
     max_replans: int,
     max_plan_steps: int,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """构造 replan 节点。
+
+    `max_replans` 是两个入口各自的上限；`max_plan_steps` 与 planner 一致，
+    用于限制剩余步骤数量、保持 recursion limit 推导成立。返回 async 节点。
+    """
     structured = with_json_output(llm, ReplanDecision).with_retry(stop_after_attempt=2)
     deps = _ReplanDeps(
         structured=structured,
@@ -373,6 +403,7 @@ def make_replan_node(
     )
 
     async def replan(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """图节点入口：执行重规划，并在计划变化时保留 `write_expected`。"""
         update = await _replan_impl(state, config, deps)
         # replan 可以删掉剩余实现步，但不能把“任务本来需要写代码”一起删掉；
         # 否则收尾护栏会误以为这是只读任务。只有计划真的变了才写回该键，

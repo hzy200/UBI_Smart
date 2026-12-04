@@ -2,6 +2,11 @@
 
 生产桌面应换成托盘/本地面板；这里先提供 stdin 与可注入回调，保证
 grant.request 走本地人工确认，而不是由服务端直接放行。
+
+这是 T4 的关键闸门：**服务端请求不等于授权**。grant 的 scope/verbs/TTL
+只能由本地用户确认，A2L 绝不能让服务端（或服务端诱导的提示注入）替用户
+点“同意”。所有实现都遵守“默认拒绝、失败/关闭窗口即拒绝”的 fail closed
+原则。
 """
 
 from __future__ import annotations
@@ -33,11 +38,13 @@ _VERB_LABELS = {
 
 
 def _verb_text(verbs: list[str]) -> str:
+    """把动词列表翻成中文展示文本；未知动词原样显示不隐藏。"""
     labels = [_VERB_LABELS.get(v, str(v)) for v in verbs]
     return "、".join(labels) if labels else "（未说明）"
 
 
 def _ttl_text(ttl_s: int) -> str:
+    """把 TTL 秒数格式化成“仅本次/小时/分钟/秒”，便于用户判断范围。"""
     if ttl_s <= 0:
         return "仅本次请求"
     if ttl_s % 3600 == 0:
@@ -50,24 +57,42 @@ ConsentCallback = Callable[[Frame], bool | Awaitable[bool]]
 
 
 class ConsentProvider(Protocol):
-    async def ask(self, request: Frame) -> bool: ...
+    """本地同意提供者的统一接口：给定 grant.request，返回是否允许。"""
+
+    async def ask(self, request: Frame) -> bool:
+        """返回是否允许该 grant 请求；实现方决定交互方式。"""
+        ...
 
 
 class AutoConsent:
-    """测试/演示用；生产不要默认使用。"""
+    """测试/演示用；生产不要默认使用。
+
+    恒返回固定值，不弹 UI。仅用于自动化测试或受控演示，`allow=True` 会让
+    任何请求直接通过，因此不得成为生产默认（外层会打印警告）。
+    """
 
     def __init__(self, allow: bool = True) -> None:
+        """保存固定的放行结果。"""
         self.allow = bool(allow)
 
     async def ask(self, request: Frame) -> bool:
+        """直接返回预设结果。"""
         return self.allow
 
 
 class CallbackConsent:
+    """把同意交给注入回调；回调可同步或异步返回布尔值。
+
+    便于桌面面板/测试注入自定义逻辑；回调异常会向上传播，不会静默放行。
+    """
+
     def __init__(self, callback: ConsentCallback) -> None:
+        """保存同意回调。"""
         self.callback = callback
 
     async def ask(self, request: Frame) -> bool:
+        """调用回调并等待（如需）其结果，统一转成 bool。"""
+
         result = self.callback(request)
         if inspect.isawaitable(result):
             return bool(await result)
@@ -82,9 +107,15 @@ class TkConsent:
     """
 
     async def ask(self, request: Frame) -> bool:
+        """在线程中弹窗询问，避免阻塞事件循环；等待结果并转 bool。"""
         return await asyncio.to_thread(self._ask_sync, request)
 
     def _ask_sync(self, request: Frame) -> bool:
+        """同步弹出授权对话框并执行模态循环；任何异常都按拒绝处理。
+
+        只读 `grant.request` 里的字段渲染，不去访问工作区文件，避免展示过程
+        本身触发副作用或泄漏额外信息。
+        """
         try:
             import tkinter as tk
             from tkinter import font as tkfont
@@ -126,6 +157,7 @@ class TkConsent:
         reason: str,
         sensitive: bool,
     ) -> None:
+        """搭建对话框控件；只写 `result["allow"]`，不返回其它状态。"""
         bg = "#f4f6fb"
         card = "#ffffff"
         text = "#1d2433"
@@ -168,6 +200,7 @@ class TkConsent:
         box.pack(fill="both", expand=True, pady=(12, 0))
 
         def row(label: str, value: str, *, mono: bool = False) -> None:
+            """在卡片里追加一行标签–值展示。"""
             line = tk.Frame(box, bg=card)
             line.pack(fill="x", pady=3)
             tk.Label(
@@ -224,12 +257,14 @@ class TkConsent:
         ).pack(side="left")
 
         def _allow() -> None:
+            """确认勾选后置为允许并关闭窗口。"""
             if not confirmed.get():
                 return
             result["allow"] = True
             root.destroy()
 
         def _deny() -> None:
+            """置为拒绝并关闭窗口。"""
             result["allow"] = False
             root.destroy()
 
@@ -278,7 +313,12 @@ class TkConsent:
 
 
 class RemoteConsent:
-    """把授权请求转到桌面 A2，由聊天界面里的按钮决定。"""
+    """把授权请求转到桌面 A2，由聊天界面里的按钮决定。
+
+    仅经内部 loopback 访问桌面桥，不走系统代理；轮询到 allowed/denied/
+    missing 才落定，超时或异常一律按拒绝（fail closed）。注意：最终判定
+    仍在用户手中，这里只是把“同意 UI”托管到前端，不降低本地闸门性质。
+    """
 
     def __init__(
         self,
@@ -288,6 +328,7 @@ class RemoteConsent:
         poll_s: float = 0.5,
         timeout_s: float = 600.0,
     ) -> None:
+        """保存桥地址、令牌与轮询/超时参数，并禁用系统代理。"""
         self.base_url = str(base_url or "").rstrip("/")
         self.token = str(token or "")
         self.poll_s = max(0.1, float(poll_s))
@@ -298,9 +339,11 @@ class RemoteConsent:
         )
 
     async def ask(self, request: Frame) -> bool:
+        """在线程中发起桥接请求并轮询结果，避免阻塞事件循环。"""
         return await asyncio.to_thread(self._ask_sync, request)
 
     def _ask_sync(self, request: Frame) -> bool:
+        """POST 授权请求后轮询状态；超时/网络错误均返回 False。"""
         payload = dict(request.payload or {})
         body = json.dumps(
             {
@@ -359,9 +402,14 @@ class RemoteConsent:
 
 
 class StdinConsent:
-    """在 A2L 子进程的控制台里询问 y/N；不阻塞事件循环。"""
+    """在 A2L 子进程的控制台里询问 y/N；不阻塞事件循环。
+
+    只把用户显式输入 `y/yes` 视为允许，其余（含直接回车/空输入）都按拒绝，
+    符合“默认拒绝”的 fail closed 语义。
+    """
 
     async def ask(self, request: Frame) -> bool:
+        """打印授权摘要并等待控制台输入；在独立线程读取以免卡住循环。"""
         payload = dict(request.payload or {})
         scope = payload.get("scope") or []
         verbs = payload.get("verbs") or []

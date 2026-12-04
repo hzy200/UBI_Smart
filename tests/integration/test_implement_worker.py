@@ -24,14 +24,18 @@ class _SlowLLM:
     """一直不返回，用于验证宿主取消时 worktree 仍会被清理。"""
 
     def bind_tools(self, tools):  # noqa: ANN001
+        """原样返回自身，保持 LangChain 的工具绑定链式调用。"""
         return self
 
     async def ainvoke(self, messages, config=None):  # noqa: ANN001
+        """长时间休眠，模拟永不返回的模型调用以便测试取消。"""
         await asyncio.sleep(30)
         return AIMessage(content="不应该走到这里")
 
 
 class _FakeLLM:
+    """按脚本返回一次 file_edit 工具调用，再回应「完成」的假模型。"""
+
     def __init__(
         self,
         *,
@@ -40,6 +44,7 @@ class _FakeLLM:
         new: str = "VALUE = 2",
         call_id: str = "c1",
     ) -> None:
+        """记录要编辑的文件、替换前后内容与调用 id。"""
         self.calls = 0
         self.path = path
         self.old = old
@@ -47,10 +52,12 @@ class _FakeLLM:
         self.call_id = call_id
 
     def bind_tools(self, tools):  # noqa: ANN001
+        """记下可用工具并返回自身，供 worker 的工具循环调用。"""
         self.tools = tools
         return self
 
     async def ainvoke(self, messages, config=None):  # noqa: ANN001
+        """第一次返回 file_edit 工具调用，之后返回「完成」。"""
         self.calls += 1
         if self.calls == 1:
             return AIMessage(
@@ -73,6 +80,7 @@ class _FakeLLM:
 
 @pytest.mark.wsl
 def test_implement_worker_creates_a_clean_patch(require_wsl) -> None:  # noqa: ANN001
+    """worker 在独立 worktree 改文件后产出只含源码、可 apply 的补丁并清理 worktree。"""
     sandbox = require_wsl
     root = sandbox.run("mktemp -d /tmp/agent-implement-XXXXXX").stdout.strip()
     assert root
@@ -138,6 +146,7 @@ def test_implement_worker_creates_a_clean_patch(require_wsl) -> None:  # noqa: A
 
 @pytest.mark.wsl
 def test_second_write_wave_is_seeded_from_the_first(require_wsl) -> None:  # noqa: ANN001
+    """第二波用前一波合并后的树作基线，补丁只含新增改动（不含第一波）。"""
     sandbox = require_wsl
     root = sandbox.run("mktemp -d /tmp/agent-sequential-XXXXXX").stdout.strip()
     assert root
@@ -271,6 +280,7 @@ def test_concurrent_implement_workers_ignore_agent_state(require_wsl) -> None:  
         )
 
         async def run_both():
+            """并发运行两个 worker，返回各自结果。"""
             return await asyncio.gather(
                 alpha(
                     {
@@ -376,6 +386,7 @@ def test_write_orchestration_smoke_with_agent_state_present(require_wsl) -> None
         patch_path = f"{root}/.agent/patches/t1.patch"
 
         async def runner(task, **_kwargs):
+            """固定返回成功的 worker 结果，补丁指向预置的 t1.patch。"""
             return WorkerResult(
                 task_id=str(task["id"]),
                 role="implement",
@@ -483,6 +494,7 @@ def test_merged_patch_takes_snapshots_so_undo_can_restore(require_wsl) -> None: 
         patch_path = f"{root}/.agent/patches/t1.patch"
 
         async def runner(task, **_kwargs):
+            """固定返回成功的 worker 结果，补丁指向预置的 t1.patch。"""
             return WorkerResult(
                 task_id=str(task["id"]),
                 role="implement",
@@ -635,6 +647,7 @@ def test_host_cancellation_still_removes_the_worktree(require_wsl) -> None:  # n
         )
 
         async def run_and_cancel() -> None:
+            """启动 worker，等 worktree 建出后 cancel，断言抛出 CancelledError。"""
             task = asyncio.create_task(
                 runner(
                     {

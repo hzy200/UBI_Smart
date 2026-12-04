@@ -28,6 +28,8 @@ _LOCAL_USER = "local"
 
 @dataclass
 class DesktopServer:
+    """同进程桌面服务句柄：持有 FastAPI app、uvicorn server 与工作区锁。"""
+
     app: Any
     token: str
     host: str
@@ -38,10 +40,12 @@ class DesktopServer:
 
     @property
     def url(self) -> str:
+        """窗口加载地址；token 放在 fragment，不进访问日志/Referer。"""
         # token 放在 fragment 里，不会出现在服务端访问日志/Referer。
         return f"http://{self.host}:{self.port}/#token={self.token}"
 
     def stop(self) -> None:
+        """请求 uvicorn 退出、等待线程结束并释放工作区锁（可重复调用）。"""
         try:
             self.server.should_exit = True
         except Exception:  # noqa: BLE001 - 关闭失败不应掩盖原异常
@@ -53,6 +57,10 @@ class DesktopServer:
 
 
 def _ephemeral_auth() -> tuple[str, AuthConfig]:
+    """生成一次性随机 token 与只认该 token 的认证配置。
+
+    不启用匿名 loopback，避免同机其它进程直接调用 API。
+    """
     token = secrets.token_urlsafe(32)
     return token, AuthConfig(
         tokens={token: _LOCAL_USER},
@@ -61,6 +69,11 @@ def _ephemeral_auth() -> tuple[str, AuthConfig]:
 
 
 def _wait_started(server: Any, timeout_s: float = 15.0) -> None:
+    """轮询 uvicorn `server.started`，超时或进程提前退出则抛错。
+
+    Raises:
+        RuntimeError: 在 `timeout_s` 内未完成启动，或进程已退出。
+    """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if getattr(server, "started", False):
@@ -72,6 +85,11 @@ def _wait_started(server: Any, timeout_s: float = 15.0) -> None:
 
 
 def _actual_port(server: Any) -> int:
+    """从 uvicorn 已绑定的 socket 取实际端口（`port=0` 时用）。
+
+    Raises:
+        RuntimeError: 找不到任何已绑定 socket。
+    """
     for candidate in getattr(server, "servers", ()) or ():
         for socket in getattr(candidate, "sockets", ()) or ():
             try:
@@ -82,6 +100,7 @@ def _actual_port(server: Any) -> int:
 
 
 def _cancel_all(server: DesktopServer) -> None:
+    """调用桌面专用 `/api/desktop/cancel_all` 取消在跑任务（关窗前用）。"""
     request = urllib.request.Request(
         f"http://127.0.0.1:{server.port}/api/desktop/cancel_all",
         data=json.dumps({}).encode("utf-8"),
@@ -103,7 +122,22 @@ def start_server(
     port: int = 0,
     acquire_lock: bool = True,
 ) -> DesktopServer:
-    """启动 loopback 本地服务；返回可关闭的句柄。"""
+    """启动 loopback 本地服务；返回可关闭的句柄。
+
+    Args:
+        settings: 覆盖默认设置；为空时读全局配置。
+        workspace: 覆盖 WSL 工作区。
+        allow_write: 是否允许会话选择写模式。
+        port: 监听端口，0 表示由系统分配。
+        acquire_lock: 是否占用工作区/数据目录锁（保证单实例）。
+
+    Returns:
+        已完成健康检查的 `DesktopServer`。
+
+    Raises:
+        RuntimeError: 已有实例占用同一工作区，或服务启动/健康检查失败。
+            启动失败时会尽力停掉线程并释放锁，不留半启动状态。
+    """
     import uvicorn
 
     settings = settings or get_settings()
@@ -182,7 +216,14 @@ def run_desktop(
     allow_write: bool = False,
     port: int = 0,
 ) -> None:
-    """启动本地服务与 pywebview 窗口；窗口关闭后停止服务。"""
+    """启动本地服务与 pywebview 窗口；窗口关闭后停止服务。
+
+    Returns:
+        None；阻塞到窗口关闭，随后在 `finally` 中停止服务并释放锁。
+
+    Raises:
+        RuntimeError: 未安装 pywebview（需 `desktop` extra）。
+    """
     try:
         import webview
     except ImportError as exc:  # pragma: no cover - 取决于可选依赖
@@ -212,7 +253,9 @@ def run_desktop(
         def on_closing() -> bool:
             # 取消运行放到后台；关闭事件本身必须立刻返回，否则
             # Windows 会把窗口标记为“未响应”。
+            """窗口关闭回调：后台取消运行并立即允许关闭。"""
             def cancel_later() -> None:
+                """后台取消所有桌面运行；清理失败不阻塞关窗。"""
                 try:
                     _cancel_all(desktop)
                 except Exception:  # noqa: BLE001 - 关窗不能被清理失败卡死

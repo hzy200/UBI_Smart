@@ -1,8 +1,9 @@
 # ADR-0022：协作开发止步于 sandbox 侧，host 侧只用 Git 交换代码
 
-- **Status**：proposed
+- **Status**：accepted
 - **Date**：2026-10-28
 - **Deciders**：项目作者
+- **Note**：2026-12-01 状态由 proposed 更新为 accepted（决策原文即「即日生效」，无待决项）。
 - **Owner**：项目作者
 
 ## Context

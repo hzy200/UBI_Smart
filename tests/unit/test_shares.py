@@ -17,6 +17,7 @@ from ubismart.web.shares import build_share_payload, render_share_html
 
 
 def _settings(tmp_path: Path) -> Settings:
+    """构造带临时控制库与数据目录的 Settings，供分享端到端用例。"""
     return Settings(
         _env_file=None,
         deepseek_api_key="sk-test",
@@ -29,6 +30,7 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 def test_share_payload_redacts_paths_tools_and_system() -> None:
+    """分享载荷丢掉 system 消息与工具原始输出，路径替换为 <workspace>。"""
     payload = build_share_payload(
         [
             {"role": "user", "text": "看看 /tmp/ws/app.py"},
@@ -60,6 +62,7 @@ def test_share_payload_redacts_paths_tools_and_system() -> None:
 
 
 def test_render_share_html_escapes_model_text() -> None:
+    """标题与消息里的模型文本必须经 HTML 转义，阻断匿名页的 XSS。"""
     html = render_share_html(
         {
             "title": "<script>alert(1)</script>",
@@ -76,6 +79,7 @@ def test_render_share_html_escapes_model_text() -> None:
 
 
 def test_share_store_expiry_and_revoke(tmp_path) -> None:
+    """分享链接可计数访问；撤销或过期后 resolve 返回 None，列表标记失效。"""
     store = ControlStore(_settings(tmp_path).control_db_url)
     try:
         shares = ShareStore(store.engine)
@@ -114,6 +118,7 @@ def test_share_store_expiry_and_revoke(tmp_path) -> None:
 
 
 def test_share_api_creates_redacted_public_page(tmp_path) -> None:
+    """端到端：保存转录 -> 生成分享页 -> 公开页已脱敏且 noindex -> 撤销后 404。"""
     settings = _settings(tmp_path)
     client = TestClient(web_app.create_app(settings))
     saved = client.post(

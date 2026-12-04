@@ -20,13 +20,16 @@ class _FakeFs:
     """内存版 SandboxFs：`write_text` / `read_text` 与真实实现同签名。"""
 
     def __init__(self, files: dict[str, str]) -> None:
+        """保存内存文件表。"""
         self.files = files
 
     def write_text(self, path: str, content: str) -> int:
+        """写入内存文件并返回长度。"""
         self.files[str(path)] = content
         return len(content)
 
     def read_text(self, path: str, *, max_bytes: int) -> str:
+        """读取内存文件，缺失时抛 OSError。"""
         if str(path) not in self.files:
             raise OSError(f"no such file: {path}")
         return self.files[str(path)]
@@ -43,10 +46,12 @@ def fake_fs(monkeypatch) -> dict[str, str]:
 
 
 def _journal() -> MergeJournal:
+    """构造使用假沙箱的合并日志。"""
     return MergeJournal(object(), "/ws")
 
 
 def test_open_then_close_leaves_nothing(fake_fs: dict[str, str]) -> None:
+    """登记开/关成对：open 后 load 与 notice 有内容，close 后彻底清空。"""
     journal = _journal()
     journal.open_batch(
         [{"task_id": "t1", "patch_path": "/ws/.agent/patches/t1.patch",
@@ -61,6 +66,7 @@ def test_open_then_close_leaves_nothing(fake_fs: dict[str, str]) -> None:
 
 
 def test_notice_lists_tasks_and_files(fake_fs: dict[str, str]) -> None:
+    """中断提示要列出涉事任务、文件，并给出 `agent undo` 的恢复指引。"""
     journal = _journal()
     journal.open_batch(
         [
@@ -77,6 +83,7 @@ def test_notice_lists_tasks_and_files(fake_fs: dict[str, str]) -> None:
 def test_corrupt_or_missing_journal_is_treated_as_empty(
     fake_fs: dict[str, str],
 ) -> None:
+    """登记损坏或缺失一律当空处理（fail-open 到“无需对账”），不能因坏文件起不来。"""
     journal = _journal()
     assert journal.load() == []
 
@@ -88,6 +95,7 @@ def test_corrupt_or_missing_journal_is_treated_as_empty(
 
 
 def test_disabled_journal_is_a_noop() -> None:
+    """缺 fs 或根路径为空时登记被禁用：所有操作都是空操作，不落盘也不报错。"""
     for journal in (MergeJournal(None, "/ws"), MergeJournal(object(), "")):
         assert journal.enabled is False
         journal.open_batch([{"task_id": "t1"}])
@@ -103,15 +111,19 @@ def test_flush_registers_before_and_clears_after(
     events: list[str] = []
 
     class _RecordingJournal(MergeJournal):
+        """记录 open/close 事件并转发父类。"""
         def open_batch(self, records):  # noqa: ANN001, ANN202
+            """记录批次大小后调用父类登记。"""
             events.append(f"open:{len(records)}")
             super().open_batch(records)
 
         def close(self) -> None:
+            """记录关闭事件后调用父类清理。"""
             events.append("close")
             super().close()
 
     async def _fake_merge(sandbox, root, records, *, allow_overlap=False):  # noqa: ANN001
+        """断言合并期间登记可见并返回合并成功。"""
         events.append("merge")
         # 合并进行中必须能看到登记已经落盘。
         assert _journal().load()
@@ -147,7 +159,9 @@ def test_flush_registers_before_and_clears_after(
 def test_merge_exception_keeps_registration(
     fake_fs: dict[str, str], monkeypatch
 ) -> None:
+    """合并中途抛异常时登记必须保留，供下次启动对账；不能提前清掉现场。"""
     async def _broken_merge(*_a, **_k):  # noqa: ANN002, ANN003
+        """模拟合并中途抛错。"""
         raise RuntimeError("apply 中途失败")
 
     import ubismart.orchestrator.merge_queue as queue_module
@@ -174,7 +188,9 @@ def test_merge_exception_keeps_registration(
 def test_cancelled_merge_keeps_registration(
     fake_fs: dict[str, str], monkeypatch
 ) -> None:
+    """取消（CancelledError）同样算未收尾：登记要留下，避免合并状态丢失。"""
     async def _cancelled_merge(*_a, **_k):  # noqa: ANN002, ANN003
+        """模拟合并被取消。"""
         raise asyncio.CancelledError
 
     import ubismart.orchestrator.merge_queue as queue_module
@@ -200,7 +216,9 @@ def test_cancelled_merge_keeps_registration(
 def test_finalize_failure_keeps_registration(
     fake_fs: dict[str, str], monkeypatch
 ) -> None:
+    """合并成功但收尾回调失败时，整批仍算未完成，登记不能提前清空。"""
     async def _fake_merge(sandbox, root, records, **_kwargs):  # noqa: ANN001
+        """返回合并成功，供 finalize 失败测试使用。"""
         return {
             str(record["task_id"]): (True, "", ["snap"])
             for record in records
@@ -215,6 +233,7 @@ def test_finalize_failure_keeps_registration(
     queue.add({"task_id": "t1", "files": ["a.py"]})
 
     def _broken_finalize(_record: dict) -> None:
+        """模拟 finalize 抛错。"""
         raise RuntimeError("finalize 失败")
 
     with pytest.raises(RuntimeError):

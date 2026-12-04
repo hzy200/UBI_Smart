@@ -10,7 +10,19 @@ from ubismart.web.auth import AuthConfig, AuthUser
 
 
 def current_user(request: Request) -> AuthUser:
-    """从 app.state 读取认证配置，避免把 token 表放进依赖闭包。"""
+    """解析当前请求的身份，并完成 PAT scope 与 CSRF 校验。
+
+    从 `app.state.auth` 读取认证配置，避免把 token 表放进依赖闭包导致
+    每个路由各自持有一份。校验顺序：认证 → 个人访问令牌最小 scope →
+    Cookie 身份的 CSRF；任一失败即抛出 401/403，服务端始终是权限事实源。
+
+    参数:
+        request: FastAPI 请求对象。
+    返回:
+        已认证的 `AuthUser`。
+    异常:
+        HTTPException: 401（未认证）或 403（PAT/CSRF 不足）。
+    """
     config: AuthConfig = request.app.state.auth
     user = config.user_from_request(request)
     config.authorize_pat(request, user)

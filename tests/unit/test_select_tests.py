@@ -13,6 +13,7 @@ SCRIPT = ROOT / "scripts" / "select_tests.py"
 
 
 def _load():
+    """动态加载 scripts/select_tests.py 并返回模块。"""
     spec = importlib.util.spec_from_file_location("select_tests", SCRIPT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -23,12 +24,14 @@ def _load():
 
 
 def _write(root: Path, relpath: str, content: str = "") -> None:
+    """在临时仓库中写入相对路径文件并自动建父目录。"""
     path = root / relpath
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
 
 
 def _repo(tmp_path: Path) -> Path:
+    """搭建带导入关系的临时仓库，供增量选择测试使用。"""
     _write(tmp_path, "src/pkg/__init__.py")
     _write(tmp_path, "src/pkg/core.py", "VALUE = 1\n")
     _write(
@@ -63,6 +66,7 @@ def _repo(tmp_path: Path) -> Path:
 
 
 def test_module_for_path_handles_packages() -> None:
+    """源码路径映射到模块名：`__init__.py` 归到包本身，非源码返回 None。"""
     module = _load()
     assert module._module_for_path("src/pkg/core.py") == "pkg.core"
     assert module._module_for_path("src/pkg/__init__.py") == "pkg"
@@ -70,6 +74,7 @@ def test_module_for_path_handles_packages() -> None:
 
 
 def test_low_level_change_selects_transitive_tests(tmp_path) -> None:
+    """改动底层模块时，沿导入图选中直接与间接依赖它的测试，不选无关测试。"""
     module = _load()
     root = _repo(tmp_path)
     plan = module.select(root, ["src/pkg/core.py"])
@@ -81,6 +86,7 @@ def test_low_level_change_selects_transitive_tests(tmp_path) -> None:
 
 
 def test_package_init_change_selects_submodule_tests(tmp_path) -> None:
+    """改包的 `__init__` 会波及该包全部子模块的使用方。"""
     module = _load()
     root = _repo(tmp_path)
     plan = module.select(root, ["src/pkg/__init__.py"])
@@ -91,6 +97,7 @@ def test_package_init_change_selects_submodule_tests(tmp_path) -> None:
 
 
 def test_changed_test_runs_itself(tmp_path) -> None:
+    """被直接修改的测试文件本身必须被选中。"""
     module = _load()
     root = _repo(tmp_path)
     plan = module.select(root, ["tests/unit/test_service.py"])
@@ -100,6 +107,7 @@ def test_changed_test_runs_itself(tmp_path) -> None:
 
 
 def test_docs_only_change_runs_nothing(tmp_path) -> None:
+    """只改文档不需要跑测试：选定为空且不生成命令。"""
     module = _load()
     root = _repo(tmp_path)
     plan = module.select(root, ["docs/guide.md"])
@@ -110,6 +118,7 @@ def test_docs_only_change_runs_nothing(tmp_path) -> None:
 
 
 def test_test_infrastructure_falls_back(tmp_path) -> None:
+    """改测试基础设施/CI/评测时保守回退到快反馈全量（命令带 `-m`）。"""
     module = _load()
     root = _repo(tmp_path)
 
@@ -126,6 +135,7 @@ def test_test_infrastructure_falls_back(tmp_path) -> None:
 
 
 def test_deleted_source_falls_back(tmp_path) -> None:
+    """被删除的源文件无法建边，直接回退保守范围。"""
     module = _load()
     root = _repo(tmp_path)
     plan = module.select(root, ["src/pkg/removed.py"])
@@ -133,6 +143,7 @@ def test_deleted_source_falls_back(tmp_path) -> None:
 
 
 def test_unmapped_source_falls_back(tmp_path) -> None:
+    """没有任何测试映射到的源文件也回退，避免漏测。"""
     module = _load()
     root = _repo(tmp_path)
     _write(root, "src/pkg/orphan.py", "X = 1\n")
@@ -142,6 +153,7 @@ def test_unmapped_source_falls_back(tmp_path) -> None:
 
 
 def test_parse_imports_handles_relative_imports(tmp_path) -> None:
+    """相对导入（`from .core`、`from . import service`）能解析成绝对模块名。"""
     module = _load()
     root = _repo(tmp_path)
     _write(
@@ -158,6 +170,7 @@ def test_parse_imports_handles_relative_imports(tmp_path) -> None:
 
 
 def _git(repo: Path, *args: str) -> None:
+    """在指定仓库执行 git 命令并断言成功。"""
     subprocess.run(
         [
             "git",
@@ -175,6 +188,7 @@ def _git(repo: Path, *args: str) -> None:
 
 
 def test_changed_paths_includes_worktree_and_untracked(tmp_path) -> None:
+    """worktree 模式包含未提交改动与未跟踪文件；staged 模式只看暂存区。"""
     module = _load()
     root = _repo(tmp_path)
     _git(root, "init", "-q")
@@ -197,6 +211,7 @@ def test_changed_paths_includes_worktree_and_untracked(tmp_path) -> None:
 
 
 def test_cli_help_is_available() -> None:
+    """脚本能作为 CLI 启动，帮助信息里暴露 `--base` 与 `--exec`。"""
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--help"],
         capture_output=True,

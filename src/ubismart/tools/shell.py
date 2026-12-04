@@ -20,6 +20,7 @@ from ubismart.sandbox.fs import SandboxFs, SandboxFsError
 from ubismart.sandbox.pathguard import SandboxPathError, ensure_inside
 from ubismart.sandbox.policy import CommandLevel, classify
 from ubismart.sandbox.wsl_exec import WslSandbox, resolve_workspace
+from ubismart.security.lab_network import lab_network_from_settings
 from ubismart.security.secrets import redact_secrets
 from ubismart.tools.artifacts import ShellArtifact, pack
 
@@ -39,6 +40,8 @@ SHELL_TOOL_DESCRIPTION = """\
 
 
 class ShellInput(BaseModel):
+    """`shell_exec` 的参数；`command` 是模型给出的单条非交互式 bash 命令。"""
+
     command: str = Field(description="要执行的 bash 命令，单条、非交互式")
     reason: str = Field(description="执行这条命令的意图，一句话说明")
     cwd: str | None = Field(
@@ -53,12 +56,26 @@ def build_shell_tool(
     *,
     read_cache: MutableMapping[str, bytes] | None = None,
 ) -> BaseTool:
+    """构建 `shell_exec` 工具。
+
+    参数：
+    - `settings`：提供读取拒绝规则、输出/捕获上限与网络实验开关。
+    - `sandbox`：命令执行器，工作目录限定在工作区。
+    - `read_cache`：可选的 run 级读缓存；非只读命令执行后会清空，
+      防止后续 `file_read` 读到命令改动前的旧内容。
+
+    返回：一个 `BaseTool`。命令分级只用于回报，真正的放行/拒绝在
+    `approval_gate` 与工具节点统一完成，这里不重复判定。
+    """
     workspace = resolve_workspace(settings, sandbox)
 
     def _run(command: str, reason: str, cwd: str | None = None) -> str:
         # 等级只用于回报（前端着色、审计记账），不在这里拦
+        """执行命令并返回统一文本；先做分级回报与工作目录校验。"""
         level = classify(
-            command, read_deny_globs=settings.read_deny_globs
+            command,
+            read_deny_globs=settings.read_deny_globs,
+            lab_network=lab_network_from_settings(settings),
         ).level
 
         try:

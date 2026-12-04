@@ -17,6 +17,10 @@ FRONTEND = ROOT / "src" / "ubismart" / "web" / "frontend"
 
 
 def main() -> int:
+    """定位 node、确认前端依赖已安装后调用 ``esbuild.mjs``。
+
+    返回 esbuild 的退出码；找不到 node 或缺依赖时返回 2，且不执行构建。
+    """
     node = shutil.which("node") or shutil.which("node.exe")
     if node is None:
         print("未找到 node；请安装 Node.js 18+")

@@ -20,9 +20,11 @@ _RULES_REMOVE_OPTION = typer.Option(
 )
 
 def _split_allow_rules(raw: str) -> list[str]:
+    """把逗号分隔的规则串拆成去空白、去空项的列表。"""
     return [item.strip() for item in str(raw or "").split(",") if item.strip()]
 
 def _read_env_allow_rules(path: Path, fallback: str) -> list[str]:
+    """读取 .env 里的 AGENT_ALLOW_RULES；缺失或读失败时回退到 fallback。"""
     if path.exists():
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -51,6 +53,7 @@ def _write_env_allow_rules(path: Path, rules: list[str]) -> None:
     temp.replace(path)
 
 def _validate_additions(additions: list[str]) -> None:
+    """校验新增规则含 `tool:pattern` 冒号，否则报错并以退出码 2 结束。"""
     for rule in additions:
         if ":" not in rule:
             console.print(
@@ -66,6 +69,7 @@ def _merge_rules(
     *,
     clear: bool,
 ) -> list[str]:
+    """合并新增/删除规则；clear=True 时从空列表起算。"""
     updated = [] if clear else list(current)
     for rule in additions:
         if rule not in updated:
@@ -78,6 +82,7 @@ def _merge_rules(
 def _print_rules(
     updated: list[str], *, json_output: bool, security_profile: str
 ) -> None:
+    """按纯文本或 JSON 输出规则；非 local profile 额外提示规则会被忽略。"""
     if json_output:
         console.print_json(
             json.dumps({"allow_rules": updated}, ensure_ascii=False)

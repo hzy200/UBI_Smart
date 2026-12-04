@@ -26,6 +26,13 @@ def record_trajectory(
     reason: str = "",
     metrics: Mapping[str, Any] | None = None,
 ) -> None:
+    """追加一条跑偏轨迹记录（JSONL）。
+
+    只写结构化摘要：`kind` 是轨迹类别，`reason` 截断到 500 字符，`metrics`
+    为任意可序列化指标；不记录提示词、工具原文或密钥。写盘在文件锁内
+    完成，父目录按需创建。磁盘/权限失败被吞掉并标记为静默失败——回归集
+    是辅助能力，不能阻断主流程。
+    """
     target = Path(path)
     payload = {
         "kind": str(kind),
@@ -54,6 +61,7 @@ def record_trajectory(
 
 
 def load_trajectories(path: str | Path) -> list[dict[str, Any]]:
+    """读取 JSONL 轨迹集；文件缺失或行损坏时跳过而不是抛错。"""
     target = Path(path)
     try:
         lines = target.read_text(encoding="utf-8").splitlines()
@@ -74,6 +82,7 @@ def load_trajectories(path: str | Path) -> list[dict[str, Any]]:
 
 
 def summarize_trajectories(items: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """按 `kind` 统计轨迹条数，忽略 kind 为空的记录。"""
     counts: dict[str, int] = {}
     for item in items:
         kind = str(item.get("kind", ""))

@@ -32,6 +32,7 @@ from ubismart.tools.memory import build_memory_tools
 from ubismart.tools.report import build_report_tools
 from ubismart.tools.search import build_search_tools
 from ubismart.tools.shell import build_shell_tool
+from ubismart.tools.skills import build_skill_tools
 from ubismart.tools.symbols import build_symbol_tool
 from ubismart.tools.testrun import build_test_tool
 from ubismart.tools.vision import build_vision_tools
@@ -72,6 +73,7 @@ def build_tools(
     sandbox = sandbox or build_sandbox(settings)
 
     def on(group: str) -> bool:
+        """该工具组是否应被构建；`groups=None` 表示全量构建。"""
         return groups is None or group in groups
     # 资料库存在 A3 的 WSL 目录里，与 host/sandbox 工作区无关；
     # host 会话要检索时必须用未包装的本地沙箱，而不是宿主执行代理。
@@ -147,6 +149,9 @@ def build_tools(
             from ubismart.tools.host_exec import build_host_exec_tool
 
             host_tools.append(build_host_exec_tool(host_exec))
+        # 技能包在服务器侧，与 host/sandbox 工作区无关；host 会话也可读。
+        if on("skills") and settings.skills_enabled:
+            host_tools += build_skill_tools(settings)
         return [_instrument(tool) for tool in host_tools]
 
     tools: list[BaseTool] = []
@@ -223,6 +228,8 @@ def build_tools(
         and settings.knowledge_artifacts_enabled
     ):
         tools += build_knowledge_tools(settings, sandbox)
+    if on("skills") and settings.skills_enabled:
+        tools += build_skill_tools(settings)
     return [_instrument(tool) for tool in tools]
 
 
@@ -237,6 +244,7 @@ def _instrument(tool: BaseTool) -> BaseTool:
         return tool
 
     def timed(*args, **kwargs):  # noqa: ANN002, ANN003
+        """包装原调用并补充 `duration_ms`（缺失时按实际耗时写入）。"""
         started = time.perf_counter()
         raw = original(*args, **kwargs)
         text, artifact = unpack(raw)

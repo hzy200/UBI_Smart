@@ -651,7 +651,9 @@ export const sessionsMixin = {
       this.sessionFormOpen = true;
       this.toastMessage(sessionCreateProjectHint(this.projects.length));
       this.$nextTick(() => {
-        const select = document.querySelector('.session-form select');
+        const select = document.querySelector<HTMLElement>(
+          '.session-form select',
+        );
         if (select) select.focus();
       });
       return undefined;

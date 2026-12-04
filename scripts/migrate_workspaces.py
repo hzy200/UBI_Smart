@@ -30,10 +30,15 @@ from ubismart.control.workspaces import (  # noqa: E402
 
 
 def _engine(url: str):
+    """建一次性连接池；用 NullPool 确保脚本结束即释放连接。"""
     return create_engine(url, future=True, poolclass=NullPool)
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：默认 dry-run 只统计；`--apply` 才写库。
+
+    退出码：0 成功；1 迁移异常；2 缺 URL 或前置表未迁移。
+    """
     parser = argparse.ArgumentParser(
         description="回填旧 control_sessions.workspace（默认 dry-run）"
     )

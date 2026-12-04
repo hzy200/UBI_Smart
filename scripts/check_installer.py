@@ -26,6 +26,7 @@ VERSION_FILE = ROOT / "src" / "ubismart" / "__init__.py"
 
 
 def _version_of(path: Path) -> str:
+    """从 Python 文件读取 ``__version__``；缺失时退出（版本是单一事实源）。"""
     text = path.read_text(encoding="utf-8")
     match = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.MULTILINE)
     if not match:
@@ -34,6 +35,7 @@ def _version_of(path: Path) -> str:
 
 
 def project_version() -> str:
+    """返回包当前版本号（读取 ``ubismart/__init__.py``）。"""
     return _version_of(VERSION_FILE)
 
 
@@ -113,6 +115,7 @@ def check(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：有问题返回 1，通过返回 0；``--check`` 只是不打成功提示。"""
     parser = argparse.ArgumentParser(description="安装包脚本一致性校验")
     parser.add_argument("--check", action="store_true", help="只返回退出码")
     args = parser.parse_args(argv)

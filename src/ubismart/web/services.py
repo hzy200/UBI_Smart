@@ -34,6 +34,7 @@ _LOG = logging.getLogger(__name__)
 
 
 def _last4(store: Any, name: str) -> str:
+    """安全读取密钥后四位用于展示；任何异常都吞掉（仅展示用途）。"""
     getter = getattr(store, "last4", None)
     if not callable(getter):
         return ""
@@ -44,6 +45,13 @@ def _last4(store: Any, name: str) -> str:
 
 
 class ProviderService:
+    """Provider/模型档案与密钥解析。
+
+    解耦三类事实源：部署环境基线（`base_llm_providers`）、单用户 GUI 档案
+    （`provider-profiles.json`）与用户/租户密钥存储。对外只暴露 `has_key`/
+    `last4`，绝不明文返回密钥；多用户模式下 GUI 档案写入被禁用。
+    """
+
     def __init__(
         self,
         settings: Settings,
@@ -52,6 +60,7 @@ class ProviderService:
         is_multi_user: bool,
         credentials: Any | None = None,
     ) -> None:
+        """保存设置、基础 provider 串、多用户标记与凭据存储。"""
         self.settings = settings
         self.base_llm_providers = base_llm_providers
         self.is_multi_user = is_multi_user
@@ -59,6 +68,7 @@ class ProviderService:
         self.credentials = credentials
 
     def profiles_path(self) -> Path:
+        """GUI 档案文件路径（放在审计目录父级，按用户/工作区根隔离）。"""
         return Path(self.settings.resolved_audit_dir).parent / (
             "provider-profiles.json"
         )
@@ -79,6 +89,7 @@ class ProviderService:
         return profiles
 
     def user_store(self, user: AuthUser) -> Any:
+        """取该用户的密钥存储：企业模式走 DB 加密，回退 OS keyring。"""
         fallback = (
             SecretStore(f"coding-agent:{user.name}")
             if self.is_multi_user
@@ -96,6 +107,7 @@ class ProviderService:
         return fallback
 
     def tenant_store(self, tenant: WebTenant) -> Any:
+        """取租户维度的密钥存储；与 `user_store` 同构，按 org 命名空间隔离。"""
         fallback = (
             SecretStore(f"coding-agent:{tenant.user}")
             if self.is_multi_user
@@ -171,6 +183,7 @@ class ProviderService:
     def validate(
         self, cfg: Settings, store: SecretStore, provider: str
     ) -> None:
+        """校验 provider 名称存在且启用；非法抛 422，防止写入无效引用。"""
         if not provider:
             return
         names = {row["name"] for row in self.rows(cfg, store)}
@@ -183,6 +196,11 @@ class ProviderService:
     def resolve(
         self, cfg: Settings, store: SecretStore, name: str
     ) -> dict[str, str] | None:
+        """解析 provider 的运行时连接信息（含明文密钥，仅供内部使用）。
+
+        密钥优先级：用户/租户存储 > 档案内明文 > 环境变量。管理员在 /admin
+        分配的 Key 必须覆盖部署共享 Key，否则界面显示已配置但运行时仍用旧 Key。
+        """
         raw = str(cfg.llm_providers or "").strip()
         if raw:
             try:
@@ -236,6 +254,7 @@ _TERMINAL_MARKERS = (
 
 
 def _terminal_marker(buffer: bytes) -> bool:
+    """在最近收到的字节尾部检测终止事件标记（run_finished/failed/审批/暂停）。"""
     if any(marker in buffer for marker in _TERMINAL_MARKERS):
         return True
     if b"steering_applied" in buffer and b'"pause"' in buffer:
@@ -274,6 +293,12 @@ async def _drain_sse_events(
 
 
 class AgentGateway:
+    """A2 → A3 的代理层：构造 AgentContext、转发请求与 SSE、翻译错误。
+
+    所有到 A3 的调用都经这里附上租户/工作区上下文与（可选的）短期 provider
+    key；SSE 代理额外做终止检测以释放租约/续租心跳，并注入心跳帧。
+    """
+
     def __init__(
         self,
         agent_client: Any,
@@ -282,6 +307,7 @@ class AgentGateway:
         effective_access: Callable[[Any], str | None],
         allow_write: bool,
     ) -> None:
+        """保存代理客户端、provider 服务、权限解析器与写权限。"""
         self.agent_client = agent_client
         self.providers = providers
         self.effective_access = effective_access
@@ -320,6 +346,12 @@ class AgentGateway:
         *,
         include_keys: bool = False,
     ) -> AgentContext:
+        """构造发往 A3 的 AgentContext。
+
+        host 默认绑定只套用于“无会话配置”或“指向默认 host 项目”的会话；
+        旧 sandbox 会话（workspace_id 为空）不会被强行改成 host，避免历史
+        会话读错工作区。`include_keys=True` 时才附带短期 provider key。
+        """
         settings = self.providers.settings
         # 只对“还没有会话配置”或“明确指向默认 host 项目”的会话套用
         # 启动默认值。旧 sandbox 会话的 workspace_id 为空，但不能被
@@ -399,6 +431,7 @@ class AgentGateway:
         )
 
     def failure(self, exc: Exception) -> HTTPException:
+        """把 A3 调用异常翻译成 HTTPException：已知错误透传状态码，其余 502。"""
         if isinstance(exc, AgentClientError):
             return HTTPException(status_code=exc.status_code, detail=exc.detail)
         return HTTPException(
@@ -415,7 +448,14 @@ class AgentGateway:
         on_terminal: Any | None = None,
         on_event: Any | None = None,
     ) -> StreamingResponse:
+        """代理 A3 的 SSE 流，附带心跳并在终止/断开时回调。
+
+        通过扫描最近 4096 字节检测终止标记，触发一次 `on_terminal`；无论
+        正常终止、上游异常还是客户端断开，`finally` 都保证租约释放回调只
+        触发一次，避免心跳续租直到进程退出。
+        """
         async def body() -> AsyncIterator[bytes]:
+            """逐块转发上游 SSE，并统计连接与完成事件。"""
             from ubismart.platform.observability import inc_gauge
 
             buffer = b""
@@ -464,6 +504,7 @@ class AgentGateway:
         json_body: dict | None = None,
         include_keys: bool = False,
     ) -> dict:
+        """以会话上下文向 A3 发 JSON 请求；异常统一转 HTTPException。"""
         try:
             return await self.agent_client.json_request(
                 self.context(
@@ -488,6 +529,7 @@ class AgentGateway:
         range_header: str = "",
         if_none_match: str = "",
     ) -> tuple[int, dict[str, str], bytes]:
+        """代理原始字节请求（文件预览/下载），支持 Range 与 If-None-Match。"""
         try:
             return await self.agent_client.raw_request(
                 self.context(user, tenant, config),
@@ -507,6 +549,7 @@ class AgentGateway:
         thread_id: str,
         files: list[tuple[str, bytes, str]],
     ) -> dict:
+        """把会话上传文件转发到 A3/A4（落盘到 .agent/uploads，不执行）。"""
         try:
             return await self.agent_client.upload_files(
                 self.context(user, tenant, config),
@@ -524,6 +567,7 @@ class AgentGateway:
         data: bytes,
         content_type: str = "application/octet-stream",
     ) -> dict:
+        """上传资料库文件（每用户跨工作区，走 sandbox 上下文）。"""
         try:
             return await self.agent_client.upload_library_file(
                 self.library_context(user, tenant),
@@ -544,6 +588,7 @@ class AgentGateway:
         params: dict | None = None,
         json_body: dict | None = None,
     ) -> dict:
+        """以资料库上下文向 A3 发 JSON 请求。"""
         try:
             return await self.agent_client.json_request(
                 self.library_context(user, tenant),
@@ -557,6 +602,14 @@ class AgentGateway:
 
 
 class SessionCatalog:
+    """会话目录：会话配置的内存缓存 + 控制面/文件双层持久化。
+
+    以 (user, thread) 为键缓存 `SessionConfig`；首次加载优先读控制面数据库，
+    失败或未配置时回退到租户审计目录的 `gui-sessions.json`。删除是 tombstone：
+    不再出现在列表，但审计/checkpoint 保留，可追责。工作区绑定以工作区表
+    为权威来源，恢复时绝不把 host 会话退回 sandbox。
+    """
+
     def __init__(
         self,
         *,
@@ -573,6 +626,7 @@ class SessionCatalog:
         db_status: Callable[[], dict],
         mark_db_degraded: Callable[[Exception], None],
     ) -> None:
+        """保存租户、控制存储、会话配置与会话注册表状态。"""
         self.tenants = tenants
         self.tenant = tenant
         self.default_access = default_access
@@ -587,15 +641,18 @@ class SessionCatalog:
         self.mark_db_degraded = mark_db_degraded
 
     def _db_degraded(self) -> bool:
+        """配置了数据库但当前不可用（store 为空或状态 degraded）。"""
         return bool(self.control_db_url) and (
             self.control_store is None
             or self.db_status().get("state") == "degraded"
         )
 
     def session_file(self, tenant: WebTenant) -> Path:
+        """本地兜底会话文件路径（租户审计目录下的 gui-sessions.json）。"""
         return Path(tenant.settings.resolved_audit_dir) / "gui-sessions.json"
 
     def read_legacy(self, path: Path) -> list[dict[str, Any]]:
+        """读取旧的 JSON 会话文件；缺失/损坏返回空列表。"""
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -611,6 +668,11 @@ class SessionCatalog:
         rows: list[dict[str, Any]],
         deleted: set[str] | None = None,
     ) -> None:
+        """把一批会话行装入内存缓存，并用工作区表修正 host 绑定。
+
+        tombstone 行只登记到 `deleted_sessions`；有工作区记录时以它为准恢复
+        kind/a2l/handle，修复后回写持久化，避免重启后反复依赖一次性修复。
+        """
         changed = False
         with self.registry_lock:
             for thread in deleted or ():
@@ -721,6 +783,12 @@ class SessionCatalog:
         self.install_rows(user, tenant, legacy)
 
     def persist(self, user: AuthUser, tenant: WebTenant) -> None:
+        """持久化该用户的会话目录。
+
+        优先写控制面 DB；DB 已降级则跳过（避免与恢复后的库分叉）。未配置 DB
+        时写本地 JSON（临时文件 + `os.replace` 原子替换）。运行中写失败会切到
+        只读降级，防止半写状态。
+        """
         with self.registry_lock:
             rows = [
                 {
@@ -785,6 +853,7 @@ class SessionCatalog:
     def audit_workspace(
         self, user: AuthUser, tenant: WebTenant, public_thread: str
     ) -> str:
+        """从会话索引反查工作区并解析为当前租户可见路径；失败返回空串。"""
         try:
             info = SessionIndex(tenant.settings.resolved_audit_dir).get(
                 tenant.thread_id(public_thread)
@@ -839,22 +908,26 @@ class SessionCatalog:
         tenant: WebTenant,
         config: SessionConfig,
     ) -> None:
+        """覆盖写入一条会话配置并立即持久化。"""
         with self.registry_lock:
             self.session_configs[(user.name, config.thread_id)] = config
         self.persist(user, tenant)
 
     def is_deleted(self, user: AuthUser, public_thread: str) -> bool:
+        """该会话是否已被删除（tombstone）。"""
         self.load(user, self.tenant(user))
         with self.registry_lock:
             return (user.name, public_thread) in self.deleted_sessions
 
     def reject_deleted(self, user: AuthUser, public_thread: str) -> None:
+        """已删除会话的操作统一返回 410。"""
         if self.is_deleted(user, public_thread):
             raise HTTPException(status_code=410, detail="会话已删除")
 
     def workspace_uploaded_bytes(
         self, user: AuthUser, workspace: str
     ) -> int:
+        """累计该用户在某工作区已上传字节（用于跨会话配额校验）。"""
         with self.registry_lock:
             return sum(
                 config.uploaded_bytes

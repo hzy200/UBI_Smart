@@ -17,6 +17,11 @@ __all__ = ["build_tools"]
 
 
 def __getattr__(name: str) -> object:
+    """模块级惰性属性：首次访问 `build_tools` 时才真正导入 registry。
+
+    这是为了让仅导入子模块（如文档解析器）的进程不付出整包初始化的代价；
+    导入成功后写入 `globals()`，后续访问不再走 `__getattr__`。
+    """
     if name == "build_tools":
         from ubismart.tools.registry import build_tools
 

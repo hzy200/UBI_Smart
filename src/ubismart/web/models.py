@@ -12,6 +12,8 @@ from ubismart.identity.access import ACCESS_READ_ONLY
 
 
 class RunRequest(BaseModel):
+    """发起一次运行的请求体；Web 不提供写会话能力。"""
+
     prompt: str = Field(min_length=1, max_length=200_000)
     thread_id: str = Field(default="", max_length=64)
     # Web 刻意不提供写会话：所有写操作都要求本机 CLI/TUI 的显式 --write。
@@ -19,6 +21,8 @@ class RunRequest(BaseModel):
 
 
 class SteerRequest(BaseModel):
+    """运行中干预（pause/cancel/add/replan/...）的请求体。"""
+
     action: Literal[
         "pause", "cancel", "add", "replan", "abort", "rollback", "patch"
     ]
@@ -27,10 +31,14 @@ class SteerRequest(BaseModel):
 
 
 class ResumeRequest(BaseModel):
+    """提交审批决定：call_id → 是否放行，用于恢复挂起的运行。"""
+
     decisions: dict[str, bool] = Field(default_factory=dict)
 
 
 class CompactRequest(BaseModel):
+    """上下文压缩请求；保留最近 N 轮纯文本，其余做确定性摘要。"""
+
     keep_recent: int = Field(default=6, ge=1, le=50)
 
 
@@ -75,15 +83,21 @@ class ClientErrorReport(BaseModel):
 
 
 class ModelRequest(BaseModel):
+    """切换会话模型/Provider 的请求体；空串表示沿用会话原设置。"""
+
     model: str = Field(default="", max_length=200)
     provider: str = Field(default="", max_length=64)
 
 
 class RenameRequest(BaseModel):
+    """重命名会话标题。"""
+
     title: str = Field(default="", max_length=120)
 
 
 class SessionMetaRequest(BaseModel):
+    """会话目录展示元信息的部分更新；None 字段表示不改动。"""
+
     pinned: bool | None = None
     archived: bool | None = None
     tags: list[str] | None = None
@@ -92,6 +106,13 @@ class SessionMetaRequest(BaseModel):
 
 @dataclass
 class SessionConfig:
+    """一个会话的服务端配置与不可变工作区绑定。
+
+    `workspace_id/workspace_kind/a2l_id/root_handle` 在服务端绑定，之后不能
+    由单次 run 请求改写；host 会话绝不退回 sandbox。`access_mode` 可被服务端
+    `allow_write` 与账号上限钳制，但不会被客户端反向提权。
+    """
+
     thread_id: str
     workspace: str
     # 注册表开启时绑定；关闭时为空，保持旧语义。

@@ -43,24 +43,28 @@ def workspace(require_wsl: WslSandbox) -> str:
 
 @pytest.fixture
 def tools(require_wsl: WslSandbox, workspace: str, settings) -> dict:
+    """在工作区上构造可写文件工具，返回「工具名 → 工具」映射。"""
     scoped = settings.model_copy(update={"wsl_workspace": workspace})
     built = build_file_tools(scoped, require_wsl, allow_write=True)
     return {tool.name: tool for tool in built}
 
 
 def _invoke(tool, **args) -> tuple[str, FileArtifact]:
+    """调用文件工具并解包文本与 FileArtifact，断言产物非空。"""
     text, artifact = unpack(tool.invoke(args))
     assert artifact is not None, "文件工具必须返回 artifact"
     return text, FileArtifact.model_validate(artifact)
 
 
 def _invoke_any(tool, **args) -> tuple[str, dict]:
+    """调用工具并解包文本与原始 dict 产物（用于批量编辑等异构结果）。"""
     text, artifact = unpack(tool.invoke(args))
     assert isinstance(artifact, dict), "工具必须返回 artifact"
     return text, artifact
 
 
 def _read_raw(require_wsl: WslSandbox, path: str) -> str:
+    """直接用 shell 读取文件原文，绕过工具层校验真实落盘结果。"""
     result = require_wsl.run(f"cat -- {shlex.quote(path)}")
     assert result.ok, result.render(500)
     return result.stdout
@@ -69,6 +73,7 @@ def _read_raw(require_wsl: WslSandbox, path: str) -> str:
 # ---------------- 基础读写 ----------------
 
 def test_write_creates_file_with_exact_bytes(require_wsl, tools, workspace) -> None:
+    """新建文件按字节精确落盘，action=create 且留下快照。"""
     text, artifact = _invoke(
         tools[WRITE_TOOL_NAME],
         path="src/pkg/mod.py",
@@ -121,6 +126,7 @@ def test_overwrite_is_rejected_when_file_changed_since_read(
 def test_move_renames_and_keeps_a_source_snapshot(
     require_wsl: WslSandbox, tools: dict, workspace: str
 ) -> None:
+    """移动把源文件改名到目标，删除源并留下快照。"""
     _invoke(
         tools[WRITE_TOOL_NAME],
         path="a.txt",
@@ -146,6 +152,7 @@ def test_move_renames_and_keeps_a_source_snapshot(
 
 
 def test_copy_keeps_the_source(require_wsl, tools, workspace) -> None:
+    """复制保留源文件，目标内容与源一致。"""
     _invoke(
         tools[WRITE_TOOL_NAME],
         path="a.txt",
@@ -168,6 +175,7 @@ def test_copy_keeps_the_source(require_wsl, tools, workspace) -> None:
 def test_edit_many_applies_to_multiple_files_in_one_call(
     require_wsl: WslSandbox, tools: dict, workspace: str
 ) -> None:
+    """一次 file_edit_many 可对多个文件各做一处替换。"""
     _invoke(
         tools[WRITE_TOOL_NAME], path="a.py", content="x = 1\n", reason="准备"
     )
@@ -194,6 +202,7 @@ def test_edit_many_applies_to_multiple_files_in_one_call(
 def test_edit_many_rejects_the_whole_batch_on_a_bad_match(
     require_wsl: WslSandbox, tools: dict, workspace: str
 ) -> None:
+    """批量编辑中任一匹配失败则整批不修改，所有文件保持原样。"""
     _invoke(
         tools[WRITE_TOOL_NAME], path="a.py", content="x = 1\n", reason="准备"
     )
@@ -219,6 +228,7 @@ def test_edit_many_rejects_the_whole_batch_on_a_bad_match(
 def test_delete_can_be_restored_from_the_snapshot(
     require_wsl: WslSandbox, tools: dict, workspace: str
 ) -> None:
+    """删除会先留底，可用快照 id 把文件恢复出来。"""
     _invoke(
         tools[WRITE_TOOL_NAME],
         path="a.txt",
@@ -245,6 +255,7 @@ def test_delete_can_be_restored_from_the_snapshot(
 
 
 def test_mkdir_and_list_show_the_tree(require_wsl, tools, workspace) -> None:
+    """建目录后 file_list 能按深度展示子树结构。"""
     _text, made = _invoke(
         tools[MKDIR_TOOL_NAME], path="src/pkg", reason="建目录"
     )
@@ -276,6 +287,7 @@ def test_write_preserves_awkward_content(require_wsl, tools, workspace) -> None:
 
 
 def test_read_returns_numbered_lines(tools) -> None:
+    """file_read 输出带行号，并回报总行数与已读行数。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.txt", content="alpha\nbeta\ngamma\n", reason="准备")
     text, artifact = _invoke(tools[READ_TOOL_NAME], path="a.txt", reason="查看")
     assert artifact.ok
@@ -286,6 +298,7 @@ def test_read_returns_numbered_lines(tools) -> None:
 
 
 def test_read_offset_and_limit(tools) -> None:
+    """offset/limit 分段读取，并说明显示的行区间。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.txt", content="1\n2\n3\n4\n5\n", reason="准备")
     text, artifact = _invoke(
         tools[READ_TOOL_NAME], path="a.txt", reason="分段读", offset=2, limit=2
@@ -309,12 +322,14 @@ def test_read_offset_beyond_end_is_not_reported_as_empty(tools) -> None:
 
 
 def test_read_missing_file(tools) -> None:
+    """读取不存在的文件返回失败，但不是被策略拒绝。"""
     _, artifact = _invoke(tools[READ_TOOL_NAME], path="nope.txt", reason="不存在")
     assert not artifact.ok
     assert not artifact.rejected
 
 
 def test_read_rejects_binary(tools, require_wsl, workspace) -> None:
+    """含 NUL 字节的二进制文件被拒绝读取并提示。"""
     require_wsl.run(f"printf 'a\\x00b' > {shlex.quote(workspace + '/bin.dat')}")
     text, artifact = _invoke(tools[READ_TOOL_NAME], path="bin.dat", reason="二进制")
     assert not artifact.ok
@@ -324,6 +339,7 @@ def test_read_rejects_binary(tools, require_wsl, workspace) -> None:
 # ---------------- 精确替换 ----------------
 
 def test_edit_replaces_unique_occurrence(tools, require_wsl, workspace) -> None:
+    """唯一匹配的精确替换成功，附增删行、快照与 diff。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="x = 1\ny = 2\n", reason="准备")
     text, artifact = _invoke(
         tools[EDIT_TOOL_NAME],
@@ -353,6 +369,7 @@ def test_edit_rejects_empty_old_string(tools, require_wsl, workspace) -> None:
 
 
 def test_edit_refuses_when_old_string_absent(tools, require_wsl, workspace) -> None:
+    """old_string 不存在时拒绝修改，文件保持原样。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="x = 1\n", reason="准备")
     text, artifact = _invoke(
         tools[EDIT_TOOL_NAME], path="a.py", old_string="nope", new_string="y", reason="找不到"
@@ -377,6 +394,7 @@ def test_edit_refuses_ambiguous_match(tools, require_wsl, workspace) -> None:
 
 
 def test_edit_replace_all_when_explicit(tools, require_wsl, workspace) -> None:
+    """显式 replace_all=True 时替换全部匹配。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="v = 1\nv = 1\n", reason="准备")
     _, artifact = _invoke(
         tools[EDIT_TOOL_NAME],
@@ -391,6 +409,7 @@ def test_edit_replace_all_when_explicit(tools, require_wsl, workspace) -> None:
 
 
 def test_edit_noop_is_reported(tools) -> None:
+    """old_string 与 new_string 相同时如实报告无变化，不算被拒。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="x = 1\n", reason="准备")
     _, artifact = _invoke(
         tools[EDIT_TOOL_NAME], path="a.py", old_string="x = 1", new_string="x = 1", reason="无变化"
@@ -416,6 +435,7 @@ def test_edit_detects_repeated_run_after_previous_edit(tools, require_wsl, works
 # ---------------- 备份 ----------------
 
 def test_backup_holds_original_content(tools, require_wsl, workspace) -> None:
+    """编辑后在 .agent/backups/<快照id>/ 下保存的是写前原文。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="original\n", reason="准备")
     _, artifact = _invoke(
         tools[EDIT_TOOL_NAME], path="a.py", old_string="original", new_string="changed", reason="改"
@@ -425,6 +445,7 @@ def test_backup_holds_original_content(tools, require_wsl, workspace) -> None:
 
 
 def test_overwrite_backs_up_previous_content(tools, require_wsl, workspace) -> None:
+    """覆盖已有文件前会备份旧内容。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="v1\n", reason="准备")
     _, artifact = _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="v2\n", reason="覆盖")
     assert artifact.action == "overwrite"
@@ -435,12 +456,14 @@ def test_overwrite_backs_up_previous_content(tools, require_wsl, workspace) -> N
 # ---------------- 路径守卫 ----------------
 
 def test_relative_path_resolves_against_workspace(tools, require_wsl, workspace) -> None:
+    """相对路径按工作区根解析并写到正确位置。"""
     _invoke(tools[WRITE_TOOL_NAME], path="sub/a.txt", content="hi", reason="相对路径")
     assert _read_raw(require_wsl, f"{workspace}/sub/a.txt") == "hi"
 
 
 @pytest.mark.parametrize("path", ["../escape.txt", "/etc/passwd", "~/secret"])
 def test_path_escape_is_rejected(tools, path: str) -> None:
+    """`..`、绝对路径、家目录展开等越界路径一律被拒绝。"""
     _, artifact = _invoke(tools[WRITE_TOOL_NAME], path=path, content="x", reason="越界")
     assert artifact.rejected
     assert not artifact.ok
@@ -508,6 +531,7 @@ def test_symlink_inside_workspace_is_allowed(tools, require_wsl, workspace) -> N
 # ---------------- 只读模式 ----------------
 
 def test_write_tools_absent_in_read_only_mode(require_wsl, workspace, settings) -> None:
+    """只读模式只暴露 file_read 与 file_list，写工具根本不存在。"""
     scoped = settings.model_copy(update={"wsl_workspace": workspace})
     names = {tool.name for tool in build_file_tools(scoped, require_wsl, allow_write=False)}
     assert names == {READ_TOOL_NAME, LIST_TOOL_NAME}
@@ -546,6 +570,7 @@ def test_edit_works_beyond_the_context_read_limit(tools, settings) -> None:
 # ---------------- SandboxFs 单元 ----------------
 
 def test_fs_stat_reports_nonexistent_path(require_wsl, workspace) -> None:
+    """stat 不存在路径时 exists=False，但仍给出解析后的真实路径。"""
     fs = SandboxFs(require_wsl, workspace)
     info = fs.stat(f"{workspace}/ghost.txt")
     assert not info.exists
@@ -553,6 +578,7 @@ def test_fs_stat_reports_nonexistent_path(require_wsl, workspace) -> None:
 
 
 def test_fs_read_respects_size_limit(require_wsl, tools, workspace) -> None:
+    """读取超过 max_bytes 的文件时抛「文件过大」。"""
     _invoke(tools[WRITE_TOOL_NAME], path="big.txt", content="x" * 500, reason="准备")
     fs = SandboxFs(require_wsl, workspace)
     with pytest.raises(Exception, match="文件过大"):
@@ -601,6 +627,7 @@ def test_fs_read_empty_file_returns_empty(require_wsl, tools, workspace) -> None
 def test_write_many_creates_a_whole_batch_in_one_call(
     require_wsl: WslSandbox, workspace: str
 ) -> None:
+    """write_many 一次调用写完整批文件（含空文件与深层目录），返回总字节数。"""
     fs = SandboxFs(require_wsl, workspace)
     files = {
         f"{workspace}/app/models.py": "class Item:\n    pass\n",
@@ -650,6 +677,7 @@ def test_write_many_rejects_a_symlinked_escape(
 def test_write_many_with_nothing_to_do_is_a_noop(
     require_wsl: WslSandbox, workspace: str
 ) -> None:
+    """传入空字典时不写任何东西，返回 0 字节。"""
     fs = SandboxFs(require_wsl, workspace)
     assert fs.write_many({}) == 0
 
@@ -660,6 +688,7 @@ def test_write_many_with_nothing_to_do_is_a_noop(
 # 工具预算与一次模型往返。语法错是这里最便宜就能确定的一类错误。
 
 def test_write_rejects_broken_python(tools, require_wsl, workspace) -> None:
+    """写入前预校验语法：坏的 Python 被拒且文件根本没落盘。"""
     text, artifact = _invoke(
         tools[WRITE_TOOL_NAME], path="broken.py", content="def f(:\n    return 1\n",
         reason="写个坏的",
@@ -672,6 +701,7 @@ def test_write_rejects_broken_python(tools, require_wsl, workspace) -> None:
 
 
 def test_edit_rejects_a_change_that_breaks_syntax(tools, require_wsl, workspace) -> None:
+    """把合法文件改成语法错误时拒绝修改，原内容保持不变。"""
     _invoke(tools[WRITE_TOOL_NAME], path="a.py", content="def f(a):\n    return a\n", reason="准备")
 
     text, artifact = _invoke(
@@ -715,6 +745,7 @@ def test_non_python_files_are_not_syntax_checked(tools, require_wsl, workspace) 
 
 
 def test_write_accepts_valid_python(tools) -> None:
+    """语法正确的 Python 正常写入成功。"""
     _, artifact = _invoke(
         tools[WRITE_TOOL_NAME], path="good.py", content="def f(a):\n    return a\n", reason="准备"
     )

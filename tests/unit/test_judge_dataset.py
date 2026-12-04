@@ -15,6 +15,7 @@ from ubismart.knowledge.judge_calibration import calibrate_threshold  # noqa: E4
 
 
 def test_seed_dataset_has_expandable_shape() -> None:
+    """种子集规模与字段结构满足后续扩充：id 唯一、label 二值、问题答案非空。"""
     assert len(JUDGE_CASES) >= 24
     ids = {item["id"] for item in JUDGE_CASES}
     assert len(ids) == len(JUDGE_CASES)
@@ -25,6 +26,7 @@ def test_seed_dataset_has_expandable_shape() -> None:
 
 
 def test_seed_dataset_can_be_exported_as_jsonl() -> None:
+    """导出为 JSONL 时每条一行、可逐行解析，且保留原始 id。"""
     lines = [line for line in as_jsonl().splitlines() if line]
 
     assert len(lines) == len(JUDGE_CASES)
@@ -32,6 +34,7 @@ def test_seed_dataset_can_be_exported_as_jsonl() -> None:
 
 
 def test_seed_dataset_calibrates_to_a_useful_threshold() -> None:
+    """确定性打分在种子集上应校准出足够可用的阈值（准确率与 F1 均达标）。"""
     samples = [
         {
             "score": deterministic_judgement(

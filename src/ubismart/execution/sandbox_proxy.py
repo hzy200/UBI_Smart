@@ -15,20 +15,30 @@ from ubismart.sandbox.wsl_exec import ExecResult
 
 
 class ExecutionSandbox:
+    """透明代理：工具拿到的仍是 sandbox 形状，执行却经 `ExecutionService`。
+
+    属性读写与未覆写的方法全部转发给真实沙箱，因此 tool 代码无需感知执行
+    契约的引入；只有 `run` 被接管以补上 op_id 与回执。
+    """
+
     def __init__(self, real: Any, execution: ExecutionService) -> None:
+        """保存真实沙箱与执行服务；绕开 `__setattr__` 直接写内部槽位。"""
         object.__setattr__(self, "_real", real)
         object.__setattr__(self, "_execution", execution)
 
     @property
     def execution(self) -> ExecutionService:
+        """暴露底层执行服务，供需要显式 op_id 的新代码使用。"""
         return self._execution
 
     @property
     def settings(self) -> Any:
+        """透传真实沙箱的配置对象。"""
         return self._real.settings
 
     @settings.setter
     def settings(self, value: Any) -> None:
+        """透传配置写入，保持与原沙箱一致的可变性。"""
         self._real.settings = value
 
     def run(
@@ -39,6 +49,11 @@ class ExecutionSandbox:
         timeout: float | None = None,
         capture_limit: int | None = None,
     ) -> Any:
+        """执行命令：有工具上下文时走契约，否则退回原始 `run_raw`。
+
+        返回形状仍是 `ExecResult`，旧工具无需改动；`status=error` 时按旧
+        语义抛 RuntimeError，保持异常传播行为不变。
+        """
         context = current_tool_execution()
         if context is None:
             # 运行时探针/合并等没有工具调用上下文，保持原始 ExecResult。
@@ -89,9 +104,11 @@ class ExecutionSandbox:
         return int(cancel() if callable(cancel) else 0)
 
     def __getattr__(self, name: str) -> Any:
+        """未覆写的属性/方法转发给真实沙箱（仅在常规查找失败时触发）。"""
         return getattr(self._real, name)
 
     def __setattr__(self, name: str, value: Any) -> None:
+        """内部槽位写到自身，其余属性写到真实沙箱，保持代理透明。"""
         if name in {"_real", "_execution"}:
             object.__setattr__(self, name, value)
         else:

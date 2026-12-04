@@ -26,6 +26,7 @@ from ubismart.servers.agent_server_routes.workspace_import import (
 
 
 def _settings(**kwargs) -> Settings:
+    """构造带临时任务目录的导入配置，可覆盖个别字段。"""
     data = {
         "_env_file": None,
         "workspace_registry": True,
@@ -37,6 +38,7 @@ def _settings(**kwargs) -> Settings:
 
 
 def test_validate_source_accepts_allowed_root(monkeypatch) -> None:
+    """源路径落在允许的挂载根下时通过校验并原样返回。"""
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     source = validate_source(
         _settings(), "/mnt/d/proj", target="/home/agent/ws/demo"
@@ -45,6 +47,7 @@ def test_validate_source_accepts_allowed_root(monkeypatch) -> None:
 
 
 def test_validate_source_rejects_outside_root(monkeypatch) -> None:
+    """源路径不在任何允许根下时返回 403。"""
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     with pytest.raises(HTTPException) as exc:
         validate_source(
@@ -54,6 +57,7 @@ def test_validate_source_rejects_outside_root(monkeypatch) -> None:
 
 
 def test_validate_source_requires_roots(monkeypatch) -> None:
+    """未配置任何挂载根时 fail-closed，返回 400。"""
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     with pytest.raises(HTTPException) as exc:
         validate_source(
@@ -65,6 +69,7 @@ def test_validate_source_requires_roots(monkeypatch) -> None:
 
 
 def test_validate_source_rejects_ancestor(monkeypatch) -> None:
+    """目标位于源目录之内（源是祖先目录）会造成自拷贝，返回 400。"""
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     with pytest.raises(HTTPException) as exc:
         validate_source(
@@ -76,6 +81,7 @@ def test_validate_source_rejects_ancestor(monkeypatch) -> None:
 
 
 def test_tar_command_quotes_paths() -> None:
+    """含空格的路径被单引号包裹，并排除 `.agent`。"""
     command = tar_command("/mnt/d/my proj", "/tmp/stage x")
     assert "--exclude=./.agent" in command
     assert "'/mnt/d/my proj'" in command
@@ -83,6 +89,7 @@ def test_tar_command_quotes_paths() -> None:
 
 
 def test_tree_size_counts_files(tmp_path) -> None:
+    """目录树大小按总字节与文件数统计，用于配额校验。"""
     (tmp_path / "a.txt").write_text("12345", encoding="utf-8")
     sub = tmp_path / "sub"
     sub.mkdir()
@@ -93,6 +100,7 @@ def test_tree_size_counts_files(tmp_path) -> None:
 
 
 def test_activate_moves_staging(tmp_path) -> None:
+    """激活把暂存目录整体移动到目标，原暂存位置不再存在。"""
     staging = tmp_path / "stage"
     target = tmp_path / "target"
     staging.mkdir()
@@ -103,6 +111,7 @@ def test_activate_moves_staging(tmp_path) -> None:
 
 
 def test_activate_rejects_non_empty_target(tmp_path) -> None:
+    """目标目录非空时拒绝激活，避免覆盖已有工作区内容。"""
     staging = tmp_path / "stage"
     target = tmp_path / "target"
     staging.mkdir()
@@ -113,6 +122,7 @@ def test_activate_rejects_non_empty_target(tmp_path) -> None:
 
 
 def _app(settings: Settings) -> TestClient:
+    """搭建注册了导入路由的应用，返回测试客户端。"""
     app = FastAPI()
     register_import_routes(
         app,
@@ -129,10 +139,12 @@ def _app(settings: Settings) -> TestClient:
 
 
 async def _noop(_runtime) -> None:
+    """空的运行时关闭回调。"""
     return None
 
 
 def test_route_rejects_source_outside_roots(monkeypatch) -> None:
+    """HTTP 路由层同样对越界源路径返回 403。"""
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     client = _app(_settings())
     response = client.post(
@@ -143,6 +155,7 @@ def test_route_rejects_source_outside_roots(monkeypatch) -> None:
 
 
 def test_route_requires_roots(monkeypatch) -> None:
+    """路由层未配置根时返回 400，与纯函数一致。"""
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     client = _app(_settings(workspace_mount_roots=""))
     response = client.post(
@@ -153,6 +166,7 @@ def test_route_requires_roots(monkeypatch) -> None:
 
 
 def test_unknown_job_is_404() -> None:
+    """查询/删除不存在的导入任务返回 404。"""
     client = _app(_settings())
     assert (
         client.get("/v1/workspaces/import/missing").status_code == 404
@@ -163,6 +177,7 @@ def test_unknown_job_is_404() -> None:
 
 
 def test_registry_off_returns_404(monkeypatch) -> None:
+    """工作区注册表关闭时导入端点整体不可用，返回 404。"""
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     client = _app(_settings(workspace_registry=False))
     response = client.post(
@@ -173,6 +188,7 @@ def test_registry_off_returns_404(monkeypatch) -> None:
 
 
 def _job_deps(tmp_path) -> ImportDeps:
+    """构造指向临时任务目录的 ImportDeps，供后台任务用例。"""
     return ImportDeps(
         context=lambda _request: AgentContext(
             workspace="/home/agent/ws/demo", workspace_id="wid"
@@ -184,6 +200,7 @@ def _job_deps(tmp_path) -> ImportDeps:
 
 
 def test_spawn_job_keeps_reference_and_records_failure(tmp_path) -> None:
+    """后台任务持有引用；异常时清除引用并把任务置为 failed。"""
     deps = _job_deps(tmp_path)
     job = {
         "job_id": "job-1",
@@ -192,10 +209,12 @@ def test_spawn_job_keeps_reference_and_records_failure(tmp_path) -> None:
     }
 
     async def boom() -> None:
+        """后台协程桩：让出一次后抛错，触发失败清理。"""
         await asyncio.sleep(0)
         raise RuntimeError("boom")
 
     async def scenario() -> None:
+        """驱动任务并断言引用记录、异常后清理与 failed 标记。"""
         task = _spawn_job(deps, job, boom())
         assert job["_task"] is task
         with pytest.raises(RuntimeError):
@@ -209,6 +228,7 @@ def test_spawn_job_keeps_reference_and_records_failure(tmp_path) -> None:
 
 
 def test_spawn_job_timeout_marks_failed(tmp_path) -> None:
+    """任务超时会被取消并标记 failed，错误信息含超时说明。"""
     deps = _job_deps(tmp_path)
     job = {
         "job_id": "job-2",
@@ -217,9 +237,11 @@ def test_spawn_job_timeout_marks_failed(tmp_path) -> None:
     }
 
     async def slow() -> None:
+        """长时间睡眠的协程，用于触发超时取消。"""
         await asyncio.sleep(10)
 
     async def scenario() -> None:
+        """驱动任务并断言超时后 failed 与取消信号。"""
         task = _spawn_job(deps, job, slow(), timeout_s=0.01)
         with pytest.raises(TimeoutError):
             await task
@@ -232,10 +254,14 @@ def test_spawn_job_timeout_marks_failed(tmp_path) -> None:
 
 
 class _Exec:
+    """可配置成功/失败的假执行面，host_run 返回简单结果对象。"""
+
     def __init__(self, *, ok: bool = True) -> None:
+        """保存执行成败标志。"""
         self.ok = ok
 
     def host_run(self, command: str, *, kind: str, cwd: str):
+        """返回固定成败的简单结果对象。"""
         from types import SimpleNamespace
 
         return SimpleNamespace(
@@ -246,11 +272,15 @@ class _Exec:
 
 
 class _ImportRuntime:
+    """只挂一个可注入 execution 的运行时桩。"""
+
     def __init__(self, execution) -> None:
+        """保存注入的执行面。"""
         self.execution = execution
 
 
 def _import_deps(tmp_path, execution, close=None):
+    """构造带可注入执行面与关闭回调的 ImportDeps。"""
     settings = _settings()
     context = AgentContext(
         workspace=str(tmp_path / "ws"),
@@ -267,6 +297,7 @@ def _import_deps(tmp_path, execution, close=None):
 
 
 def _import_job(tmp_path) -> dict:
+    """生成指向临时源/目标目录的导入任务字典。"""
     return {
         "job_id": "j1",
         "source": str(tmp_path / "src"),
@@ -277,6 +308,7 @@ def _import_job(tmp_path) -> dict:
 
 
 def test_run_import_success_and_cancel(tmp_path, monkeypatch) -> None:
+    """正常导入置为 active 并记录 revision；提前取消则置为 cancelled。"""
     from ubismart.servers.agent_server_models import WorkspaceImportBody
 
     exec_ = _Exec()
@@ -306,6 +338,7 @@ def test_run_import_success_and_cancel(tmp_path, monkeypatch) -> None:
 
 
 def test_run_import_failure_branches(tmp_path, monkeypatch) -> None:
+    """执行面缺失、host_run 失败、超配额等各种失败分支都置为 failed。"""
     from ubismart.servers.agent_server_models import WorkspaceImportBody
 
     body = WorkspaceImportBody(
@@ -323,6 +356,7 @@ def test_run_import_failure_branches(tmp_path, monkeypatch) -> None:
 
     # 执行面不可用。
     class _NoExec:
+        """无 execution 属性的运行时桩，验证执行面缺失分支。"""
         pass
 
     deps, context = _import_deps(tmp_path, _NoExec())
@@ -353,6 +387,7 @@ def test_run_import_failure_branches(tmp_path, monkeypatch) -> None:
 
     # close_runtime 抛错不影响任务结果。
     async def _boom(_runtime):
+        """关闭运行时即抛错的回调，验证不影响任务结果。"""
         raise RuntimeError("close failed")
 
     deps, context = _import_deps(tmp_path, _Exec(), close=_boom)

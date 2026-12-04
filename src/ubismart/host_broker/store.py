@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS workspace_roots (
 
 
 def default_store_path() -> Path:
+    """默认本地 SQLite 路径：Windows 在 LOCALAPPDATA，POSIX 在 home。"""
+
     if os.name == "nt":
         base = Path(
             os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
@@ -37,20 +39,34 @@ def default_store_path() -> Path:
 
 
 def _now() -> str:
+    """当前 UTC 时间的 ISO 字符串。"""
+
     return datetime.now(UTC).isoformat()
 
 
 class WorkspaceRootStore:
+    """客户端本地 workspace_id↔绝对根映射（SQLite）。
+
+    绝对路径只落在这里，A2 只拿 `workspace_id + root_handle + a2l_id`。
+    映射丢失时调用方必须报 `WORKSPACE_HANDLE_UNKNOWN`，不能猜路径。
+    """
+
     def __init__(self, path: str | Path) -> None:
+        """打开/创建本地库并确保表存在；目录不存在会先创建。"""
+
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute(_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
+        """建立短连接；写操作依赖调用方 commit（with 语句）。"""
+
         return sqlite3.connect(self.path, timeout=10)
 
     def load(self) -> dict[str, str]:
+        """加载全部有效映射；空 id 或空根的行被跳过。"""
+
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT workspace_id, absolute_root FROM workspace_roots"
@@ -70,6 +86,8 @@ class WorkspaceRootStore:
         root_handle: str = "",
         a2l_id: str = "",
     ) -> None:
+        """插入或更新一条映射；存在则刷新除 created_at 外的字段与 last_seen。"""
+
         now = _now()
         with self._connect() as conn:
             conn.execute(
@@ -97,6 +115,8 @@ class WorkspaceRootStore:
             )
 
     def remove(self, workspace_id: str) -> None:
+        """删除映射；之后对该工作区的 host 请求必须报 handle 未知。"""
+
         with self._connect() as conn:
             conn.execute(
                 "DELETE FROM workspace_roots WHERE workspace_id = ?",

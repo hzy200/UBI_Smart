@@ -67,16 +67,21 @@ def validate_package(spec: str) -> str:
 
 
 def _manifest_probe(names: list[str]) -> str:
+    """生成一条只读探测命令：打印工作区中实际存在的清单文件名。"""
     quoted = " ".join(shlex.quote(name) for name in names)
     return f"for f in {quoted}; do [ -e \"$f\" ] && echo \"$f\"; done"
 
 
 class DepsInstallInput(BaseModel):
+    """依赖安装参数；包名会逐个经白名单正则校验后才拼入命令。"""
+
     reason: str = Field(description="安装这些依赖的意图，一句话说明")
     packages: list[str] = Field(description="要安装的包，例如 [\"requests\", \"rich>=13\"]")
 
 
 class DepsListInput(BaseModel):
+    """依赖列表参数（只读）。"""
+
     reason: str = Field(description="查看依赖列表的意图，一句话说明")
 
 
@@ -121,11 +126,18 @@ def resolve_manager(
 
 
 def build_deps_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
+    """构造 `deps_install`（L2 变更）与 `deps_list`（只读）工具。
+
+    安装命令的包名先过 `validate_package`，再由 `resolve_manager` 落到实际
+    可用的可执行文件；两者任一失败都不会执行安装。清单探测带 TTL，安装后
+    立即失效，避免锁文件变化后仍用旧管理器。
+    """
     workspace = resolve_workspace(settings, sandbox)
     detected: tuple[list[str], list[str]] | None = None
     detected_at = 0.0
 
     def _detect(*, force: bool = False) -> tuple[list[str], list[str]]:
+        """按 TTL 缓存清单探测结果；`force=True` 时强制重探。"""
         nonlocal detected, detected_at
         ttl = float(getattr(settings, "deps_detect_ttl_s", 30.0) or 0.0)
         now = time.monotonic()
@@ -135,10 +147,12 @@ def build_deps_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         return detected
 
     def _invalidate() -> None:
+        """让下一次 `_detect` 重新探测（安装可能改写锁文件）。"""
         nonlocal detected
         detected = None
 
     def _report(command: list[str], reason: str, level: CommandLevel) -> str:
+        """执行一条依赖命令并封装为 `ShellArtifact`；不可用时给出环境错误。"""
         planned = " ".join(shlex.quote(part) for part in command)
         resolved = resolve_manager(sandbox, command)
         if resolved is None:
@@ -173,6 +187,7 @@ def build_deps_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         return pack(text, artifact)
 
     def _install(reason: str, packages: list[str]) -> str:
+        """校验包名后执行安装；任一包名非法则整条调用不执行。"""
         if not packages:
             return pack(
                 "packages 不能为空。",
@@ -201,6 +216,7 @@ def build_deps_tools(settings: Settings, sandbox: WslSandbox) -> list[BaseTool]:
         return output
 
     def _list(reason: str) -> str:
+        """按探测到的包管理器列出已安装依赖（只读）。"""
         _, listing = _detect()
         return _report(listing, reason, CommandLevel.READ)
 

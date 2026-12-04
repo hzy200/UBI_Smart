@@ -22,10 +22,12 @@ DEDUP_ROLES = frozenset({"explore", "review", "test"})
 
 
 def _normalize_text(text: Any) -> str:
+    """折叠空白并小写，作为 goal 的比较键。"""
     return " ".join(str(text or "").split()).lower()
 
 
 def _normalize_input(path: Any) -> str:
+    """规范化输入路径（统一分隔符、去前导斜杠），避免同文件不同写法漏判。"""
     value = str(path or "").strip().replace("\\", "/")
     if not value:
         return ""
@@ -33,6 +35,11 @@ def _normalize_input(path: Any) -> str:
 
 
 def task_key(task: dict[str, Any]) -> tuple[str, str, tuple[str, ...]]:
+    """只读任务去重键：(role, 归一化 goal, 排序后的归一化 inputs)。
+
+    同键即视为“完全重复”，可安全去掉；inputs 排序保证顺序差异不被当成
+    不同任务。
+    """
     return (
         str(task.get("role", "")),
         _normalize_text(task.get("goal", "")),
@@ -80,6 +87,7 @@ def parallel_stats(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     memo: dict[str, int] = {}
 
     def depth(task_id: str, seen: set[str]) -> int:
+        """记忆化递归计算任务的关键路径深度（带去重防环）。"""
         if task_id in memo:
             return memo[task_id]
         if task_id in seen or task_id not in by_id:

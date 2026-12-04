@@ -1,4 +1,8 @@
-"""最终答复的确定性 grounding 检查。"""
+"""最终答复的确定性 grounding 检查。
+
+检查答复里引用的文件路径/测试/任务号能否在会话证据中找到出处；
+找不到的记为「未验证引用」，用于在最终答复上追加提示而非直接判错。
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ from ubismart.graph.grounding import (
 
 
 def _state(messages, *, handoff=None):  # noqa: ANN001
+    """构造只含消息、交接与 stale_paths 的最小图状态。"""
     return {
         "messages": messages,
         "orchestration_handoff": handoff or {},
@@ -20,6 +25,7 @@ def _state(messages, *, handoff=None):  # noqa: ANN001
 
 
 def test_verified_path_from_tool_call_and_output_is_not_flagged() -> None:
+    """工具调用参数与输出里出现过的路径，视为已验证引用，不告警。"""
     state = _state(
         [
             HumanMessage(content="看 app/a.py"),
@@ -41,6 +47,7 @@ def test_verified_path_from_tool_call_and_output_is_not_flagged() -> None:
 
 
 def test_unknown_path_is_flagged() -> None:
+    """会话里从未出现的路径被标为未验证，提示文案带上该路径。"""
     state = _state([HumanMessage(content="改功能")])
 
     unverified = check_answer("见 src/missing.py:12", state)
@@ -52,12 +59,14 @@ def test_unknown_path_is_flagged() -> None:
 
 
 def test_user_mentioned_path_is_not_flagged() -> None:
+    """用户自己在消息里提到的路径也算证据，不应被误判。"""
     state = _state([HumanMessage(content="修改 app/alpha.py")])
 
     assert check_answer("已修改 app/alpha.py", state) == []
 
 
 def test_worker_handoff_files_and_task_ids_are_evidence() -> None:
+    """编排交接里的任务号与文件属于证据；不存在的任务或文件会被点名。"""
     state = _state(
         [HumanMessage(content="改功能")],
         handoff={
@@ -79,6 +88,7 @@ def test_worker_handoff_files_and_task_ids_are_evidence() -> None:
 
 
 def test_test_reference_is_checked_by_path() -> None:
+    """测试节点 id 按其中的文件路径核对证据，命中则放行。"""
     state = _state(
         [
             ToolMessage(
@@ -95,6 +105,7 @@ def test_test_reference_is_checked_by_path() -> None:
 
 
 def test_grounding_note_is_idempotent() -> None:
+    """已追加过的提示不再重复追加，避免同一答复堆叠多份相同告警。"""
     state = _state([HumanMessage(content="x")])
     answer = "见 missing.py"
 
@@ -104,6 +115,7 @@ def test_grounding_note_is_idempotent() -> None:
 
 
 def test_answer_evidence_counts_verified_and_unverified_refs() -> None:
+    """总引用数与未验证数分别统计，已验证的那条不计入未验证。"""
     state = _state(
         [
             HumanMessage(content="看 app/a.py"),

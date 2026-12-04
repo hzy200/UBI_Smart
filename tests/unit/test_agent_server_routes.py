@@ -27,7 +27,10 @@ pytestmark = pytest.mark.regression
 
 
 class _Runtime:
+    """最小 runtime 替身：可注入失败点、记录调用，供路由层断言成功/错误映射。"""
+
     def __init__(self) -> None:
+        """初始化关闭计数、限额与调用记录等桩状态。"""
         self.closed = 0
         self.limits: list[int] = []
         self.calls: list[tuple] = []
@@ -35,15 +38,18 @@ class _Runtime:
         self.invalid_index = False
 
     def last_run_started_at(self, thread_id: str | None = None) -> str:
+        """返回固定时间戳。"""
         return "2026-01-01T00:00:00+00:00"
 
     async def checkpoints(self, thread_id: str, *, limit: int = 20):
+        """记录 limit，按配置抛错或返回一个检查点。"""
         self.limits.append(limit)
         if self.fail == "checkpoints":
             raise RuntimeError("checkpoint 不可用")
         return [{"checkpoint_id": "c1"}]
 
     async def fork(self, thread_id: str, *, checkpoint_id: str = "") -> str:
+        """按配置抛错或返回 fork 结果。"""
         if self.fail == "fork":
             raise RuntimeError("fork 失败")
         return "forked"
@@ -51,23 +57,28 @@ class _Runtime:
     async def rewind(
         self, thread_id: str, *, checkpoint_id: str = "", steps: int = 1
     ) -> str:
+        """记录回退参数，按配置抛错或返回检查点 id。"""
         self.calls.append(("rewind", steps, checkpoint_id))
         if self.fail == "rewind":
             raise RuntimeError("rewind 失败")
         return "cp-1"
 
     def memories(self, *, scope: str = "project"):
+        """返回按作用域构造的记忆条目。"""
         return [f"{scope}:fact"]
 
     def remember(self, text: str, *, thread_id: str = "", scope: str = "project"):
+        """返回写入后的记忆列表。"""
         return [text]
 
     def forget(self, index: int, *, thread_id: str = "", scope: str = "project"):
+        """按配置抛越界异常或返回删除结果。"""
         if self.invalid_index:
             raise IndexError("索引越界")
         return ["forgotten"]
 
     def clear_memory(self, *, thread_id: str = "", scope: str = "project"):
+        """清空并返回空记忆列表。"""
         return []
 
     def pin_memory(
@@ -78,6 +89,7 @@ class _Runtime:
         thread_id: str = "",
         scope: str = "project",
     ):
+        """返回带固定标志的记忆列表。"""
         return [f"pin:{pinned}"]
 
     def set_memory_priority(
@@ -88,25 +100,31 @@ class _Runtime:
         thread_id: str = "",
         scope: str = "project",
     ):
+        """返回带优先级的记忆列表。"""
         return [f"priority:{priority}"]
 
     def list_snapshots(self, *, limit: int = 20):
+        """按配置抛错或返回一个快照条目。"""
         if self.fail == "snapshots":
             raise RuntimeError("快照不可用")
         return [SnapshotEntry("s1", "a.txt")]
 
     def diff_snapshot(self, *, path=None, snapshot_id=None) -> str:
+        """返回按路径或快照 id 拼出的 diff。"""
         return f"diff:{path or snapshot_id}"
 
     def restore_since(self, prefix: str, *, dry_run: bool = False):
+        """返回按前缀恢复的结果列表。"""
         return [RestoreResult(ok=True, path="a.txt", message=prefix)]
 
     def restore(self, *, path=None, snapshot_id=None) -> RestoreResult:
+        """返回按路径或快照 id 恢复成功的单个结果。"""
         return RestoreResult(ok=True, path=path or "a.txt")
 
     def store_upload(
         self, filename: str, data: bytes, *, thread_id: str = "", max_bytes: int = 0
     ):
+        """返回上传文件的路径、相对路径与字节数。"""
         return {
             "path": f"/ws/.agent/uploads/{thread_id}/{filename}",
             "relative_path": f".agent/uploads/{thread_id}/{filename}",
@@ -114,15 +132,18 @@ class _Runtime:
         }
 
     async def aclose(self) -> None:
+        """记录运行时被关闭。"""
         self.closed += 1
 
 
 def _state_client(tmp_path: Path, runtime: _Runtime) -> TestClient:
+    """注册状态路由，上下文用临时目录、运行时用共享的假对象。"""
     app = FastAPI()
     audit_dir = tmp_path / "audit"
     states: dict = {}
 
     async def close(runtime) -> None:
+        """关闭共享的假运行时。"""
         await runtime.aclose()
 
     register_state_routes(
@@ -144,11 +165,13 @@ def _workspace_client(
     runtime: _Runtime,
     **overrides,
 ) -> tuple[TestClient, Path]:
+    """注册工作区路由并建出真实工作区目录，返回客户端与目录以便造数据。"""
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
     app = FastAPI()
 
     async def close(runtime) -> None:
+        """关闭共享的假运行时。"""
         await runtime.aclose()
 
     settings = Settings(
@@ -174,6 +197,7 @@ def _workspace_client(
 # ---------------- state ----------------
 
 def test_run_started_and_checkpoints(tmp_path) -> None:
+    """run_started 返回时间前缀；checkpoints 透传结果，并把 limit=0 规整为 1。"""
     runtime = _Runtime()
     client = _state_client(tmp_path, runtime)
 
@@ -185,6 +209,7 @@ def test_run_started_and_checkpoints(tmp_path) -> None:
 
 
 def test_checkpoints_error_maps_to_503(tmp_path) -> None:
+    """checkpoint 读取抛异常时映射为 503（服务不可用），而非 500。"""
     runtime = _Runtime()
     runtime.fail = "checkpoints"
     response = _state_client(tmp_path, runtime).get("/v1/checkpoints/t1")
@@ -192,6 +217,7 @@ def test_checkpoints_error_maps_to_503(tmp_path) -> None:
 
 
 def test_fork_and_rewind(tmp_path) -> None:
+    """fork 返回新 thread；rewind 返回目标 checkpoint，且 steps=0 规整为 1。"""
     runtime = _Runtime()
     client = _state_client(tmp_path, runtime)
 
@@ -204,6 +230,7 @@ def test_fork_and_rewind(tmp_path) -> None:
 
 
 def test_fork_and_rewind_errors_map_to_409(tmp_path) -> None:
+    """fork/rewind 抛异常时映射为 409（冲突），表示当前会话状态不允许该操作。"""
     runtime = _Runtime()
     client = _state_client(tmp_path, runtime)
     runtime.fail = "fork"
@@ -213,6 +240,7 @@ def test_fork_and_rewind_errors_map_to_409(tmp_path) -> None:
 
 
 def test_memory_actions(tmp_path) -> None:
+    """记忆读取与各动作（remember/forget/clear/pin/priority）走对分支；越界索引 422。"""
     runtime = _Runtime()
     client = _state_client(tmp_path, runtime)
 
@@ -236,6 +264,7 @@ def test_memory_actions(tmp_path) -> None:
 
 
 def test_audit_sessions_and_recovery(tmp_path) -> None:
+    """审计按 thread 过滤、会话搜索无命中返回空、恢复接口返回 items 结构。"""
     runtime = _Runtime()
     logger = AuditLogger(tmp_path / "audit")
     logger.write(
@@ -257,6 +286,7 @@ def test_audit_sessions_and_recovery(tmp_path) -> None:
 # ---------------- workspace ----------------
 
 def test_files_and_file_content(tmp_path) -> None:
+    """列出/读取工作区文件生效；越界路径与不存在的文件返回 422。"""
     runtime = _Runtime()
     client, workspace = _workspace_client(tmp_path, runtime)
     (workspace / "a.txt").write_text("hi", encoding="utf-8")
@@ -273,10 +303,14 @@ def test_host_files_route_uses_a2l(tmp_path) -> None:
     """host 工作区没有 A3 本地路径，文件树必须走 A2L。"""
 
     class _Caller:
+        """假 A2L 调用器：按 kind 返回文件树/stat/读取等宿主侧结果。"""
+
         def __init__(self) -> None:
+            """初始化调用记录列表。"""
             self.calls: list[tuple] = []
 
         def call(self, kind, *, workspace, payload, grant_id=""):
+            """记录调用并按操作类型返回假宿主结果。"""
             self.calls.append((kind, workspace, payload))
             if kind == "host.list_dir":
                 return {
@@ -301,10 +335,14 @@ def test_host_files_route_uses_a2l(tmp_path) -> None:
             raise AssertionError(kind)
 
     class _Acceptor:
+        """按 a2l_id 分发调用器的替身，仅识别 a2l-1。"""
+
         def __init__(self, caller: _Caller) -> None:
+            """保存绑定的调用者桩。"""
             self.caller = caller
 
         def caller_for(self, a2l_id: str):
+            """仅对已知 a2l_id 返回调用者。"""
             return self.caller if a2l_id == "a2l-1" else None
 
     caller = _Caller()
@@ -313,6 +351,7 @@ def test_host_files_route_uses_a2l(tmp_path) -> None:
     runtime = _Runtime()
 
     async def close(_runtime) -> None:
+        """关闭测试运行时。"""
         await _runtime.aclose()
 
     register_workspace_routes(
@@ -353,6 +392,7 @@ def test_host_files_route_uses_a2l(tmp_path) -> None:
 
 
 def test_git_and_project_routes(tmp_path, monkeypatch) -> None:
+    """git/project 路由透传底层结果；git 抛 BrowseError 时映射为 503。"""
     from ubismart.servers.agent_server_routes import workspace as routes
 
     runtime = _Runtime()
@@ -371,6 +411,7 @@ def test_git_and_project_routes(tmp_path, monkeypatch) -> None:
     }
 
     def boom(*args, **kwargs):
+        """模拟仓库探测失败并抛出 BrowseError。"""
         raise routes.BrowseError("not a repo")
 
     monkeypatch.setattr(routes, "git_summary", boom)
@@ -378,6 +419,7 @@ def test_git_and_project_routes(tmp_path, monkeypatch) -> None:
 
 
 def test_snapshots_diff_and_restore(tmp_path) -> None:
+    """快照列表、diff 与两类恢复（按前缀/按路径）都命中；快照失败映射 503。"""
     runtime = _Runtime()
     client, _ = _workspace_client(tmp_path, runtime)
 
@@ -399,6 +441,7 @@ def test_snapshots_diff_and_restore(tmp_path) -> None:
 
 
 def test_uploads_limits_and_listing(tmp_path) -> None:
+    """上传受单文件/单次数/总量限制，超限 413；列表统计已用字节与相对路径。"""
     runtime = _Runtime()
     client, workspace = _workspace_client(
         tmp_path,
@@ -439,6 +482,7 @@ def test_uploads_limits_and_listing(tmp_path) -> None:
 
 
 def test_uploads_total_quota_and_delete(tmp_path) -> None:
+    """会话累计配额满时拒绝新上传；删除成功返回字节数，缺失 404、越界 422。"""
     runtime = _Runtime()
     client, workspace = _workspace_client(
         tmp_path,
@@ -479,15 +523,18 @@ def test_uploads_total_quota_and_delete(tmp_path) -> None:
 
 
 def test_reject_active_is_called_for_restore(tmp_path) -> None:
+    """恢复前会调用 reject_active 守卫；运行中触发 409 且不关闭 runtime。"""
     runtime = _Runtime()
     workspace = tmp_path / "ws"
     workspace.mkdir()
     app = FastAPI()
 
     async def close(runtime) -> None:
+        """关闭测试运行时。"""
         await runtime.aclose()
 
     def reject(context, thread_id):
+        """模拟运行中拒绝，抛出 409。"""
         raise HTTPException(status_code=409, detail="运行中")
 
     register_workspace_routes(

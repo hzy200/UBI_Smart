@@ -40,6 +40,8 @@ def _counts() -> Counter:
     这些规则**不在 `select` 里**（否则 CI 会立刻变红、然后被 ignore 掉），
     所以这里必须显式 `--select`。配置里的 `ignore` 仍然生效 —— 已评审为
     "这类写法没问题"的 TRY003 / ASYNC240 不会混进预算。
+
+    返回 ``(被整条 ignore 的规则集合, 规则计数 Counter)``。
     """
     result = subprocess.run(
         [
@@ -88,6 +90,10 @@ def _ignored_codes() -> set[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """棘轮入口：超预算或出现预算外规则返回 1，未超支返回 0。
+
+    ``--update`` 按当前代码重写预算文件（数字只许降，修完存量后下调）。
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--update",

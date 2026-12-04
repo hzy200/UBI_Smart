@@ -18,6 +18,7 @@ pytestmark = [
 
 
 def test_local_linux_execution_contract(tmp_path) -> None:
+    """Linux 本地 bash 后端应满足与沙箱后端相同的执行契约。"""
     settings = Settings(
         _env_file=None,
         execution_backend="local",

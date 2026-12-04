@@ -13,6 +13,7 @@ TOKEN = "internal-consent-token"
 
 
 def _client() -> TestClient:
+    """构造注册了同意桥并覆盖当前用户的测试客户端。"""
     app = FastAPI()
     register_consent_bridge(app, token=TOKEN)
     app.dependency_overrides[current_user] = lambda: AuthUser(name="local")
@@ -20,10 +21,12 @@ def _client() -> TestClient:
 
 
 def _headers() -> dict[str, str]:
+    """返回带同意令牌的请求头。"""
     return {"X-Consent-Token": TOKEN}
 
 
 def test_pending_request_roundtrip() -> None:
+    """A2L 创建请求 → 前端可见 pending → 批准后从待办移除、状态变 allowed。"""
     client = _client()
     created = client.post(
         "/internal/consent",
@@ -60,6 +63,7 @@ def test_pending_request_roundtrip() -> None:
 
 
 def test_internal_routes_require_token() -> None:
+    """内部路由必须校验 token，错误 token 返回 403。"""
     client = _client()
     response = client.post(
         "/internal/consent",
@@ -70,6 +74,7 @@ def test_internal_routes_require_token() -> None:
 
 
 def test_decide_unknown_request_is_404() -> None:
+    """对不存在的请求做决定返回 404，不静默吞掉。"""
     client = _client()
     assert (
         client.post("/api/consent/missing", json={"allow": True}).status_code

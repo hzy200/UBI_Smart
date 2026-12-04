@@ -1,6 +1,15 @@
-"""企业管理员 API：用户、配额、上游 Key 与用量。
+"""企业管理员 API：账号、配额、上游 Key、用量、工作区共享与四眼审批。
 
-所有路由都经过 `AdminDep`；前端隐藏入口不构成授权。
+路由组与鉴权（依赖定义见 `web/dependencies.py`；CSRF/来源校验由认证依赖
+`current_user` 统一执行，前端隐藏入口不构成授权）：
+
+- 账号/配额/密钥写入、工作区共享、MFA 重置：`AdminDep`（owner/admin）。
+- 账号/审计/用量/部署级 Provider/健康只读：`AuditorDep`（只读角色可看）。
+- 四眼审批决定与推送：`ApproverDep`；审批历史只读：`ApprovalReadDep`。
+
+列表/统计按 `admin.tenant` 过滤；按 `user_id` 定位的账号端点以目标账号
+所属租户为准。密钥只写不读，响应只回 `has_key`/`last4`；审计的可信源是
+各租户本地哈希链，`control_store` 只是查询索引。
 """
 
 from __future__ import annotations
@@ -34,6 +43,12 @@ from ubismart.web.version import WEB_API_VERSION
 
 
 class CreateUserRequest(BaseModel):
+    """新建企业账号的请求体。
+
+    `role` 刻意不包含 `owner`：所有权只能由既有 owner 经 update 授予，
+    防止新建账号即抢占租户所有权。`max_access_mode` 是该账号的会话权限上限。
+    """
+
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=8, max_length=200)
     email: str = Field(default="", max_length=255)
@@ -47,6 +62,12 @@ class CreateUserRequest(BaseModel):
 
 
 class UpdateUserRequest(BaseModel):
+    """更新账号状态/角色/权限上限；`role` 在此允许提升为 `owner`。
+
+    字段为 `None` 表示不修改。禁用或降级最后一个 owner 会被拒绝（409），
+    避免租户失去管理入口。
+    """
+
     status: str | None = Field(default=None, pattern="^(active|disabled)$")
     role: str | None = Field(
         default=None, pattern="^(owner|admin|approver|auditor|member)$"
@@ -58,30 +79,45 @@ class UpdateUserRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
+    """管理员重置用户密码的请求体；成功后吊销该用户全部会话。"""
+
     password: str = Field(min_length=8, max_length=200)
 
 
 class QuotaRequest(BaseModel):
+    """按用户/日的 token 与人民币额度；`enabled=False` 表示不启用限额。"""
+
     daily_tokens: int = Field(default=0, ge=0)
     daily_cost_cny: float = Field(default=0.0, ge=0)
     enabled: bool = False
 
 
 class ProviderKeyRequest(BaseModel):
+    """设置上游 provider Key 的请求体；Key 只写不读、不回显。"""
+
     api_key: str = Field(min_length=1, max_length=500)
 
 
 class ApprovalDecisionRequest(BaseModel):
+    """单条四眼审批决定；`reason` 随审批记录留存，仅作说明。"""
+
     approved: bool
     reason: str = Field(default="", max_length=500)
 
 
 class BatchApprovalRequest(BaseModel):
+    """批量审批决定；逐条应用，单条失败不影响其余条目。"""
+
     ids: list[str] = Field(min_length=1, max_length=200)
     approved: bool
 
 
 class WorkspaceAclRequest(BaseModel):
+    """工作区只读共享请求。
+
+    目前只支持 `read`：写入/执行权限必须由 workspace.owner 自己完成。
+    """
+
     grantee: str = Field(min_length=1, max_length=128)
     # 目前只支持只读共享；写入/执行必须由 workspace.owner 自己做。
     permission: Literal["read"] = "read"
@@ -89,6 +125,12 @@ class WorkspaceAclRequest(BaseModel):
 
 @dataclass(frozen=True)
 class AdminDeps:
+    """管理员路由的注入依赖集合。
+
+    可选字段为 `None` 表示对应后端未启用：路由据此返回 503 或空结果降级。
+    各 `Callable` 由 app 注入，路由模块不直接访问控制面/密钥环实现。
+    """
+
     settings: Settings
     accounts: Any | None
     sessions: Any | None
@@ -105,6 +147,11 @@ class AdminDeps:
 
 
 def _usage_view(row: dict[str, Any], currency: CurrencyConfig) -> dict[str, Any]:
+    """把 USD 记账字段换算成展示货币，返回新 dict（不修改入参）。
+
+    追加 `cost_cny`/`billed_cny` 与 `currency`。配额判断仍由服务端按美元完成，
+    这里只是展示换算。
+    """
     item = dict(row)
     item["cost_cny"] = float(currency.from_usd(item.get("cost_usd", 0)))
     item["billed_cny"] = float(
@@ -115,14 +162,22 @@ def _usage_view(row: dict[str, Any], currency: CurrencyConfig) -> dict[str, Any]
 
 
 class _EmptyStore:
+    """只读空密钥存储：用于部署级 provider 列表，避免暴露任何用户密钥。"""
+
     def get(self, name: str) -> str:
+        """始终返回空串，表示该 provider 没有配置密钥。"""
         return ""
 
     def has(self, name: str) -> bool:
+        """始终返回 `False`，不泄露任何用户是否配置过密钥。"""
         return False
 
 
 def _day(text: str, fallback: date) -> date:
+    """解析 `YYYY-MM-DD`；空或非法值回退到 `fallback`，不抛异常。
+
+    用量查询用它把可选日期参数收敛成合法日期，非法输入按默认窗口处理。
+    """
     try:
         return datetime.strptime(str(text), "%Y-%m-%d").date()
     except (TypeError, ValueError):
@@ -151,6 +206,7 @@ def _epoch(value: str, *, end_of_day: bool = False) -> str:
 
 
 def _accounts(deps: AdminDeps):
+    """返回账号后端；未启用时 503（fail closed，不静默返回空集合）。"""
     if deps.accounts is None:
         raise HTTPException(
             status_code=503,
@@ -163,6 +219,7 @@ def _accounts(deps: AdminDeps):
 
 
 def _account(deps: AdminDeps, user_id: str) -> dict[str, Any]:
+    """按 id 取账号；不存在时 404。账号主键全局唯一，租户隔离由各端点负责。"""
     row = _accounts(deps).get(user_id)
     if row is None:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -170,6 +227,7 @@ def _account(deps: AdminDeps, user_id: str) -> dict[str, Any]:
 
 
 def _workspace_store(deps: AdminDeps):
+    """返回工作区注册表；未启用或控制面数据库不可用时 503。"""
     if deps.workspace_store is None:
         raise HTTPException(
             status_code=503,
@@ -181,6 +239,10 @@ def _workspace_store(deps: AdminDeps):
 def _workspace_in_tenant(
     deps: AdminDeps, workspace_id: str, admin: AuthUser
 ) -> dict:
+    """取工作区并校验其 owner 与管理员同租户。
+
+    跨租户或不存在都按 404 处理（而非 403），避免泄露对象是否存在。
+    """
     row = _workspace_store(deps).get(workspace_id)
     if row is None:
         raise HTTPException(status_code=404, detail="工作区不存在")
@@ -192,13 +254,19 @@ def _workspace_in_tenant(
 
 
 def _register_list_users(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/users`：列出本租户账号（AuditorDep 可读）。"""
+
     @app.get("/api/admin/users")
     async def list_users(admin: AuditorDep) -> dict:
+        """返回本租户全部账号；`accounts.list` 已剥离密码哈希等敏感字段。"""
         return {"users": _accounts(deps).list(deps.settings.web_account_tenant)}
 
 def _register_create_user(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `POST /api/admin/users`：新建账号（AdminDep）。"""
+
     @app.post("/api/admin/users")
     async def create_user(payload: CreateUserRequest, admin: AdminDep) -> dict:
+        """新建账号并绑定当前租户；用户名冲突抛 `AccountError` → 409。"""
         try:
             row = _accounts(deps).create(
                 payload.username,
@@ -213,10 +281,16 @@ def _register_create_user(app: FastAPI, deps: AdminDeps) -> None:
         return {"user": row}
 
 def _register_update_user(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `PATCH /api/admin/users/{user_id}`：改状态/角色（AdminDep）。"""
+
     @app.patch("/api/admin/users/{user_id}")
     async def update_user(
         user_id: str, payload: UpdateUserRequest, admin: AdminDep
     ) -> dict:
+        """更新账号；禁用或降级最后一个 owner 返回 409，其它校验失败 422。
+
+        禁用成功后立即吊销该用户全部会话，避免旧 Cookie 继续生效。
+        """
         existing = _account(deps, user_id)
         if existing["role"] == "owner" and (
             payload.status == "disabled"
@@ -242,10 +316,13 @@ def _register_update_user(app: FastAPI, deps: AdminDeps) -> None:
         return {"user": row}
 
 def _register_reset_password(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `POST /api/admin/users/{user_id}/reset-password`（AdminDep）。"""
+
     @app.post("/api/admin/users/{user_id}/reset-password")
     async def reset_password(
         user_id: str, payload: ResetPasswordRequest, admin: AdminDep
     ) -> dict:
+        """管理员直接重设密码；成功后吊销该用户全部会话。"""
         _account(deps, user_id)
         try:
             _accounts(deps).reset_password(user_id, payload.password)
@@ -256,8 +333,11 @@ def _register_reset_password(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True}
 
 def _register_get_quota(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/users/{user_id}/quotas`（AuditorDep 只读）。"""
+
     @app.get("/api/admin/users/{user_id}/quotas")
     async def get_quota(user_id: str, admin: AuditorDep) -> dict:
+        """返回目标账号的额度与今日用量；控制面数据库缺失时 503。"""
         row = _account(deps, user_id)
         if deps.control_store is None:
             raise HTTPException(status_code=503, detail="控制面数据库不可用")
@@ -273,10 +353,13 @@ def _register_get_quota(app: FastAPI, deps: AdminDeps) -> None:
         }
 
 def _register_save_quota(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `PUT /api/admin/users/{user_id}/quotas`（AdminDep）。"""
+
     @app.put("/api/admin/users/{user_id}/quotas")
     async def save_quota(
         user_id: str, payload: QuotaRequest, admin: AdminDep
     ) -> dict:
+        """写入目标账号的每日额度，并记录操作人 `admin.name`。"""
         row = _account(deps, user_id)
         if deps.control_store is None:
             raise HTTPException(status_code=503, detail="控制面数据库不可用")
@@ -291,8 +374,11 @@ def _register_save_quota(app: FastAPI, deps: AdminDeps) -> None:
         return {"quota": quota}
 
 def _register_user_providers(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/users/{user_id}/providers`（AuditorDep 只读）。"""
+
     @app.get("/api/admin/users/{user_id}/providers")
     async def user_providers(user_id: str, admin: AuditorDep) -> dict:
+        """列出目标账号可用 provider 的配置状态；只回 `has_key`/`last4`。"""
         row = _account(deps, user_id)
         target = AuthUser(
             name=row["username"],
@@ -316,6 +402,8 @@ def _register_user_providers(app: FastAPI, deps: AdminDeps) -> None:
         }
 
 def _register_save_provider_key(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `PUT /api/admin/users/{user_id}/providers/{provider}`（AdminDep）。"""
+
     @app.put("/api/admin/users/{user_id}/providers/{provider}")
     async def save_provider_key(
         user_id: str,
@@ -323,6 +411,8 @@ def _register_save_provider_key(app: FastAPI, deps: AdminDeps) -> None:
         payload: ProviderKeyRequest,
         admin: AdminDep,
     ) -> dict:
+        """为目标账号写入上游 Key（加密落库）；未知 provider 404，密钥后端
+        不可用 503。响应只返回后四位，绝不回显明文。"""
         row = _account(deps, user_id)
         target = AuthUser(
             name=row["username"],
@@ -353,10 +443,13 @@ def _register_save_provider_key(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True, "last4": last4}
 
 def _register_delete_provider_key(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `DELETE /api/admin/users/{user_id}/providers/{provider}`（AdminDep）。"""
+
     @app.delete("/api/admin/users/{user_id}/providers/{provider}")
     async def delete_provider_key(
         user_id: str, provider: str, admin: AdminDep
     ) -> dict:
+        """删除目标账号的 provider Key；密钥后端不可用时 503。"""
         row = _account(deps, user_id)
         target = AuthUser(
             name=row["username"],
@@ -372,8 +465,11 @@ def _register_delete_provider_key(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True}
 
 def _register_deployment_providers(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/providers`：部署级 provider 列表（AuditorDep）。"""
+
     @app.get("/api/admin/providers")
     async def deployment_providers(admin: AuditorDep) -> dict:
+        """用空密钥存储列出部署配置；`has_key` 恒为假、`last4` 恒为空。"""
         rows = deps.provider_rows(deps.settings, _EmptyStore())
         return {
             "providers": [
@@ -389,12 +485,15 @@ def _register_deployment_providers(app: FastAPI, deps: AdminDeps) -> None:
         }
 
 def _register_auth_events(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/auth-events`：登录安全事件（AuditorDep）。"""
+
     @app.get("/api/admin/auth-events")
     async def auth_events(
         admin: AuditorDep,
         user: str = "",
         limit: int = Query(50, ge=1, le=200),
     ) -> dict:
+        """返回本租户最近登录/登出/限流事件；后端缺失时返回空列表。"""
         if deps.auth_events is None:
             return {"events": []}
         return {
@@ -406,6 +505,8 @@ def _register_auth_events(app: FastAPI, deps: AdminDeps) -> None:
         }
 
 def _register_audit(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/audit`：组织审计索引查询（AuditorDep）。"""
+
     @app.get("/api/admin/audit")
     async def audit(
         admin: AuditorDep,
@@ -422,6 +523,7 @@ def _register_audit(app: FastAPI, deps: AdminDeps) -> None:
         """组织成员的审计索引；可信源仍是各租户的哈希链审计文件。"""
         if deps.control_store is None:
             raise HTTPException(status_code=503, detail="控制面数据库不可用")
+        # 只允许查询本租户成员；越权用户名直接返回空，不暴露他人记录。
         names = (
             [row["username"] for row in deps.accounts.list(admin.tenant)]
             if deps.accounts is not None
@@ -443,6 +545,8 @@ def _register_audit(app: FastAPI, deps: AdminDeps) -> None:
         )
 
 def _register_health(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/health`：控制面健康摘要（AuditorDep）。"""
+
     @app.get("/api/admin/health")
     async def health(admin: AuditorDep) -> dict:
         """管理端健康摘要：数据库连通性 + 进程内计数/连接数。"""
@@ -462,6 +566,8 @@ def _register_health(app: FastAPI, deps: AdminDeps) -> None:
         }
 
 def _register_reindex_search(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `POST /api/admin/search/reindex`：重建搜索索引（AdminDep）。"""
+
     @app.post("/api/admin/search/reindex")
     async def reindex_search(admin: AdminDep) -> dict:
         """重建组织成员的会话搜索索引（标题/摘要）。
@@ -483,6 +589,8 @@ def _register_reindex_search(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True, "reindexed": count}
 
 def _register_usage(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/usage`：租户用量报表（AuditorDep）。"""
+
     @app.get("/api/admin/usage")
     async def usage(
         admin: AuditorDep,
@@ -492,6 +600,7 @@ def _register_usage(app: FastAPI, deps: AdminDeps) -> None:
         limit: int = Query(1000, ge=1, le=5000),
         offset: int = Query(0, ge=0),
     ) -> dict:
+        """按天/用户汇总 token、成本与运行次数；区间非法或超过一年 422。"""
         if deps.control_store is None:
             raise HTTPException(status_code=503, detail="控制面数据库不可用")
         today = datetime.now(UTC).date()
@@ -520,6 +629,8 @@ def _register_usage(app: FastAPI, deps: AdminDeps) -> None:
 def _register_list_workspaces(
     app: FastAPI, deps: AdminDeps
 ) -> None:
+    """注册 `GET /api/admin/workspaces`：组织内可见工作区（AuditorDep）。"""
+
     @app.get("/api/admin/workspaces")
     async def list_workspaces(
         admin: AuditorDep,
@@ -555,10 +666,13 @@ def _register_list_workspaces(
         return {"workspaces": rows}
 
 def _register_list_workspace_acl(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/workspaces/{workspace_id}/acl`（AdminDep）。"""
+
     @app.get("/api/admin/workspaces/{workspace_id}/acl")
     async def list_workspace_acl(
         workspace_id: str, admin: AdminDep
     ) -> dict:
+        """列出工作区只读共享；跨租户按 404 处理。"""
         _workspace_in_tenant(deps, workspace_id, admin)
         return {
             "workspace_id": workspace_id,
@@ -568,12 +682,15 @@ def _register_list_workspace_acl(app: FastAPI, deps: AdminDeps) -> None:
         }
 
 def _register_grant_workspace_acl(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `PUT /api/admin/workspaces/{workspace_id}/acl`（AdminDep）。"""
+
     @app.put("/api/admin/workspaces/{workspace_id}/acl")
     async def grant_workspace_acl(
         workspace_id: str,
         payload: WorkspaceAclRequest,
         admin: AdminDep,
     ) -> dict:
+        """授予同租户用户只读共享；跨租户工作区或被授权人一律 404。"""
         _workspace_in_tenant(deps, workspace_id, admin)
         grantee = payload.grantee.strip()
         target = _accounts(deps).get_by_username(grantee)
@@ -588,10 +705,13 @@ def _register_grant_workspace_acl(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True, "grant": grant}
 
 def _register_revoke_workspace_acl(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `DELETE /api/admin/workspaces/{workspace_id}/acl/{grantee}`。"""
+
     @app.delete("/api/admin/workspaces/{workspace_id}/acl/{grantee}")
     async def revoke_workspace_acl(
         workspace_id: str, grantee: str, admin: AdminDep
     ) -> dict:
+        """撤销工作区只读共享；`removed` 表示是否确实删到了授权行。"""
         _workspace_in_tenant(deps, workspace_id, admin)
         removed = _workspace_store(deps).acl_revoke(
             admin.tenant, workspace_id, grantee
@@ -599,8 +719,14 @@ def _register_revoke_workspace_acl(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True, "removed": bool(removed)}
 
 def _register_reset_user_mfa(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `POST /api/admin/users/{user_id}/mfa-reset`（AdminDep）。"""
+
     @app.post("/api/admin/users/{user_id}/mfa-reset")
     async def reset_user_mfa(user_id: str, admin: AdminDep) -> dict:
+        """清除目标账号 MFA 并吊销其会话；MFA 后端缺失时 503。
+
+        重置事件写审计，但审计失败不阻断重置。
+        """
         if deps.mfa is None:
             raise HTTPException(
                 status_code=503, detail="MFA 后端未启用"
@@ -621,11 +747,14 @@ def _register_reset_user_mfa(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True}
 
 def _register_pending_approvals(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/approvals`：待审批队列（ApproverDep）。"""
+
     @app.get("/api/admin/approvals")
     async def pending_approvals(
         admin: ApproverDep,
         limit: int = Query(200, ge=1, le=1000),
     ) -> dict:
+        """返回本租户待审批队列；四眼审批未启用时 `enabled=false`。"""
         if deps.approvals is None:
             return {"approvals": [], "enabled": False}
         return {
@@ -636,6 +765,8 @@ def _register_pending_approvals(app: FastAPI, deps: AdminDeps) -> None:
         }
 
 def _register_approval_history(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/approvals/history`：审批历史（ApprovalReadDep）。"""
+
     @app.get("/api/admin/approvals/history")
     async def approval_history(
         admin: ApprovalReadDep,
@@ -646,6 +777,7 @@ def _register_approval_history(app: FastAPI, deps: AdminDeps) -> None:
         limit: int = Query(100, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ) -> dict:
+        """分页查询审批历史；未知状态 422，日期区间非法按无过滤处理。"""
         if status and status not in {
             "pending",
             "approved",
@@ -674,6 +806,8 @@ def _register_approval_history(app: FastAPI, deps: AdminDeps) -> None:
         return data
 
 def _register_approval_stream(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `GET /api/admin/approvals/stream`：审批队列 SSE（ApproverDep）。"""
+
     @app.get("/api/admin/approvals/stream")
     async def approval_stream(
         request: Request,
@@ -686,6 +820,7 @@ def _register_approval_stream(app: FastAPI, deps: AdminDeps) -> None:
         """
 
         async def events() -> AsyncIterator[str]:
+            """每 2 秒对比一次待审批快照，仅变化时推送；异常以事件告知。"""
             if deps.approvals is None:
                 yield 'data: {"enabled": false, "approvals": [], "count": 0}\n\n'
                 return
@@ -722,12 +857,18 @@ def _register_approval_stream(app: FastAPI, deps: AdminDeps) -> None:
         )
 
 def _register_decide_approval(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `POST /api/admin/approvals/{approval_id}/decide`（ApproverDep）。"""
+
     @app.post("/api/admin/approvals/{approval_id}/decide")
     async def decide_approval(
         approval_id: str,
         payload: ApprovalDecisionRequest,
         admin: ApproverDep,
     ) -> dict:
+        """写入四眼审批决定；自批 409（`approval.self`）、不存在 404。
+
+        审批未启用时 503；决定成功会计量并尽力写审计。
+        """
         if deps.approvals is None:
             raise HTTPException(
                 status_code=503, detail="四眼审批未启用"
@@ -764,11 +905,14 @@ def _register_decide_approval(app: FastAPI, deps: AdminDeps) -> None:
         return {"ok": True, "approval": row}
 
 def _register_batch_approvals(app: FastAPI, deps: AdminDeps) -> None:
+    """注册 `POST /api/admin/approvals/batch`：批量审批（ApproverDep）。"""
+
     @app.post("/api/admin/approvals/batch")
     async def batch_approvals(
         payload: BatchApprovalRequest,
         admin: ApproverDep,
     ) -> dict:
+        """逐条应用审批决定；自批/不存在计入 `results` 的失败项，不中断整批。"""
         if deps.approvals is None:
             raise HTTPException(status_code=503, detail="四眼审批未启用")
         results: list[dict[str, Any]] = []
@@ -818,6 +962,7 @@ def _register_batch_approvals(app: FastAPI, deps: AdminDeps) -> None:
 
 
 def register_admin_routes(app: FastAPI, deps: AdminDeps) -> None:
+    """把全部 `/api/admin/*` 路由挂到 app；鉴权在各自依赖上强制。"""
     _register_list_users(app, deps)
     _register_create_user(app, deps)
     _register_update_user(app, deps)

@@ -29,6 +29,11 @@ _TOPICS: tuple[tuple[str, str, str, str], ...] = (
 
 
 def _cases() -> list[dict[str, Any]]:
+    """生成 24 条种子标注：每个主题各有 有证据 / 错锚点 / 无证据 三类。
+
+    每个主题共享同一份 sources，只改答案里的引用与是否携带证据，从而隔离
+    “证据是否正确”这一个变量。
+    """
     cases: list[dict[str, Any]] = []
     for index, (name, path, anchor, quote) in enumerate(_TOPICS):
         sources = [
@@ -76,10 +81,12 @@ JUDGE_CASES: tuple[dict[str, Any], ...] = tuple(_cases())
 
 
 def as_jsonl() -> str:
+    """把种子集序列化成 JSONL 文本（不写文件），每行一条、保留中文。"""
     return "\n".join(
         json.dumps(item, ensure_ascii=False) for item in JUDGE_CASES
     )
 
 
 def write_jsonl(path: str | Path) -> None:
+    """把种子集写成 JSONL 文件（UTF-8，末尾换行）；目录需已存在。"""
     Path(path).write_text(as_jsonl() + "\n", encoding="utf-8")

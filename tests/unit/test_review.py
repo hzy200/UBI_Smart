@@ -46,6 +46,7 @@ def workspace(tmp_path: Path) -> Path:
 
 
 def _before(workspace: Path, relpath: str, content: str) -> None:
+    """在最新留底里写入「改动前」的内容。"""
     target = workspace / ".agent/backups" / SID_NEW / relpath
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
@@ -57,6 +58,7 @@ def _absent(workspace: Path, relpath: str) -> None:
 
 
 def _now(workspace: Path, relpath: str, content: str) -> None:
+    """写入文件当前内容，供审查脚本与留底做差异比较。"""
     target = workspace / relpath
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
@@ -75,6 +77,7 @@ def _run(workspace: Path, *, watermark: str = SID_OLD) -> dict:
 
 
 def _rules(payload: dict, severity: str | None = None) -> list[str]:
+    """从报告 payload 中提取命中的规则名，可按严重级别过滤。"""
     return [
         f["rule"]
         for f in payload["findings"]
@@ -85,6 +88,7 @@ def _rules(payload: dict, severity: str | None = None) -> list[str]:
 # ---------------- 规则：结构性缺陷（blocking） ----------------
 
 def test_syntax_error_blocks(workspace: Path) -> None:
+    """改出语法错误的 Python 文件记为 blocking，且计入已检查文件数。"""
     _before(workspace, "broken.py", "def ok():\n    return 1\n")
     _now(workspace, "broken.py", "def (\n")
 
@@ -94,6 +98,7 @@ def test_syntax_error_blocks(workspace: Path) -> None:
 
 
 def test_debug_leftovers_block(workspace: Path) -> None:
+    """新增的 breakpoint() 是 blocking，行号指向新增行。"""
     _before(workspace, "a.py", "def f():\n    return 1\n")
     _now(workspace, "a.py", "def f():\n    breakpoint()\n    return 1\n")
 
@@ -104,6 +109,7 @@ def test_debug_leftovers_block(workspace: Path) -> None:
 
 
 def test_unclosed_markdown_code_fence_blocks(workspace: Path) -> None:
+    """未闭合的 Markdown 代码围栏是 blocking。"""
     _before(workspace, "docs/guide.md", "# 标题\n\n正文\n")
     _now(workspace, "docs/guide.md", "# 标题\n\n```python\nprint(1)\n")
 
@@ -113,6 +119,7 @@ def test_unclosed_markdown_code_fence_blocks(workspace: Path) -> None:
 
 
 def test_broken_relative_markdown_link_warns(workspace: Path) -> None:
+    """指向不存在文件的相对链接只给 warning，不阻断。"""
     _before(workspace, "docs/guide.md", "# 标题\n")
     _now(workspace, "docs/guide.md", "# 标题\n\n[不存在](missing.md)\n")
 
@@ -180,6 +187,7 @@ def test_preexisting_problems_are_not_reported(workspace: Path) -> None:
 
 
 def test_todo_and_print_are_warnings(workspace: Path) -> None:
+    """新增的 print 调试残留与 TODO 标记都只算 warning。"""
     _before(workspace, "a.py", "def f():\n    return 1\n")
     _now(workspace, "a.py", "def f():\n    print('debug')\n    return 1  # TODO 收拾\n")
 
@@ -200,6 +208,7 @@ def test_a_new_file_counts_as_all_added(workspace: Path) -> None:
 
 
 def test_unchanged_file_is_not_reviewed(workspace: Path) -> None:
+    """与留底完全一致的文件不算改动，不进入检查范围。"""
     _before(workspace, "a.py", "print('x')\n")
     _now(workspace, "a.py", "print('x')\n")
 
@@ -225,6 +234,7 @@ def test_snapshots_at_or_below_the_watermark_are_ignored(workspace: Path) -> Non
 
 
 def test_watermark_advances_to_the_newest_snapshot(workspace: Path) -> None:
+    """有改动时水位线推进到最新留底；无新留底时保持原值不倒退。"""
     _before(workspace, "a.py", "def f():\n    return 1\n")
     _now(workspace, "a.py", "def f():\n    return 2\n")
 
@@ -253,6 +263,7 @@ def test_earliest_snapshot_in_range_is_the_baseline(workspace: Path) -> None:
 # ---------------- 解析与短路 ----------------
 
 def test_result_renders_blocking_and_warning_separately() -> None:
+    """结果对象区分 blocking 与 warning，渲染文本含文件数与具体位置。"""
     result = ReviewResult(
         status="blocked",
         checked_files=3,
@@ -303,18 +314,24 @@ def test_noop_job_can_be_parsed_from_surrounding_output() -> None:
 # ---------------- 节点短路 ----------------
 
 class _FakeSandbox:
+    """记录 run 调用次数的沙箱桩，用于验证节点短路。"""
+
     def __init__(self) -> None:
+        """初始化沙箱设置并重置 run 调用计数。"""
         self.settings = Settings(_env_file=None, wsl_workspace="/ws")
         self.runs = 0
 
     def run(self, command: str, *, cwd: str | None = None, timeout: int | None = None):
+        """自增调用计数并返回成功且无输出的执行结果。"""
         self.runs += 1
         return ExecResult(command=command, exit_code=0, stdout="", stderr="", duration_ms=1)
 
     def cached_probe(self, key: str, producer):
+        """直接调用 producer，跳过缓存逻辑。"""
         return producer()
 
     def forget_probe(self, key: str) -> None:
+        """空操作的缓存失效桩。"""
         return None
 
 
@@ -327,6 +344,7 @@ def test_clean_step_skips_review() -> None:
 
 
 def test_review_disabled_short_circuits() -> None:
+    """关闭审查后即使有改动也不执行命令。"""
     sandbox = _FakeSandbox()
     sandbox.settings = Settings(_env_file=None, wsl_workspace="/ws", review_enabled=False)
     out = make_review_node(sandbox, "/ws")({"dirty": True}, None)  # type: ignore[arg-type]
@@ -338,6 +356,7 @@ def test_review_blocking_signature_accumulates(monkeypatch: pytest.MonkeyPatch) 
     """同一阻断问题连续出现时要累计，不能被 verify 的清零逻辑掩盖。"""
 
     def _fake_run(*args, **kwargs):  # noqa: ANN002, ANN003
+        """返回含阻断发现的审查结果，用于验证签名累积。"""
         return ReviewResult(
             status="blocked",
             findings=[
@@ -371,6 +390,7 @@ def test_review_blocking_signature_accumulates(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_route_after_review_replans_on_repeated_same_failure() -> None:
+    """同一阻断问题达到阈值时转 REPLAN，未达阈值则继续 REPAIR。"""
     route = make_route_after_review(3, max_same_failures=2)
 
     assert (
@@ -395,10 +415,41 @@ def test_route_after_review_replans_on_repeated_same_failure() -> None:
     )
 
 
+def test_shell_mutations_are_reported_as_unreviewed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """shell 改过的路径无法被留底差异覆盖，应显式告警为未审查。"""
+    def _fake_run(*args, **kwargs):  # noqa: ANN002, ANN003
+        """返回零改动文件的干净结果，用于验证 shell 变更提醒。"""
+        return ReviewResult(
+            status="clean",
+            checked_files=0,
+            watermark=SID_NEW,
+            summary="审查 0 个改动文件：未发现问题",
+        )
+
+    monkeypatch.setattr("ubismart.graph.nodes.review.run_review", _fake_run)
+    out = make_review_node(_FakeSandbox(), "/ws")(
+        {
+            "dirty": True,
+            "review_watermark": SID_OLD,
+            "shell_mutated_paths": ["src/a.py"],
+        },
+        None,  # type: ignore[arg-type]
+    )
+
+    assert out["review"]["status"] == "warned"
+    rules = [item["rule"] for item in out["review"]["findings"]]
+    assert "shell-mutation-unreviewed" in rules
+    assert "shell" in out["review"]["summary"]
+
+
 def test_an_environment_failure_is_warned_and_does_not_advance_watermark(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """审查环境不可用时记 warned 且不推进水位线，下一轮仍会重审。"""
     def _boom(*args, **kwargs):  # noqa: ANN002, ANN003
+        """模拟审查环境不可用并抛错。"""
         raise RuntimeError("wsl.exe 不可用")
 
     monkeypatch.setattr("ubismart.graph.nodes.review.run_review", _boom)
@@ -412,10 +463,14 @@ def test_an_environment_failure_is_warned_and_does_not_advance_watermark(
 
 
 class _LintSandbox:
+    """返回固定 linter 输出（退出码 1）的沙箱桩。"""
+
     def __init__(self, stdout: str) -> None:
+        """保存固定的 linter 标准输出。"""
         self.stdout = stdout
 
     def run(self, command: str, *, cwd: str | None = None, **kwargs):  # noqa: ANN001
+        """返回退出码为 1 的固定 linter 输出。"""
         return ExecResult(
             command=command,
             exit_code=1,
@@ -426,6 +481,7 @@ class _LintSandbox:
 
 
 def test_lint_findings_block_only_changed_files() -> None:
+    """linter 问题只在命中改动文件时记为发现，未改动文件的既有问题忽略。"""
     sandbox = _LintSandbox("src/a.py:3: E501 line too long\n")
 
     changed = _lint_findings(
@@ -448,6 +504,7 @@ def test_lint_findings_block_only_changed_files() -> None:
 
 
 def test_gofmt_findings_are_parsed() -> None:
+    """gofmt 输出被解析成 format:gofmt 发现，定位到文件。"""
     sandbox = _LintSandbox("./src/main.go\n")
 
     findings = _lint_findings(
@@ -465,6 +522,7 @@ def test_gofmt_findings_are_parsed() -> None:
 
 
 def test_rustfmt_findings_are_parsed() -> None:
+    """rustfmt 输出被解析成带行号的 format:rustfmt 发现，去掉工作区前缀。"""
     sandbox = _LintSandbox("Diff in /ws/src/main.rs at line 7:\n")
 
     findings = _lint_findings(
@@ -488,6 +546,7 @@ def test_node_passes_the_watermark_through(monkeypatch: pytest.MonkeyPatch) -> N
     def _fake_run(
         _sandbox, _root, *, watermark="", enable_linters=True, lint_blocking=False
     ):
+        """捕获入参并返回干净结果，验证水印透传。"""
         captured.update(
             watermark=watermark,
             enable_linters=enable_linters,
@@ -534,13 +593,16 @@ def _blocking_review_graph(limit: int):
     calls = {"act": 0, "review": 0, "replan": 0}
 
     def act(state, config):
+        """记录 act 调用并返回一条助手消息。"""
         calls["act"] += 1
         return {"messages": [AIMessage(content=f"attempt {calls['act']}")]}
 
     def verify_node(state, config):
+        """返回验证通过。"""
         return {"verification": {"status": "ok"}}
 
     def review_node(state, config):
+        """记录 review 调用并返回阻断结果。"""
         calls["review"] += 1
         return {
             "review": {
@@ -553,6 +615,7 @@ def _blocking_review_graph(limit: int):
         }
 
     def replan_node(state, config):
+        """记录 replan 调用并清空剩余计划。"""
         calls["replan"] += 1
         # 放弃：砍掉剩余步骤，让任务如实收尾
         return {"plan": []}
@@ -651,20 +714,25 @@ def _nudge_graph(*, nudge_enabled: bool, limit: int = 3):
     calls = {"act": 0, "nudge": 0, "advance": 0, "respond": 0}
 
     def act(state, config):
+        """记录 act 调用并返回读完消息。"""
         calls["act"] += 1
         return {"messages": [AIMessage(content="我读完了")]}
 
     def verify_node(state, config):
         # `dirty=False` 时真节点就是这条短路
+        """返回空验证，模拟 dirty=False 短路。"""
         return {"verification": {}}
 
     def review_node(state, config):
+        """返回空审查，模拟短路。"""
         return {"review": {}}
 
     def counting(name, inner):
         # nudge 是**纯函数**（只收 state）—— LangGraph 靠签名决定传几个参数，
         # 包一层之后要自己按同样口径调用，否则会多传一个 config。
+        """包装节点并统计调用次数，兼容纯函数签名。"""
         def wrapper(state, config):
+            """统计调用后只按 state 调用内部节点。"""
             calls[name] += 1
             return inner(state)
         return wrapper
@@ -699,6 +767,7 @@ def _nudge_graph(*, nudge_enabled: bool, limit: int = 3):
 
 
 def _run_nudge_graph(enabled: bool) -> dict:
+    """以给定 nudge 开关运行两步计划图，返回 advance 节点调用记录。"""
     app, calls = _nudge_graph(nudge_enabled=enabled)
     asyncio.run(app.ainvoke(
         # 两步计划：单步计划下 `has_more_steps` 为假会直接去 RESPOND，

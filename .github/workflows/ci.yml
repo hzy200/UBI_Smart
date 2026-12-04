@@ -93,6 +93,9 @@ jobs:
         # 存量 120 处一次修不完，但闸门必须存在：`try-except-pass` 之类只允许
         # 减少，不允许新增。修完一处就用 `--update` 把预算降下来。
         run: python scripts/check_lint_budget.py
+      - name: 宽泛异常捕获预算（棘轮）
+        # BLE001 存量按文件记账，只许下降；新增 `except Exception` 会在这里被拦住。
+        run: python scripts/check_broad_except_budget.py
       - name: 类型检查（安全/终端边界 strict）
         run: mypy
       - name: 性能冒烟（策略/终端/限流热路径）

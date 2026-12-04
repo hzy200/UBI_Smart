@@ -1,4 +1,17 @@
-"""从 LangSmith 实验生成量化报告（JSON + Markdown）。"""
+"""从 LangSmith 实验生成量化报告（JSON + Markdown）。
+
+数据来源：`langsmith.Client.list_runs(project_name=...)` 的根 run —— 从 `inputs`
+取 case 元信息，从 `outputs` 取 `passed / verdict / metrics`。汇总维度：
+
+- 总览：任务数、通过数、通过率、verdict 分布；
+- 分类 / 档位：各自的通过率与 token、平均耗时；
+- token 与运行时间：sum / avg / p50 / p95 / max，主 agent、worker、子智能体分开；
+- 机制指标：工具调用、写、步数、重规划、worker 合并与冲突、验证分布；
+- 失败任务清单。
+
+`collect()` 产出结构化 dict，`render_markdown()` 渲染成文档；`main()` 同时写
+JSON 与 Markdown 两份产物。报告只统计 token、不换算美元成本（未配置单价）。
+"""
 
 from __future__ import annotations
 
@@ -15,6 +28,10 @@ from ubismart.config import get_settings
 
 
 def _pct(values: list[float], q: float) -> float:
+    """按分位数 `q`（0..1）取有序列表中的最近值；空列表返回 0.0。
+
+    用整数下标近似分位，避免引入 numpy；样本很少时精度有限，够报告用。
+    """
     if not values:
         return 0.0
     ordered = sorted(values)
@@ -23,6 +40,7 @@ def _pct(values: list[float], q: float) -> float:
 
 
 def _num(value: Any) -> float:
+    """把 metrics 值安全转成 float；`None` 或非法值一律当 0.0，避免整份报告崩溃。"""
     try:
         return float(value or 0)
     except (TypeError, ValueError):
@@ -30,6 +48,7 @@ def _num(value: Any) -> float:
 
 
 def _summary(values: list[float]) -> dict[str, float]:
+    """把一个指标序列压成 sum / avg / p50 / p95 / max（各保留两位）。"""
     return {
         "sum": round(sum(values), 2),
         "avg": round(statistics.mean(values), 2) if values else 0.0,
@@ -40,7 +59,10 @@ def _summary(values: list[float]) -> dict[str, float]:
 
 
 def _bucket_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """汇总一组记录：通过率、主/worker token 与平均耗时（供分类/档位分桶）。"""
+
     def vals(path: str) -> list[float]:
+        """从每条记录的 `metrics` 中抽取某字段并转成 float。"""
         return [_num(r["metrics"].get(path)) for r in records]
 
     return {
@@ -69,6 +91,12 @@ def _bucket_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def collect(project: str) -> dict[str, Any]:
+    """拉取一个 LangSmith 项目的根 run 并汇总成报告 dict。
+
+    副作用：把配置里的 `langsmith_api_key` 写进环境变量，且需要联网调用
+    LangSmith；`langsmith` 未安装时导入失败。返回结构同时喂给
+    `render_markdown()` 和 JSON 产物，不修改远端数据。
+    """
     from langsmith import Client
 
     settings = get_settings()
@@ -123,6 +151,7 @@ def collect(project: str) -> dict[str, Any]:
             failures.append(record)
 
     def values(path: str) -> list[float]:
+        """抽取所有记录某字段的数值序列（缺失按 0.0）。"""
         return [_num(r["metrics"].get(path)) for r in records]
 
     token_in = values("input_tokens")
@@ -162,6 +191,7 @@ def collect(project: str) -> dict[str, Any]:
         ).total_seconds()
 
     def total_tokens(record: dict[str, Any]) -> float:
+        """算一条记录的总 token：主 agent + worker + 子智能体的输入与输出之和。"""
         metrics = record["metrics"]
         return sum(
             _num(metrics.get(key))
@@ -258,6 +288,7 @@ def collect(project: str) -> dict[str, Any]:
 
 
 def render_markdown(data: dict[str, Any]) -> str:
+    """把 `collect()` 的结果渲染成 Markdown 报告文本（含各维度表格）。"""
     lines = [
         f"# LangSmith 量化报告：`{data['project']}`",
         "",
@@ -401,6 +432,7 @@ def render_markdown(data: dict[str, Any]) -> str:
 
 
 def main() -> int:
+    """命令行入口：collect 后写 JSON 与 Markdown 两份产物，打印通过率摘要。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", required=True)
     parser.add_argument("--json-out", default="tests/eval/reports/langsmith_report.json")

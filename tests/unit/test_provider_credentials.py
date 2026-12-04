@@ -20,10 +20,12 @@ KEY = b"k" * 32
 
 
 def _store(tmp_path: Path) -> ControlStore:
+    """构造临时 SQLite 控制面存储。"""
     return ControlStore(f"sqlite:///{tmp_path / 'control.db'}")
 
 
 def test_encrypt_roundtrip_and_last4(tmp_path) -> None:
+    """加密存取往返、last4 正确且明文不落库；删除后不再存在。"""
     store = _store(tmp_path)
     secrets = CredentialStore(store.engine, KEY)
     last4 = secrets.set("default", "alice", "deepseek", "sk-abcdefgh1234")
@@ -43,6 +45,7 @@ def test_encrypt_roundtrip_and_last4(tmp_path) -> None:
 
 
 def test_users_cannot_read_each_others_keys(tmp_path) -> None:
+    """用户作用域隔离：读他人 Key 返回空串。"""
     store = _store(tmp_path)
     secrets = CredentialStore(store.engine, KEY)
     secrets.set("default", "alice", "deepseek", "alice-key")
@@ -51,6 +54,7 @@ def test_users_cannot_read_each_others_keys(tmp_path) -> None:
 
 
 def test_rotate_master_key_reencrypts_and_bumps_version(tmp_path) -> None:
+    """轮换主密钥重加密全部密文、版本号递增，旧 Key 无法再解密。"""
     store = _store(tmp_path)
     new_key = b"n" * 32
     credentials = CredentialStore(store.engine, KEY, key_version=1)
@@ -77,6 +81,7 @@ def test_rotate_master_key_reencrypts_and_bumps_version(tmp_path) -> None:
 
 
 def test_master_key_material_scan(tmp_path) -> None:
+    """扫描备份目录能否发现主密钥材料（明文 dump 或独立密钥文件）。"""
     import base64
 
     from ubismart.control.credentials import find_master_key_material
@@ -99,6 +104,7 @@ def test_master_key_material_scan(tmp_path) -> None:
 
 
 def test_missing_master_key_refuses_write(tmp_path) -> None:
+    """主密钥为空时拒绝写入，并提示配置环境变量。"""
     store = _store(tmp_path)
     secrets = CredentialStore(store.engine, b"")
     with pytest.raises(CredentialError, match="AGENT_SECRET_MASTER_KEY"):
@@ -107,6 +113,7 @@ def test_missing_master_key_refuses_write(tmp_path) -> None:
 
 
 def test_tampered_ciphertext_fails_closed(tmp_path) -> None:
+    """密文被篡改时解密失败（fail-closed），不返回脏数据。"""
     store = _store(tmp_path)
     secrets = CredentialStore(store.engine, KEY)
     secrets.set("default", "alice", "deepseek", "sk-secret")
@@ -122,31 +129,43 @@ def test_tampered_ciphertext_fails_closed(tmp_path) -> None:
 
 
 class _Fallback:
+    """兜底密钥存储桩：用 dict 模拟 OS 密钥环。"""
+
     def __init__(self) -> None:
+        """初始化空数据表。"""
         self.data: dict[str, str] = {}
 
     def get(self, name: str) -> str:
+        """取值，缺失时返回空串。"""
         return self.data.get(name, "")
 
     def set(self, name: str, value: str) -> None:
+        """写入键值。"""
         self.data[name] = value
 
     def delete(self, name: str) -> None:
+        """删除指定键。"""
         self.data.pop(name, None)
 
     def has(self, name: str) -> bool:
+        """是否存在非空值。"""
         return bool(self.data.get(name))
 
 
 class _UserKeyStore:
+    """用户级密钥存储桩：固定返回用户自己的 Key。"""
+
     def get(self, name: str) -> str:
+        """固定返回 user-key。"""
         return "user-key"
 
     def has(self, name: str) -> bool:
+        """恒报告存在用户级 Key。"""
         return True
 
 
 def test_user_key_overrides_environment_key() -> None:
+    """多用户下用户级 Key 覆盖环境配置的 Key。"""
     providers = json.dumps([
         {
             "name": "deepseek",
@@ -171,6 +190,7 @@ def test_user_key_overrides_environment_key() -> None:
 
 
 def test_scoped_store_prefers_database_then_fallback(tmp_path) -> None:
+    """作用域存储优先读数据库，缺失时回退到兜底存储。"""
     store = _store(tmp_path)
     credentials = CredentialStore(store.engine, KEY)
     fallback = _Fallback()
@@ -188,6 +208,7 @@ def test_scoped_store_prefers_database_then_fallback(tmp_path) -> None:
 
 
 def test_decode_master_key_accepts_hex_and_rejects_bad_input(monkeypatch) -> None:
+    """主密钥解析支持 hex/base64，非法或长度不符时报错；load 支持参数与环境变量。"""
     import base64
 
     from ubismart.control.credentials import _decode_key, load_master_key
@@ -211,6 +232,7 @@ def test_decode_master_key_accepts_hex_and_rejects_bad_input(monkeypatch) -> Non
 
 
 def test_master_key_file_roundtrip(tmp_path) -> None:
+    """从 base64 编码的密钥文件读取主密钥。"""
     import base64
 
     from ubismart.control.credentials import load_master_key
@@ -221,6 +243,7 @@ def test_master_key_file_roundtrip(tmp_path) -> None:
 
 
 def test_missing_key_cannot_read_existing_ciphertext(tmp_path) -> None:
+    """缺主密钥时即使已有密文也无法读取（fail-closed）。"""
     store = _store(tmp_path)
     CredentialStore(store.engine, KEY).set(
         "default", "alice", "deepseek", "sk-x"
@@ -233,6 +256,7 @@ def test_missing_key_cannot_read_existing_ciphertext(tmp_path) -> None:
 
 
 def test_set_rejects_empty_value_and_counts(tmp_path) -> None:
+    """空值被拒；计数与 provider 列表反映已存条目。"""
     store = _store(tmp_path)
     credentials = CredentialStore(store.engine, KEY)
     with pytest.raises(CredentialError, match="不能为空"):
@@ -248,6 +272,7 @@ def test_set_rejects_empty_value_and_counts(tmp_path) -> None:
 def test_rotate_validates_keys_and_rolling_back_on_decrypt_failure(
     tmp_path,
 ) -> None:
+    """轮换校验新旧密钥长度；解密失败时整体回滚，不留半成品。"""
     from sqlalchemy.orm import Session
 
     from ubismart.control.schema import ControlProviderKey
@@ -280,6 +305,7 @@ def test_rotate_validates_keys_and_rolling_back_on_decrypt_failure(
 
 
 def test_scoped_store_decrypt_branches(tmp_path) -> None:
+    """缺主密钥或密文损坏时作用域存储 fail-closed；缺失项 has/last4 返回空。"""
     store = _store(tmp_path)
     credentials = CredentialStore(store.engine, KEY)
     credentials.set("default", "alice", "deepseek", "sk-x")
@@ -307,6 +333,7 @@ def test_scoped_store_decrypt_branches(tmp_path) -> None:
 
 
 def test_master_key_material_edge_cases(tmp_path) -> None:
+    """key_file 不在扫描根内不误报；空主密钥直接返回现有结果。"""
     from ubismart.control.credentials import find_master_key_material
 
     outside = tmp_path / "outside.key"

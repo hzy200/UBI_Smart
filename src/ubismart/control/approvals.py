@@ -21,6 +21,8 @@ from ubismart.security.secrets import redact_secrets
 
 
 class ApprovalError(RuntimeError):
+    """审批相关业务错误基类。"""
+
     pass
 
 
@@ -29,6 +31,7 @@ class SelfApprovalError(ApprovalError):
 
 
 def _now() -> str:
+    """当前 epoch 秒（字符串）；审批表用秒级时间戳存储创建/决定/过期时间。"""
     return str(int(time.time()))
 
 
@@ -43,6 +46,7 @@ def _iso(value: str) -> str:
 
 
 def _public(row: ControlApproval) -> dict[str, Any]:
+    """把审批行投影为对外字典，并附 ISO 时间字段供前端显示。"""
     return {
         "id": row.id,
         "tenant": row.tenant,
@@ -66,7 +70,15 @@ def _public(row: ControlApproval) -> dict[str, Any]:
 
 
 class ApprovalStore:
+    """四眼审批事实存储。
+
+    记录 L3 等高等级调用的审批请求与管理员决定。发起人不能自批，只有
+    非发起人的 owner/admin 写入的 approved/denied 才会在 `merge_decisions`
+    中生效；未知 call_id 在四眼开启时按 fail closed 处理。
+    """
+
     def __init__(self, engine: Engine) -> None:
+        """绑定数据库引擎。"""
         self.engine = engine
 
     def record_pending(
@@ -82,6 +94,12 @@ class ApprovalStore:
         requested_by: str,
         ttl_s: int = 3600,
     ) -> None:
+        """记录一条待审批事实；`call_id` 为空或等级 ≤0 时直接返回。
+
+        命令文本先脱敏再截断入库，避免把凭据写进审批表。已存在同一
+        `(tenant, thread, call_id)` 且仍 pending 时只更新展示字段；并发
+        插入撞唯一约束则由已有行兜底。`ttl_s` 决定过期时间（至少 60 秒）。
+        """
         if not call_id or level_int <= 0:
             return
         now = int(time.time())
@@ -134,6 +152,12 @@ class ApprovalStore:
         approver: str,
         approved: bool,
     ) -> dict[str, Any] | None:
+        """管理员对一条审批做出决定，返回更新后的对外字典。
+
+        审批不存在或租户不符返回 `None`；发起人试图批准自己的请求抛
+        `SelfApprovalError`（防单人自批）。只有 pending 行会被更新，重复决定
+        不会覆盖既有结果。
+        """
         now = _now()
         with Session(self.engine) as session, session.begin():
             row = session.get(ControlApproval, str(approval_id))
@@ -225,6 +249,7 @@ class ApprovalStore:
     def pending(
         self, tenant: str, *, limit: int = 200
     ) -> list[dict[str, Any]]:
+        """列出该租户仍待审批的记录，按创建时间倒序，最多 `limit` 条。"""
         with Session(self.engine) as session:
             rows = session.scalars(
                 select(ControlApproval)
@@ -289,6 +314,7 @@ class ApprovalStore:
         }
 
     def purge_expired(self) -> int:
+        """删除已过期且仍 pending 的审批；返回删除行数（已决定记录保留）。"""
         now = int(time.time())
         with Session(self.engine) as session, session.begin():
             return int(

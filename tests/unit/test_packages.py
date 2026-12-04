@@ -23,6 +23,7 @@ from ubismart.tools.deps import PackageSpecError, validate_package
     ],
 )
 def test_accepts_legitimate_specs(spec: str) -> None:
+    """常规包名、版本约束、extras 与合法分隔符都应原样通过。"""
     assert validate_package(spec) == spec
 
 
@@ -53,11 +54,13 @@ def test_accepts_legitimate_specs(spec: str) -> None:
     ],
 )
 def test_rejects_injection_attempts(spec: str) -> None:
+    """选项注入、命令拼接、重定向、路径穿越、NUL 与通配符一律拒绝。"""
     with pytest.raises(PackageSpecError):
         validate_package(spec)
 
 
 def test_strips_surrounding_whitespace() -> None:
+    """首尾空白被去掉后再校验（内部空白仍然非法）。"""
     assert validate_package("  requests  ") == "requests"
 
 

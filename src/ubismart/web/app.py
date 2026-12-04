@@ -18,16 +18,7 @@ import uuid
 from dataclasses import replace
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import (
-    FileResponse,
-    HTMLResponse,
-    JSONResponse,
-)
-from fastapi.staticfiles import StaticFiles
-from starlette.exceptions import HTTPException as StarletteHTTPException
+from fastapi import FastAPI, HTTPException
 
 from ubismart.config import Settings, apply_security_profile, get_settings
 from ubismart.identity.access import (
@@ -39,17 +30,12 @@ from ubismart.identity.access import (
 from ubismart.identity.tenancy import TenantError, TenantManager, WebTenant
 from ubismart.platform.concurrency import ConcurrencyGovernor
 from ubismart.platform.tracing import TracingMiddleware
-from ubismart.protocol.sse_stream import (
-    SSE_HEARTBEAT_MS,
-)
+from ubismart.web.app_errors import install_exception_handlers
+from ubismart.web.app_frontend import install_frontend_routes
+from ubismart.web.app_routes import RouteContext, register_all_routes
 from ubismart.web.assets import resolve_frontend_dirs
 from ubismart.web.auth import AuthConfig, AuthUser
 from ubismart.web.cors import StrictCORSMiddleware, parse_allowed_origins
-from ubismart.web.errors import (
-    is_retryable_status,
-    problem_response,
-    status_error_code,
-)
 from ubismart.web.identity import (
     build_identity_stores as _build_identity_stores,
 )
@@ -70,63 +56,16 @@ from ubismart.web.models import (
     SessionConfig,
 )
 from ubismart.web.push import PushService
-from ubismart.web.routes.admin import AdminDeps, register_admin_routes
-from ubismart.web.routes.auth import AuthRouteDeps, register_auth_routes
-from ubismart.web.routes.compact import CompactDeps, register_compact_routes
-from ubismart.web.routes.desktop import (
-    DesktopDeps,
-    register_desktop_routes,
-)
+from ubismart.web.routes.admin_skills import SKILL_UPLOAD_PATHS
 from ubismart.web.routes.library import (
     LIBRARY_UPLOAD_PATHS,
-    LibraryDeps,
-    register_library_routes,
-)
-from ubismart.web.routes.notifications import (
-    NotificationDeps,
-    register_notification_routes,
-)
-from ubismart.web.routes.ops import OpsDeps, register_ops_routes
-from ubismart.web.routes.providers import ProviderDeps, register_provider_routes
-from ubismart.web.routes.push import PushDeps, register_push_routes
-from ubismart.web.routes.runs import RunDeps, register_run_routes
-from ubismart.web.routes.sessions import (
-    SessionDeps,
-    register_session_routes,
-)
-from ubismart.web.routes.shares import ShareDeps, register_share_routes
-from ubismart.web.routes.snapshots import (
-    SnapshotDeps,
-    register_snapshot_routes,
-)
-from ubismart.web.routes.system import SystemDeps, register_system_routes
-from ubismart.web.routes.tokens import TokenDeps, register_token_routes
-from ubismart.web.routes.uploads import (
-    UploadDeps,
-    register_upload_routes,
-)
-from ubismart.web.routes.webhooks import (
-    WebhookDeps,
-    register_webhook_routes,
-)
-from ubismart.web.routes.workspace import (
-    WorkspaceDeps,
-    register_workspace_routes,
-)
-from ubismart.web.routes.workspaces import (
-    WorkspaceRegistryDeps,
-    register_workspace_registry_routes,
 )
 from ubismart.web.services import (
     AgentGateway,
     ProviderService,
     SessionCatalog,
 )
-from ubismart.web.sse import (
-    event_key as _event_key,
-)
 from ubismart.web.streaming import StreamManager
-from ubismart.web.transcripts import load_transcript
 from ubismart.web.version import (
     MIN_API_VERSION,
     MIN_FRONTEND_VERSION,
@@ -157,6 +96,28 @@ def create_app(
     event_transport: Any | None = None,
     agent_client: Any | None = None,
 ) -> FastAPI:
+    """装配并返回一个 A2 控制面 FastAPI 应用。
+
+    这是一个“总装函数”：解析配置与安全档 → 构造租户/控制面存储/身份后端 →
+    装配 runtime 注册表、Provider/Agent 代理、会话目录 → 安装中间件栈与全部
+    路由。拆分部署（A2/A3 分离）时通过注入 `agent_client` 走 HTTP；
+    未配置时在同进程内建 runtime。
+
+    参数:
+        settings: 覆盖设置；None 时读取环境/`.env`。
+        auth: 认证配置；None 时由设置构造。
+        hsts: 是否强制 HSTS（HTTPS 部署）。
+        allow_write: 服务端是否允许写会话（Web 默认只读）。
+        multi_user: 强制多用户模式；None 时按账号配置推断。
+        default_access_mode: 缺省会话权限模式。
+        stream_buffer: 是否启用缓冲 SSE（后台 task + 重放）。
+        desktop_mode: 桌面壳模式（决定前端托管与 consent 桥）。
+        client_source: 客户端来源标识（web/desktop 等）。
+        event_transport: 共享事件传输实现；None 时按配置构建。
+        agent_client: A2→A3 的 HTTP 客户端；None 时同进程建 runtime。
+    返回:
+        装配完成的 FastAPI 应用。
+    """
     settings = apply_security_profile(settings or get_settings())
     cors_origins = parse_allowed_origins(settings.web_cors_allowed_origins)
     if (
@@ -182,67 +143,7 @@ def create_app(
         openapi_url="/openapi.json" if openapi_enabled else None,
     )
 
-    def _request_id(request: Request) -> str:
-        return str(getattr(request.state, "request_id", "") or "")
-
-    async def _http_exception_handler(
-        request: Request, exc: StarletteHTTPException
-    ) -> JSONResponse:
-        raw = exc.detail
-        code = status_error_code(exc.status_code)
-        message = ""
-        details: dict[str, Any] | None = None
-        if isinstance(raw, dict):
-            code = str(raw.get("code") or code)
-            message = str(raw.get("message") or raw.get("detail") or "")
-            details = {
-                key: value
-                for key, value in raw.items()
-                if key not in {"code", "message"}
-            }
-        else:
-            message = str(raw or "")
-        return problem_response(
-            status_code=exc.status_code,
-            code=code,
-            detail=message,
-            details=details,
-            retryable=is_retryable_status(exc.status_code),
-            headers=exc.headers,
-            instance=request.url.path,
-            request_id=_request_id(request),
-        )
-
-    async def _validation_exception_handler(
-        request: Request, exc: RequestValidationError
-    ) -> JSONResponse:
-        return problem_response(
-            status_code=422,
-            code="request.invalid",
-            detail="请求参数不合法",
-            details={"errors": jsonable_encoder(exc.errors())},
-            instance=request.url.path,
-            request_id=_request_id(request),
-        )
-
-    async def _unhandled_exception_handler(
-        request: Request, exc: Exception
-    ) -> JSONResponse:
-        request_id = _request_id(request)
-        _LOG.exception(
-            "未处理异常 request_id=%s path=%s", request_id, request.url.path
-        )
-        return problem_response(
-            status_code=500,
-            code="server.error",
-            detail="服务器内部错误",
-            instance=request.url.path,
-            request_id=request_id,
-        )
-
-    app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
-    app.add_exception_handler(RequestValidationError, _validation_exception_handler)
-    app.add_exception_handler(Exception, _unhandled_exception_handler)
+    install_exception_handlers(app)
 
     # 认证开启 ≠ 多用户。桌面壳有 token，但仍是单用户本地模式。
     accounts_expected = bool(
@@ -284,6 +185,57 @@ def create_app(
             _LOG.warning(
                 "控制面数据库不可用，进入只读降级：%s", exc
             )
+
+    # 启动对账：清掉上一进程遗留的过期租约/幂等键，并把仍处于 running
+    # 的数量写成 gauge。对账失败不阻断启动（数据库问题已在上面降级）。
+    app.state.control_reconciliation: dict[str, int] = {}
+    if control_store is not None:
+        from ubismart.control.reconcile import reconcile_runtime_state
+        from ubismart.control.write_guard import confirmed_writes
+
+        try:
+            with confirmed_writes(
+                actor="startup",
+                action="reconcile",
+                source="startup",
+            ):
+                app.state.control_reconciliation = reconcile_runtime_state(
+                    control_store
+                )
+        except Exception as exc:  # noqa: BLE001 - 对账失败不阻断启动
+            _LOG.warning("控制面启动对账失败：%s", exc)
+
+    # 管理员托管技能：仅当启用且配置了共享只读卷时可用。
+    skill_service = None
+    if control_store is not None and settings.skills_enabled:
+        repo_root = str(settings.skills_repo or "").strip()
+        if not repo_root:
+            _LOG.warning(
+                "AGENT_SKILLS_ENABLED=true 但 AGENT_SKILLS_REPO 为空；"
+                "技能管理不可用"
+            )
+        else:
+            from ubismart.control.skills import SkillService
+
+            try:
+                skill_service = SkillService(
+                    control_store.engine,
+                    repo_root,
+                    require_four_eyes=bool(
+                        settings.skills_require_four_eyes
+                    ),
+                    max_package_bytes=int(
+                        settings.skills_max_package_bytes
+                    ),
+                    max_unpacked_bytes=int(
+                        settings.skills_max_unpacked_bytes
+                    ),
+                    max_files=int(settings.skills_max_files),
+                    max_file_bytes=int(settings.skills_max_file_bytes),
+                )
+            except Exception as exc:  # noqa: BLE001 - 不阻断控制面启动
+                _LOG.warning("技能仓库初始化失败：%s", exc)
+    app.state.skill_service = skill_service
 
     api_token_store = None
     webhook_store = None
@@ -393,6 +345,7 @@ def create_app(
         public_thread: str,
         event: dict[str, Any],
     ) -> None:
+        """把审批请求写入四眼审批队列；未启用审批存储时为空操作。"""
         if approval_store is None:
             return
         approval_store.record_pending(
@@ -449,18 +402,21 @@ def create_app(
                 )
 
     def _mark_db_degraded(exc: Exception) -> None:
+        """标记控制面 DB 进入只读降级（记录错误类型，便于运维定位）。"""
         app.state.control_db_status = {
             "state": "degraded",
             "error": f"{type(exc).__name__}: {exc}",
         }
 
     def _control_db_degraded() -> bool:
+        """配置了 DB 但当前不可用（未建成或已 degraded）。"""
         return bool(control_db_url) and (
             control_store is None
             or app.state.control_db_status.get("state") == "degraded"
         )
 
     def _reject_if_db_degraded() -> None:
+        """依赖控制面 DB 的写路由在降级时显式 503，避免静默丢写。"""
         if _control_db_degraded():
             raise HTTPException(
                 status_code=503,
@@ -526,6 +482,7 @@ def create_app(
     registry_lock = threading.Lock()
     session_file_lock = threading.Lock()
     def _make_limiter(per_minute: int, prefix: str):
+        """按配置构造内存或 Redis 固定窗口限流器；Redis 启动即探测，失败即报错。"""
         if str(settings.rate_limit_backend or "memory").lower() != "redis":
             return FixedWindowRateLimiter(per_minute=per_minute)
         url = str(
@@ -598,6 +555,7 @@ def create_app(
 
 
     def _tenant(user: AuthUser) -> WebTenant:
+        """解析用户租户（含工作区根），失败映射为 400/503。"""
         try:
             tenant = tenants.for_user(user.name, org=user.tenant)
         except TenantError as exc:
@@ -611,6 +569,7 @@ def create_app(
         return tenant
 
     def _rate_limit(user: AuthUser) -> None:
+        """按用户名做分钟级限流；超限返回带 Retry-After 的 429。"""
         if limiter.allow(user.name):
             return
         retry = limiter.retry_after(user.name)
@@ -625,6 +584,7 @@ def create_app(
     )
 
     def _login_rate_limit(ip: str) -> None:
+        """按来源 IP 限制登录尝试，抵御暴力破解。"""
         key = ip or "unknown"
         if login_limiter.allow(key):
             return
@@ -644,6 +604,7 @@ def create_app(
     )
 
     def _csp_rate_limit(ip: str) -> None:
+        """按来源 IP 限制 CSP 违规上报，防止上报端点被刷。"""
         key = ip or "unknown"
         if csp_limiter.allow(key):
             return
@@ -655,6 +616,7 @@ def create_app(
         )
 
     async def _sweep_expired() -> None:
+        """周期清理已完成的流缓冲与空闲 runtime（保留 5 分钟供重连）。"""
         now = time.monotonic()
         # 事件缓冲只用于重连，保留 5 分钟；比 runtime TTL 短，避免长跑服务的
         # 内存被已完成会话无限占用。
@@ -666,6 +628,7 @@ def create_app(
         await runtimes.sweep(now=now)
 
     def _access_limit(user: AuthUser) -> str:
+        """取账号级权限上限；无账号体系时默认 write_auto。"""
         if account_store is None:
             return ACCESS_WRITE_AUTO
         row = (
@@ -684,6 +647,11 @@ def create_app(
         *,
         create: bool = True,
     ) -> SessionConfig | None:
+        """取会话配置，并按账号上限钳制 access_mode（只影响本次读取）。
+
+        空串是旧语义（由 allow_write + approval_mode 决定），不改写；上限为
+        write_auto 时无需钳制。管理员提高上限后，原会话仍可恢复自己的模式。
+        """
         config = catalog.config_for(
             user, tenant, public_thread, create=create
         )
@@ -701,22 +669,27 @@ def create_app(
         return config
 
     def _effective_access(config: SessionConfig | None) -> str | None:
+        """按服务端 allow_write 钳制后的实际权限模式。"""
         return runtimes.effective_access(config)
 
     def _new_runtime(
         tenant: WebTenant, config: SessionConfig | None = None
     ) -> Any:
+        """为会话创建受配额约束的 runtime（超限抛 429）。"""
         return runtimes.new(tenant, config)
 
     def _ops_runtime(
         tenant: WebTenant, config: SessionConfig | None
     ) -> Any:
+        """为快照/记忆/审计等宿主操作临时建 runtime，不占运行配额。"""
         return runtimes.ops(tenant, config)
 
     async def _drop_runtime(key: tuple[str, str], runtime: Any) -> None:
+        """释放 runtime；正在流式执行时由流拥有者负责关闭。"""
         await runtimes.drop(key, runtime)
 
     def _capabilities(config: SessionConfig | None) -> dict[str, Any]:
+        """向前端返回能力集（权限/上传/配额/成本/资料库等只读开关）。"""
         access = _effective_access(config)
         read_only = access == ACCESS_READ_ONLY
         return {
@@ -774,7 +747,7 @@ def create_app(
             )
             + 1_048_576
         ),
-        upload_paths=LIBRARY_UPLOAD_PATHS,
+        upload_paths=(*LIBRARY_UPLOAD_PATHS, *SKILL_UPLOAD_PATHS),
         workspace_upload_max_bytes=settings.workspace_upload_max_bytes,
     )
     app.add_middleware(
@@ -835,6 +808,7 @@ def create_app(
         from ubismart.agent_protocol import check_compatibility
 
         async def _probe_agent_forever() -> None:
+            """周期探测 A3 并更新 `app.state.agent_status`（不阻断启动）。"""
             while True:
                 try:
                     meta = await agent_client.probe()
@@ -856,11 +830,13 @@ def create_app(
                 await asyncio.sleep(AGENT_PROBE_INTERVAL_S)
 
         async def _start_probe() -> None:
+            """启动 A3 探测后台 task。"""
             app.state.agent_probe_task = asyncio.create_task(
                 _probe_agent_forever(), name="agent-probe"
             )
 
         async def _stop_probe() -> None:
+            """取消 A3 探测后台 task；关闭阶段吞掉取消与异常。"""
             task = getattr(app.state, "agent_probe_task", None)
             if task is None:
                 return
@@ -886,82 +862,21 @@ def create_app(
 
     app.router.on_shutdown.append(shutdown_host_executor)
 
-    @app.get("/config.json", include_in_schema=False)
-    async def runtime_config() -> JSONResponse:
-        """前端运行时配置；公开但只含非敏感传输参数。
+    from ubismart.session.costs import CurrencyConfig
 
-        独立部署时由静态站自己提供 config.json；这里的默认值用于桌面
-        与同域反代。
-        """
-        return JSONResponse(
-            {
-                "schemaVersion": 1,
-                "apiBaseUrl": "",
-                "apiVersion": WEB_API_VERSION,
-                "authMode": (
-                    "local-session"
-                    if account_store is not None
-                    else ("desktop-token" if desktop_mode else "bearer")
-                ),
-                "auth": {
-                    "csrfHeader": "X-CSRF-Token",
-                },
-                "cost": currency.as_dict(),
-                "sse": {
-                    "heartbeatMs": SSE_HEARTBEAT_MS,
-                    "idleTimeoutMs": SSE_HEARTBEAT_MS * 3,
-                    "reconnectBaseMs": 500,
-                    "reconnectMaxMs": 30000,
-                    "reconnectMaxAttempts": 3,
-                },
-                "requestIdHeader": "X-Request-ID",
-            },
-            headers={"Cache-Control": "no-cache"},
-        )
-
-    app.state.serve_frontend = serve_frontend
-    app.state.frontend_dir = str(frontend_dir)
-    app.state.static_dir = str(static_dir)
-
-    if serve_frontend:
-
-        @app.get("/", response_class=HTMLResponse)
-        async def index() -> str:
-            return (frontend_dir / "index.html").read_text(encoding="utf-8")
-
-        @app.get("/admin", response_class=HTMLResponse)
-        @app.get("/admin/", response_class=HTMLResponse)
-        async def admin_index() -> str:
-            """管理端是独立静态入口；数据仍全部走 /api/admin/*。"""
-            page = frontend_dir / "admin" / "index.html"
-            if not page.is_file():
-                raise HTTPException(status_code=404, detail="管理端未构建")
-            return page.read_text(encoding="utf-8")
-
-        @app.get("/sw.js", include_in_schema=False)
-        async def service_worker() -> FileResponse:
-            """Service Worker 必须从根路径提供，才能控制 `/` 与应用外壳。"""
-            return FileResponse(
-                frontend_dir / "sw.js",
-                media_type="application/javascript",
-                headers={
-                    "Service-Worker-Allowed": "/",
-                    "Cache-Control": "no-cache",
-                },
-            )
-
-        @app.get("/manifest.webmanifest", include_in_schema=False)
-        async def manifest() -> FileResponse:
-            return FileResponse(
-                frontend_dir / "manifest.webmanifest",
-                media_type="application/manifest+json",
-            )
-
-        app.mount(
-            "/static", StaticFiles(directory=static_dir), name="static"
-        )
+    currency = CurrencyConfig.from_settings(settings)
+    install_frontend_routes(
+        app,
+        serve_frontend=serve_frontend,
+        frontend_dir=frontend_dir,
+        static_dir=static_dir,
+        desktop_mode=desktop_mode,
+        account_store=account_store,
+        currency=currency,
+    )
 
     def _reject_if_active(user: AuthUser, public_thread: str) -> None:
+        """会话正在运行或挂起时拒绝变更类操作（回滚/改绑等），返回 409。"""
         if _get_entry(user.name, public_thread) is not None:
             raise HTTPException(
                 status_code=409,
@@ -971,6 +886,12 @@ def create_app(
     def _config_and_tenant(
         user: AuthUser, public_thread: str
     ) -> tuple[WebTenant, SessionConfig | None]:
+        """同时返回租户与会话配置（只读内存路径）。
+
+        create=False 只读内存：会话目录首次 load 已由路由层用 to_thread
+        完成，不能再在这里触发同步控制面 DB 调用；缺失时用审计索引反查工作区
+        构造临时配置。
+        """
         # create=False 只读内存：会话目录首次 load 已由路由层用 to_thread
         # 完成。不要再在这里触发同步控制面 DB 调用。
         tenant = _tenant(user)
@@ -985,73 +906,12 @@ def create_app(
                 )
         return tenant, config
 
-    register_system_routes(
-        app,
-        SystemDeps(
-            settings=settings,
-            tenants=tenants,
-            tenant=_tenant,
-            tenant_store=providers.tenant_store,
-            provider_rows=providers.rows,
-            config_for=_config_for,
-            capabilities=_capabilities,
-            default_access=default_access,
-            desktop_mode=desktop_mode,
-            csp_rate_limit=_csp_rate_limit,
-        ),
-    )
-
-    from ubismart.session.costs import CurrencyConfig
-
-    currency = CurrencyConfig.from_settings(settings)
-    register_auth_routes(
-        app,
-        AuthRouteDeps(
-            settings=settings,
-            auth=auth,
-            accounts=account_store,
-            sessions=session_store,
-            control_store=control_store,
-            rate_limit=_rate_limit,
-            login_rate_limit=_login_rate_limit,
-            auth_events=auth_events,
-            currency=currency,
-            oidc_client=oidc_client,
-            oidc_states=oidc_states,
-            oidc_enabled=bool(settings.oidc_enabled),
-            mfa_store=mfa_store,
-            mfa_challenges=mfa_challenges,
-            mfa_enabled=bool(settings.mfa_enabled),
-            mfa_issuer=str(settings.mfa_issuer or "CodingAgent"),
-            mfa_window_steps=int(settings.mfa_window_steps or 1),
-            mfa_max_attempts=int(settings.mfa_max_attempts or 5),
-            mfa_challenge_ttl_s=int(settings.mfa_challenge_ttl_s or 300),
-            password_resets=password_resets,
-        ),
-    )
-
-    register_admin_routes(
-        app,
-        AdminDeps(
-            settings=settings,
-            accounts=account_store,
-            sessions=session_store,
-            control_store=control_store,
-            provider_rows=providers.rows,
-            user_store=providers.user_store,
-            auth_events=auth_events,
-            currency=currency,
-            approvals=approval_store,
-            mfa=mfa_store,
-            workspace_store=workspace_store,
-        ),
-    )
-
     push_service = PushService(settings, control_store)
 
     def _lookup_runtime(
         user: str, public_thread: str
     ) -> RuntimeEntry | None:
+        """按 (user, thread) 查 runtime 记录（加锁快照）。"""
         with registry_lock:
             return runtimes.get((user, public_thread))
 
@@ -1075,6 +935,11 @@ def create_app(
     async def _runtime_for_resume(
         user: AuthUser, public_thread: str
     ) -> tuple[tuple[str, str], Any, bool]:
+        """为 resume 取得 runtime：复用活跃实例，否则从 checkpoint 重建。
+
+        返回 (key, runtime, created)；`created=True` 让调用方在恢复失败时只
+        清理本次新建的 runtime，避免误关别处的共享实例。
+        """
         key = (user.name, public_thread)
         entry = _get_entry(*key)
         if entry is not None:
@@ -1090,41 +955,6 @@ def create_app(
             runtimes.put(key, runtime)
         # created=True 让调用方在恢复失败时只清理本次新建的 runtime。
         return key, runtime, True
-    register_push_routes(
-        app,
-        PushDeps(push=push_service, rate_limit=_rate_limit),
-    )
-    register_token_routes(
-        app,
-        TokenDeps(tokens=api_token_store, rate_limit=_rate_limit),
-    )
-    register_webhook_routes(
-        app,
-        WebhookDeps(service=webhook_service, rate_limit=_rate_limit),
-    )
-    register_notification_routes(
-        app,
-        NotificationDeps(
-            control_store=control_store,
-            rate_limit=_rate_limit,
-        ),
-    )
-
-    register_provider_routes(
-        app,
-        ProviderDeps(
-            settings=settings,
-            allow_write=allow_write,
-            is_multi_user=is_multi_user,
-            base_llm_providers=base_llm_providers,
-            profiles_path=providers.profiles_path,
-            apply_profiles=providers.apply,
-            resolve_provider=providers.resolve,
-            user_store=providers.user_store,
-            rate_limit=_rate_limit,
-            provider_rows=providers.rows,
-        ),
-    )
 
     def _local_audit_records(tenant: WebTenant) -> list[dict[str, Any]]:
         """本地运行没有 A3 HTTP，直接从租户审计目录取最近记录。"""
@@ -1173,6 +1003,10 @@ def create_app(
     def _bind_workspace(
         user: AuthUser, workspace_id: str
     ) -> dict[str, Any]:
+        """校验工作区归属与状态后返回其记录（用于会话绑定）。
+
+        只允许绑定当前用户名下、状态 active 的工作区，防止跨用户改绑。
+        """
         if not settings.workspace_registry:
             raise HTTPException(
                 status_code=400, detail="工作区注册表未启用"
@@ -1202,228 +1036,80 @@ def create_app(
 
         register_consent_bridge(app, token=consent_token)
 
-    register_workspace_registry_routes(
+    register_all_routes(
         app,
-        WorkspaceRegistryDeps(
-            rate_limit=_rate_limit,
-            store=workspace_store,
-            enabled=bool(settings.workspace_registry),
+        RouteContext(
             settings=settings,
-            agent_client=agent_client,
-            idempotency=idempotency,
-        ),
-    )
-
-    register_session_routes(
-        app,
-        SessionDeps(
+            tenants=tenants,
             tenant=_tenant,
-            sweep_expired=_sweep_expired,
-            load_configs=catalog.load,
+            providers=providers,
             config_for=_config_for,
-            set_config=catalog.set_config,
-            persist_configs=catalog.persist,
-            effective_access=_effective_access,
+            config_for_and_tenant=_config_and_tenant,
             capabilities=_capabilities,
-            reject_deleted=catalog.reject_deleted,
-            reject_active=_reject_if_active,
-            reject_db_degraded=_reject_if_db_degraded,
-            rate_limit=_rate_limit,
-            resolve_workspace=lambda name, ws: tenants.resolve_workspace(
-                name, ws
-            ),
-            bind_workspace=_bind_workspace,
-            registry_enabled=bool(settings.workspace_registry),
-            validate_provider=lambda tenant, user, provider: (
-                providers.validate(
-                    tenant.settings, providers.user_store(user), provider
-                )
-            ),
-            agent_json=gateway.json,
-            ops_runtime=_ops_runtime,
-            agent_client=agent_client,
-            allow_write=allow_write,
-            registry_lock=registry_lock,
-            session_configs=session_configs,
-            deleted_sessions=deleted_sessions,
-            runtimes=runtimes,
-            access_limit=_access_limit,
-            control_store=control_store,
-        ),
-    )
-
-    register_workspace_routes(
-        app,
-        WorkspaceDeps(
-            tenant=_tenant,
-            rate_limit=_rate_limit,
-            resolve_workspace=lambda name, ws: tenants.resolve_workspace(
-                name, ws
-            ),
-            reject_deleted=catalog.reject_deleted,
-            config_for=_config_for,
-            agent_json=gateway.json,
-            agent_failure=gateway.failure,
-            agent_client=agent_client,
             default_access=default_access,
-            allow_write=allow_write,
             desktop_mode=desktop_mode,
-            settings=settings,
-            agent_raw=gateway.raw,
-        ),
-    )
-
-    register_upload_routes(
-        app,
-        UploadDeps(
-            settings=settings,
-            tenant=_tenant,
+            csp_rate_limit=_csp_rate_limit,
+            currency=currency,
+            auth=auth,
+            account_store=account_store,
+            session_store=session_store,
+            control_store=control_store,
             rate_limit=_rate_limit,
-            config_for=_config_for,
-            set_config=catalog.set_config,
-            reject_active=_reject_if_active,
-            reject_deleted=catalog.reject_deleted,
-            agent_client=agent_client,
-            agent_upload=gateway.upload,
-            agent_json=gateway.json,
-            ops_runtime=_ops_runtime,
-            workspace_uploaded_bytes=catalog.workspace_uploaded_bytes,
-            idempotency=idempotency,
-        ),
-    )
-
-    register_library_routes(
-        app,
-        LibraryDeps(
-            settings=settings,
-            tenant=_tenant,
-            rate_limit=_rate_limit,
-            agent_client=agent_client,
-            agent_library_upload=gateway.library_upload,
-            agent_library_json=gateway.library_json,
-            ops_runtime=_ops_runtime,
-        ),
-    )
-
-    register_ops_routes(
-        app,
-        OpsDeps(
-            tenant=_tenant,
+            login_rate_limit=_login_rate_limit,
+            auth_events=auth_events,
+            oidc_client=oidc_client,
+            oidc_states=oidc_states,
+            mfa_store=mfa_store,
+            mfa_challenges=mfa_challenges,
+            password_resets=password_resets,
+            approval_store=approval_store,
+            workspace_store=workspace_store,
+            push_service=push_service,
+            webhook_service=webhook_service,
+            share_store=share_store,
+            api_token_store=api_token_store,
             sweep_expired=_sweep_expired,
-            load_configs=catalog.load,
-            config_for=_config_for,
-            deleted_sessions=deleted_sessions,
-            agent_client=agent_client,
-            agent_json=gateway.json,
-            ops_runtime=_ops_runtime,
-            rate_limit=_rate_limit,
-            get_entry=_get_entry,
-            control_store=control_store,
-            run_leases=run_leases,
-            idempotency=idempotency,
-        ),
-    )
-
-    register_snapshot_routes(
-        app,
-        SnapshotDeps(
-            config_and_tenant=_config_and_tenant,
-            reject_active=_reject_if_active,
-            agent_client=agent_client,
-            agent_json=gateway.json,
-            ops_runtime=_ops_runtime,
-            set_config=catalog.set_config,
+            catalog=catalog,
             effective_access=_effective_access,
-        ),
-    )
-    register_share_routes(
-        app,
-        ShareDeps(
-            shares=share_store,
-            config_and_tenant=_config_and_tenant,
-            load_transcript=load_transcript,
-            rate_limit=_rate_limit,
-            control_store=control_store,
-        ),
-    )
-
-    register_run_routes(
-        app,
-        RunDeps(
-            settings=settings,
+            runtimes=runtimes,
+            reject_if_active=_reject_if_active,
+            reject_if_db_degraded=_reject_if_db_degraded,
+            bind_workspace=_bind_workspace,
+            gateway=gateway,
+            agent_client=agent_client,
+            idempotency=idempotency,
+            run_leases=run_leases,
+            app_instance_id=app_instance_id,
             client_source=client_source,
             stream_buffer=stream_buffer,
             transport=transport,
-            streams=stream_manager.streams,
-            registry_lock=registry_lock,
-            runtimes=runtimes,
-            rate_limit=_rate_limit,
-            sweep_expired=_sweep_expired,
-            tenant=_tenant,
-            config_for=_config_for,
-            set_config=catalog.set_config,
-            reject_deleted=catalog.reject_deleted,
-            agent_client=agent_client,
-            agent_context=gateway.context,
-            agent_failure=gateway.failure,
-            proxy_agent=gateway.proxy,
+            stream_manager=stream_manager,
             stream_guard=_stream_guard,
             stream_reserve=_stream_reserve,
             stream_release=_stream_release,
             start_stream=_start_stream,
             buffered_sse=_buffered_sse,
+            transport_sse=_transport_sse,
             sse_response=_sse_response,
             get_entry=_get_entry,
             runtime_for_resume=_runtime_for_resume,
             new_runtime=_new_runtime,
-            event_key=_event_key,
-            transport_sse=_transport_sse,
             ops_runtime=_ops_runtime,
-            run_leases=run_leases,
-            lease_owner=app_instance_id,
-            lease_ttl_s=int(settings.run_lease_ttl_s or 900),
             audit_flush=_flush_audit,
-            idempotency=idempotency,
-            control_store=control_store,
-            quota_reserve_tokens=int(settings.web_quota_reserve_tokens or 0),
-            usd_to_cny=float(settings.usd_to_cny or 1),
-            quota_owner=app_instance_id,
-            quota_ttl_s=int(settings.quota_reservation_ttl_s or 3600),
-            approvals=approval_store,
-            four_eyes_min_level=(
-                int(settings.approval_four_eyes_min_level or 0)
-                if settings.approval_four_eyes
-                else 0
-            ),
+            access_limit=_access_limit,
+            allow_write=allow_write,
+            is_multi_user=is_multi_user,
+            base_llm_providers=base_llm_providers,
+            registry_lock=registry_lock,
+            session_configs=session_configs,
+            deleted_sessions=deleted_sessions,
             record_approval=(
                 _record_approval if approval_store is not None else None
             ),
-            push=push_service,
-            webhooks=webhook_service,
-        ),
-    )
-
-    register_desktop_routes(
-        app,
-        DesktopDeps(
-            app=app,
-            desktop_mode=desktop_mode,
-            registry_lock=registry_lock,
-            runtimes=runtimes,
-            tenants=tenants,
-        ),
-    )
-
-    register_compact_routes(
-        app,
-        CompactDeps(
-            config_and_tenant=_config_and_tenant,
-            reject_active=_reject_if_active,
-            agent_client=agent_client,
-            agent_json=gateway.json,
-            set_config=catalog.set_config,
-            effective_access=_effective_access,
-            ops_runtime=_ops_runtime,
+            skill_service=skill_service,
+            skills_max_package_bytes=int(
+                settings.skills_max_package_bytes
+            ),
         ),
     )
 

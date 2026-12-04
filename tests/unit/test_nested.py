@@ -14,6 +14,7 @@ from ubismart.session.steering import SteeringController
 
 
 def _settings(**overrides: Any) -> Settings:
+    """构造满足嵌套编排最小约束的配置，可覆盖个别字段。"""
     base = {
         "orchestrator_max_concurrent_workers": 1,
         "orchestrator_task_retries": 0,
@@ -29,6 +30,7 @@ def _settings(**overrides: Any) -> Settings:
 
 
 def _sub_task() -> dict[str, Any]:
+    """生成一个带子契约的 sub_orchestrator 任务字典，供嵌套校验/执行复用。"""
     return {
         "id": "sub1",
         "role": "sub_orchestrator",
@@ -45,6 +47,7 @@ def _sub_task() -> dict[str, Any]:
 
 
 def test_nested_plan_enforces_depth_and_fanout() -> None:
+    """嵌套计划按深度/扇出/启用开关校验。"""
     task = _sub_task()
     assert validate_nested_plan(
         [task], enabled=True, depth=0, max_depth=1, max_fanout=1
@@ -65,8 +68,11 @@ def test_nested_plan_enforces_depth_and_fanout() -> None:
 
 
 def test_sub_orchestrator_runner_returns_structured_result() -> None:
+    """子编排 runner 返回结构化 SubResult 与成本。"""
     class FakeGraph:
+        """假图桩：断言子图收到抑制事件、深度与预算后返回结构化结果。"""
         async def ainvoke(self, state, config):
+            """假图执行：断言抑制事件、子深度与预算后返回结构化结果。"""
             assert state["suppress_events"] is True
             assert state["sub_depth"] == 1
             assert state["token_budget_limit"] == 2_000
@@ -117,10 +123,13 @@ def test_sub_orchestrator_runner_returns_structured_result() -> None:
 
 
 def test_scheduler_backfills_sub_result_cost_to_parent() -> None:
+    """scheduler 把子结果成本回填到父任务。"""
     calls: list[dict[str, Any]] = []
 
     class FakeSubRunner:
+        """假子 runner：记录入参并返回固定的成功 SubResult。"""
         async def run(self, task, **kwargs):
+            """记录 sub runner 入参并返回固定的成功 SubResult。"""
             calls.append(kwargs)
             return SubResult(
                 sub_id="sub:sub1",
@@ -140,6 +149,7 @@ def test_scheduler_backfills_sub_result_cost_to_parent() -> None:
             )
 
     async def worker_runner(*args, **kwargs):  # pragma: no cover - 不应调用
+        """哨兵 worker：被调用即失败，证明子任务不走普通 worker 路径。"""
         raise AssertionError("sub_orchestrator 不应走普通 worker runner")
 
     node = make_scheduler_node(

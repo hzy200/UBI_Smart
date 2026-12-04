@@ -6,6 +6,11 @@
 - `root_path` 只用于导入类来源，仍由 `WorkspaceStore` 做白名单校验；
 - 注册表未启用时返回 404，不暴露内部状态；
 - 本路由只写元数据，不碰工作区文件。
+
+ACL 只有 `read` 这一档：被授权者能看元数据与 revision，但 PATCH/DELETE/
+import/upload/rollback/restore/prune 都要求 owner；非 owner 视图不回传
+`root_path`/`root_handle`，避免宿主路径扩散。导入只接受允许根内、非目标祖先
+的源；上传/导入的字节由 A3 校验与落盘，A2 只转发临时文件。
 """
 
 from __future__ import annotations
@@ -39,6 +44,8 @@ from ubismart.web.dependencies import UserDep
 
 
 class WorkspaceCreateRequest(BaseModel):
+    """创建工作区请求；托管来源的 `root_path` 由服务端生成，不能手填。"""
+
     display_name: str = Field(min_length=1, max_length=120)
     source: Literal[
         "upload", "template", "local_import", "local_mount"
@@ -52,6 +59,8 @@ class WorkspaceCreateRequest(BaseModel):
 
 
 class WorkspaceUpdateRequest(BaseModel):
+    """更新工作区元数据（仅 owner）；字段为 None 表示不修改。"""
+
     display_name: str | None = Field(default=None, min_length=1, max_length=120)
     access_mode: Literal[
         "read_only", "write_ask", "write_auto"
@@ -60,6 +69,8 @@ class WorkspaceUpdateRequest(BaseModel):
 
 
 class WorkspaceImportRequest(BaseModel):
+    """从允许根导入本地目录；`mode` 目前只支持复制。"""
+
     source_path: str = Field(min_length=1, max_length=4096)
     mode: Literal["copy"] = "copy"
     max_files: int = Field(default=200_000, ge=1)
@@ -67,15 +78,26 @@ class WorkspaceImportRequest(BaseModel):
 
 
 class WorkspaceRollbackRequest(BaseModel):
+    """回滚到某个 revision；revision 必须属于该工作区。"""
+
     revision_id: str = Field(min_length=1, max_length=36)
 
 
 class WorkspacePinRequest(BaseModel):
+    """置顶/取消置顶某个 revision；置顶的归档不会被清理。"""
+
     pinned: bool = True
 
 
 @dataclass(frozen=True)
 class WorkspaceRegistryDeps:
+    """工作区注册表路由依赖。
+
+    `store` 为控制面工作区/ revision 存储（None 表示未配置数据库，写操作
+    503）；`agent_client` 负责导入/上传/回滚/恢复的实际落盘；`idempotency`
+    为 None 时幂等不生效。`enabled=False` 时全部端点按未启用返回 404。
+    """
+
     rate_limit: Callable[[AuthUser], None]
     store: Any | None
     enabled: bool
@@ -85,6 +107,7 @@ class WorkspaceRegistryDeps:
 
 
 def _require_store(deps: WorkspaceRegistryDeps) -> Any:
+    """取注册表存储；未启用 404，启用但无数据库 503。"""
     if not deps.enabled:
         raise HTTPException(status_code=404, detail="工作区注册表未启用")
     if deps.store is None:
@@ -146,6 +169,7 @@ def _ensure_default_host_workspace(
 def _owned(
     deps: WorkspaceRegistryDeps, user: AuthUser, workspace_id: str
 ) -> dict[str, Any]:
+    """取 owner 视图；不存在与无权限统一 404，避免工作区枚举。"""
     store = _require_store(deps)
     try:
         row = store.get(workspace_id)
@@ -164,7 +188,10 @@ def _owned(
 def _readable(
     deps: WorkspaceRegistryDeps, user: AuthUser, workspace_id: str
 ) -> dict[str, Any]:
-    """只读可见：所有者、本租户管理员/审计，或持有 read 授权的成员。"""
+    """只读可见：所有者、本租户管理员/审计，或持有 read 授权的成员。
+
+    非 owner 返回的视图不含 `root_path`/`root_handle`（由 store 层裁剪）。
+    """
     store = _require_store(deps)
     row = store.get_visible(
         user.tenant, user.name, user.role, workspace_id
@@ -176,6 +203,7 @@ def _readable(
 
 
 def _import_roots(settings: Settings) -> tuple[str, ...]:
+    """解析 `workspace_mount_roots` 为规范化根列表；非法项直接跳过。"""
     found: list[str] = []
     for item in str(settings.workspace_mount_roots or "").split(","):
         text = item.strip()
@@ -191,6 +219,11 @@ def _import_roots(settings: Settings) -> tuple[str, ...]:
 def _validate_import_source(
     settings: Settings, source: str, *, target: str
 ) -> str:
+    """校验导入源：必须在允许根内，且不是目标目录自身或其祖先。
+
+    未配置 `AGENT_WORKSPACE_MOUNT_ROOTS` 时禁止导入本地目录（默认拒绝）。
+    返回规范化后的源路径。
+    """
     try:
         normalized = normalize_root(str(source or "").strip())
     except PathGuardError as exc:
@@ -219,6 +252,7 @@ def _validate_import_source(
 def _idem_begin(
     deps: WorkspaceRegistryDeps, key: str, scope: str
 ) -> dict[str, Any] | None:
+    """开始幂等事务；已有结果直接返回，进行中 409，非法键 400。"""
     if deps.idempotency is None or not str(key or "").strip():
         return None
     try:
@@ -236,6 +270,7 @@ def _idem_begin(
 def _idem_finish(
     deps: WorkspaceRegistryDeps, key: str, response: dict[str, Any]
 ) -> None:
+    """提交幂等结果，供同键重试命中。"""
     if deps.idempotency is not None and str(key or "").strip():
         deps.idempotency.finish(
             key,
@@ -245,6 +280,7 @@ def _idem_finish(
 
 
 def _idem_abort(deps: WorkspaceRegistryDeps, key: str) -> None:
+    """放弃幂等事务，允许同一键重试。"""
     if deps.idempotency is not None and str(key or "").strip():
         deps.idempotency.abort(key)
 
@@ -252,6 +288,7 @@ def _idem_abort(deps: WorkspaceRegistryDeps, key: str) -> None:
 def _workspace_context(
     user: AuthUser, row: dict[str, Any]
 ) -> AgentContext:
+    """从工作区行构造 A3 调用上下文（含 host 的 a2l/root_handle 引用）。"""
     return AgentContext(
         tenant=str(row.get("tenant") or user.name),
         user=user.name,
@@ -301,10 +338,13 @@ async def _prune_workspace(
 def register_workspace_registry_routes(
     app: FastAPI, deps: WorkspaceRegistryDeps
 ) -> None:
+    """注册工作区注册表全部路由（含导入/上传任务与 revision 管理）。"""
+
     @app.get("/api/workspaces")
     async def list_workspaces(
         user: UserDep, include_deleted: bool = False
     ) -> dict:
+        """列出当前用户可见的工作区；必要时补建默认本机工作区。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         rows = store.list_visible(
@@ -328,6 +368,11 @@ def register_workspace_registry_routes(
             str, Header(alias="Idempotency-Key")
         ] = "",
     ) -> dict:
+        """创建工作区元数据；托管来源先为 provisioning，等待后续导入。
+
+        本地导入/挂载已存在目录，直接 active；托管来源的 root_path 由服务端
+        生成，请求体手填会被 400 拒绝。
+        """
         deps.rate_limit(user)
         store = _require_store(deps)
         cached = _idem_begin(
@@ -368,6 +413,7 @@ def register_workspace_registry_routes(
 
     @app.post("/api/workspaces/host")
     async def register_host_workspace(user: UserDep) -> dict:
+        """向 A2L 注册本机工作区并保存元数据（只存 root_handle，不存绝对路径）。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         if deps.agent_client is None:
@@ -433,6 +479,7 @@ def register_workspace_registry_routes(
 
     @app.get("/api/workspaces/{workspace_id}")
     async def get_workspace(workspace_id: str, user: UserDep) -> dict:
+        """返回单个工作区（owner 或 read 授权可见）。"""
         deps.rate_limit(user)
         return _readable(deps, user, workspace_id)
 
@@ -442,6 +489,7 @@ def register_workspace_registry_routes(
         request: WorkspaceUpdateRequest,
         user: UserDep,
     ) -> dict:
+        """更新展示名/访问模式/配额；仅 owner，read 授权者被 404 挡住。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         _owned(deps, user, workspace_id)
@@ -457,6 +505,7 @@ def register_workspace_registry_routes(
 
     @app.delete("/api/workspaces/{workspace_id}")
     async def delete_workspace(workspace_id: str, user: UserDep) -> dict:
+        """软删工作区元数据；仅 owner。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         _owned(deps, user, workspace_id)
@@ -474,6 +523,7 @@ def register_workspace_registry_routes(
             str, Header(alias="Idempotency-Key")
         ] = "",
     ) -> dict:
+        """从允许根启动异步导入任务；源路径越界返回 403，状态不允许返回 409。"""
         deps.rate_limit(user)
         try:
             store = _require_store(deps)
@@ -526,6 +576,7 @@ def register_workspace_registry_routes(
     async def import_status(
         workspace_id: str, job_id: str, user: UserDep
     ) -> dict:
+        """查询导入任务；完成时登记新 revision 并更新用量与状态。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         row = _owned(deps, user, workspace_id)
@@ -589,6 +640,7 @@ def register_workspace_registry_routes(
     async def cancel_import(
         workspace_id: str, job_id: str, user: UserDep
     ) -> dict:
+        """取消导入任务；需独立 A3，任务不属于该工作区时 404。"""
         deps.rate_limit(user)
         _require_store(deps)
         row = _owned(deps, user, workspace_id)
@@ -619,6 +671,11 @@ def register_workspace_registry_routes(
             str, Header(alias="Idempotency-Key")
         ] = "",
     ) -> dict:
+        """接收项目归档并启动上传任务；归档落在临时目录、交给 A3 解包校验。
+
+        边读边累加字节并对照 `workspace_upload_max_bytes`，超限 413；
+        临时目录在 `finally` 中无条件清理。
+        """
         deps.rate_limit(user)
         tmp_dir = ""
         try:
@@ -705,6 +762,7 @@ def register_workspace_registry_routes(
     async def upload_status(
         workspace_id: str, job_id: str, user: UserDep
     ) -> dict:
+        """查询上传任务；完成时登记 revision、更新用量并置 active。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         row = _owned(deps, user, workspace_id)
@@ -773,6 +831,7 @@ def register_workspace_registry_routes(
     async def cancel_upload(
         workspace_id: str, job_id: str, user: UserDep
     ) -> dict:
+        """取消上传任务；任务不属于该工作区时 404。"""
         deps.rate_limit(user)
         _require_store(deps)
         row = _owned(deps, user, workspace_id)
@@ -801,6 +860,7 @@ def register_workspace_registry_routes(
     async def list_revisions(
         workspace_id: str, user: UserDep, limit: int = 50
     ) -> dict:
+        """列出 revision（read 授权可见）；limit 夹到 1–200。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         _readable(deps, user, workspace_id)
@@ -819,6 +879,10 @@ def register_workspace_registry_routes(
             str, Header(alias="Idempotency-Key")
         ] = "",
     ) -> dict:
+        """回滚到指定 revision；回滚前先留 pre_rollback revision 以便再回退。
+
+        要求 revision 属于本工作区、未被清理且带 git commit，否则 404/409。
+        """
         deps.rate_limit(user)
         store = _require_store(deps)
         row = _owned(deps, user, workspace_id)
@@ -897,6 +961,10 @@ def register_workspace_registry_routes(
             str, Header(alias="Idempotency-Key")
         ] = "",
     ) -> dict:
+        """从归档恢复 revision；要求归档在、sha256 可校验、带 git commit。
+
+        恢复前同样先留 pre_restore revision，替换采用“备份 + 原子 rename”。
+        """
         deps.rate_limit(user)
         store = _require_store(deps)
         row = _owned(deps, user, workspace_id)
@@ -971,6 +1039,7 @@ def register_workspace_registry_routes(
 
     @app.post("/api/workspaces/{workspace_id}/revisions/prune")
     async def prune_revisions(workspace_id: str, user: UserDep) -> dict:
+        """按保留数清理超出部分的归档；只有 owner 可触发。"""
         deps.rate_limit(user)
         _require_store(deps)
         row = _owned(deps, user, workspace_id)
@@ -990,6 +1059,7 @@ def register_workspace_registry_routes(
         request: WorkspacePinRequest,
         user: UserDep,
     ) -> dict:
+        """置顶/取消置顶 revision；置顶项不会被 prune 清理。"""
         deps.rate_limit(user)
         store = _require_store(deps)
         _owned(deps, user, workspace_id)

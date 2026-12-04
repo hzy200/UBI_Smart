@@ -14,6 +14,7 @@ import { Health } from './pages/Health';
 import { Workspaces } from './pages/Workspaces';
 import { Providers } from './pages/Providers';
 import { Approvals } from './pages/Approvals';
+import { Skills } from './pages/Skills';
 
 type View =
   | 'users'
@@ -22,7 +23,8 @@ type View =
   | 'health'
   | 'workspaces'
   | 'providers'
-  | 'approvals';
+  | 'approvals'
+  | 'skills';
 
 const ACCESS_ROLES = ['owner', 'admin', 'approver', 'auditor'];
 
@@ -39,7 +41,8 @@ const NAV: Array<{
     | 'shield'
     | 'eye'
     | 'database'
-    | 'folder';
+    | 'folder'
+    | 'skills';
   roles: string[];
 }> = [
   {
@@ -90,6 +93,13 @@ const NAV: Array<{
     hintKey: 'hintApprovals',
     icon: 'shield',
     roles: ['owner', 'admin', 'approver'],
+  },
+  {
+    key: 'skills',
+    labelKey: 'navSkills',
+    hintKey: 'hintSkills',
+    icon: 'skills',
+    roles: ['owner', 'admin', 'approver', 'auditor'],
   },
 ];
 
@@ -324,6 +334,11 @@ export function App() {
           {active.key === 'approvals' && (
             <ErrorBoundary label={t('navApprovals')}>
               <Approvals notify={notify} />
+            </ErrorBoundary>
+          )}
+          {active.key === 'skills' && (
+            <ErrorBoundary label={t('navSkills')}>
+              <Skills notify={notify} user={me.user} />
             </ErrorBoundary>
           )}
         </div>

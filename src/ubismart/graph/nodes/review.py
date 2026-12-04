@@ -67,6 +67,13 @@ def make_review_node(
     root = root or resolve_workspace(sandbox.settings, sandbox)
 
     def review(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """图节点入口：跑确定性审查并把结果、水位线与失败签名写回状态。
+
+        读 `dirty`、`review_watermark`、`shell_mutated_paths`；写 `review`、
+        `review_watermark`、`review_failure_signature` 与
+        `review_same_failure_count`。环境异常记 `warned` 且不推进水位线；
+        shell 改过但无快照的文件追加可见告警。
+        """
         # 没改动就没什么可审的。与 verify 的短路条件一致，但多一层开关：
         # 审查是"第二道关"，关掉它不影响主流程的正确性。
         if not sandbox.settings.review_enabled or not state.get("dirty"):
@@ -97,6 +104,28 @@ def make_review_node(
                 watermark=watermark,
                 summary="审查环境异常，本次没有完成代码审查。",
             )
+        shell_paths = [
+            str(path)
+            for path in (state.get("shell_mutated_paths") or [])
+            if str(path)
+        ]
+        if shell_paths:
+            result.findings.append(
+                ReviewFinding(
+                    severity=WARNING,
+                    rule="shell-mutation-unreviewed",
+                    location=", ".join(shell_paths[:10]),
+                    message=(
+                        f"{len(shell_paths)} 个文件由 shell 修改，"
+                        "没有快照可供逐行审查；请人工确认 git diff。"
+                    ),
+                )
+            )
+            if result.status == "clean":
+                result.status = "warned"
+            result.summary = (
+                result.summary + "；另含经 shell 修改、未纳入快照审查的文件"
+            ).strip("；")
         payload = result.model_dump()
         signature = (
             findings_signature(payload.get("findings") or [])

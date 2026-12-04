@@ -31,6 +31,7 @@ class _IngestRecorder(BaseHTTPRequestHandler):
     paths: list[str] = []
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的约定
+        """接收 ingestion POST，记录原始报文与路径后返回空 JSON。"""
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         type(self).captured.append(body)
@@ -41,6 +42,7 @@ class _IngestRecorder(BaseHTTPRequestHandler):
         self.wfile.write(b"{}")
 
     def do_GET(self) -> None:  # noqa: N802
+        """回应 GET（健康检查等），记录路径即可。"""
         type(self).paths.append(self.path)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -48,6 +50,7 @@ class _IngestRecorder(BaseHTTPRequestHandler):
         self.wfile.write(b"{}")
 
     def log_message(self, *args) -> None:
+        """静默处理，避免 HTTP 访问日志污染测试输出。"""
         pass  # 别往测试输出里灌 HTTP 日志
 
 
@@ -81,6 +84,7 @@ def _reset_langsmith_state() -> None:
 
 @pytest.fixture
 def mock_langsmith(monkeypatch):
+    """启动本地 mock 端点，并把 langsmith 环境变量指向它。"""
     _IngestRecorder.captured = []
     _IngestRecorder.paths = []
     server = HTTPServer(("127.0.0.1", 0), _IngestRecorder)
@@ -108,12 +112,14 @@ def _flush_tracers() -> None:
 
 
 def _captured_text() -> str:
+    """把所有捕获的请求体拼成一段文本，便于子串断言。"""
     return b"\n".join(_IngestRecorder.captured).decode("utf-8", errors="replace")
 
 
 # ---------------- 基础连通：trace 真的发出去了 ----------------
 
 def test_traces_are_ingested(mock_langsmith) -> None:
+    """开启追踪后，一次链调用会向 ingestion 端点发出请求。"""
     chain = RunnableLambda(lambda x: x + 1)
     chain.invoke(1, {"run_name": "probe-chain", "tags": ["probe"]})
     _flush_tracers()
@@ -123,6 +129,7 @@ def test_traces_are_ingested(mock_langsmith) -> None:
 
 
 def test_run_name_and_tags_are_carried(mock_langsmith) -> None:
+    """自定义 run_name 与 tags 会随 trace 一起上报。"""
     chain = RunnableLambda(lambda x: x * 2)
     chain.invoke(2, {"run_name": "probe-named-run", "tags": ["ubismart", "mode:ask"]})
     _flush_tracers()
@@ -143,11 +150,13 @@ def test_agent_run_config_metadata_reaches_the_tracer(mock_langsmith, tmp_path) 
     thread_id = "trace-probe-1"
 
     class _State(dict):
+        """空 dict 子类占位，保留一个具名类型。"""
         pass
 
     from typing import TypedDict
 
     class S(TypedDict, total=False):
+        """图状态的最小结构：一个整数计数器 n。"""
         n: int
 
     graph = StateGraph(S)

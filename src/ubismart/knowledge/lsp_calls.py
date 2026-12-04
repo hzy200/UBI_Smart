@@ -17,6 +17,10 @@ from ubismart.codeintel.lsp import (
 
 
 def make_lsp_client(settings: Any, root: str) -> LspClient | None:
+    """按配置构造并初始化 LSP 客户端；未配置或初始化失败返回 None。
+
+    LSP 只是增强：失败不抛异常，调用方应继续走静态 dynamic_calls 与 fallback。
+    """
     command = command_from_settings(
         str(getattr(settings, "lsp_command", "") or "")
     )
@@ -35,6 +39,7 @@ def make_lsp_client(settings: Any, root: str) -> LspClient | None:
 
 
 def _relative(path: str, root: str) -> str:
+    """把 LSP 返回的绝对路径转回相对工作区路径（统一斜杠）。"""
     text = str(path or "").replace("\\", "/")
     if root:
         prefix = str(root).replace("\\", "/").rstrip("/") + "/"

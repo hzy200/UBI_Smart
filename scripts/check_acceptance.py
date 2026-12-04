@@ -67,6 +67,7 @@ def check(path: Path = CRITERIA) -> tuple[list[str], dict[str, int]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：有问题返回 1，通过返回 0；``--check`` 只是不加成功提示。"""
     parser = argparse.ArgumentParser(description="验收台账的覆盖方式检查")
     parser.add_argument("--check", action="store_true", help="只返回退出码")
     parser.add_argument("--path", type=Path, default=CRITERIA)

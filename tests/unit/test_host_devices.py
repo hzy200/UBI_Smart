@@ -17,10 +17,12 @@ from ubismart.host_broker.devices import (
 
 
 def _fp(text: str) -> str:
+    """把任意字符串算成设备指纹（sha256 十六进制）。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def test_register_authorize_and_revoke(tmp_path) -> None:
+    """登记后可授权；a2l_id 或指纹不匹配被拒；吊销立即生效且持久化到磁盘。"""
     registry = DeviceRegistry(tmp_path / "devices.json")
     fingerprint = _fp("cert-a")
     record = registry.register(
@@ -46,6 +48,7 @@ def test_register_authorize_and_revoke(tmp_path) -> None:
 
 
 def test_register_requires_force_for_changed_fingerprint(tmp_path) -> None:
+    """同一 a2l_id 换指纹必须显式 replace_existing，否则拒绝以防冒充。"""
     registry = DeviceRegistry(tmp_path / "devices.json")
     registry.register(a2l_id="a2l-1", fingerprint=_fp("a"))
     with pytest.raises(DeviceRegistryError):
@@ -59,6 +62,7 @@ def test_register_requires_force_for_changed_fingerprint(tmp_path) -> None:
 
 
 def test_expired_device_is_denied(tmp_path) -> None:
+    """超过 expires_at 的设备授权被拒，原因文案包含「过期」。"""
     registry = DeviceRegistry(tmp_path / "devices.json")
     fingerprint = _fp("cert")
     registry.register(
@@ -72,6 +76,7 @@ def test_expired_device_is_denied(tmp_path) -> None:
 
 
 def test_reload_picks_up_external_changes(tmp_path) -> None:
+    """外部改写台账文件后，reload_if_changed 检测到变化并重新加载吊销状态。"""
     path = tmp_path / "devices.json"
     registry = DeviceRegistry(path)
     registry.register(a2l_id="a2l-1", fingerprint=_fp("a"))
@@ -94,6 +99,7 @@ def test_reload_picks_up_external_changes(tmp_path) -> None:
 
 
 def test_corrupt_registry_fails_closed(tmp_path) -> None:
+    """台账损坏时 reload 返回 False 且授权 fail-closed（拒绝并说明台账问题）。"""
     path = tmp_path / "devices.json"
     registry = DeviceRegistry(path)
     registry.register(a2l_id="a2l-1", fingerprint=_fp("a"))
@@ -105,6 +111,7 @@ def test_corrupt_registry_fails_closed(tmp_path) -> None:
 
 
 def test_devices_cli_roundtrip(tmp_path, capsys) -> None:
+    """CLI 完成 register→list→revoke→show 往返，JSON 输出反映最终吊销状态。"""
     path = str(tmp_path / "devices.json")
     assert (
         devices.main(
@@ -150,6 +157,7 @@ def test_devices_cli_roundtrip(tmp_path, capsys) -> None:
 
 
 def test_registry_verifies_device_attestation(tmp_path) -> None:
+    """设备用私钥对 nonce 签名后，台账能验真；错 nonce 或错 kind 都被拒。"""
     from ubismart.host_broker.attestation import SoftwareKeyIdentity
 
     identity = SoftwareKeyIdentity(tmp_path / "device.key")

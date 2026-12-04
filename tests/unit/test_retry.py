@@ -7,6 +7,7 @@ from ubismart.orchestrator.scheduler_plan import retry_context
 
 
 def test_empty_context_returns_empty_string() -> None:
+    """缺上下文/空 dict/非 dict 时都返回空串，调用方无需特判。"""
     assert format_retry_context({}) == ""
     assert format_retry_context({"retry_context": None}) == ""
     assert format_retry_context({"retry_context": {}}) == ""
@@ -14,6 +15,7 @@ def test_empty_context_returns_empty_string() -> None:
 
 
 def test_full_context_is_rendered() -> None:
+    """attempt 是已尝试次数，渲染成「第 N+1 次」；状态/摘要/错误/发现/问题都出现。"""
     text = format_retry_context(
         {
             "retry_context": {
@@ -42,6 +44,7 @@ def test_full_context_is_rendered() -> None:
 
 
 def test_retry_context_carries_read_paths_and_patch() -> None:
+    """重试上下文从成功的 file_read 提取已读路径，并保留补丁路径与改动文件。"""
     context = retry_context(
         {
             "attempt": 1,
@@ -75,6 +78,7 @@ def test_retry_context_carries_read_paths_and_patch() -> None:
 
 
 def test_retry_context_renders_resume_hints() -> None:
+    """已读文件与补丁会转成「不要重复读/可用上次补丁」之类的续跑提示。"""
     text = format_retry_context(
         {
             "retry_context": {
@@ -91,11 +95,13 @@ def test_retry_context_renders_resume_hints() -> None:
 
 
 def test_attempt_defaults_to_first_retry() -> None:
+    """未给 attempt 时按首次重试处理，渲染为「第 2 次尝试」。"""
     text = format_retry_context({"retry_context": {"status": "failed"}})
     assert "第 2 次尝试" in text
 
 
 def test_empty_fields_are_skipped() -> None:
+    """空白或空的字段整段省略，不输出「上次摘要：」这类空壳标题。"""
     text = format_retry_context(
         {
             "retry_context": {
@@ -114,6 +120,7 @@ def test_empty_fields_are_skipped() -> None:
 
 
 def test_long_fields_are_truncated_and_capped() -> None:
+    """超长字段截到 600 字符，发现只取前 6 条、验证问题只取前 8 条，防止膨胀。"""
     text = format_retry_context(
         {
             "retry_context": {

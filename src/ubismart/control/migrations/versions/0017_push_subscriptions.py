@@ -6,6 +6,9 @@ Create Date: 2026-10-29
 
 Additive only. The endpoint can exceed 255 chars, so uniqueness uses a
 sha256 hash instead of the endpoint text itself.
+
+新增 `control_push_subscriptions`：保存浏览器 endpoint（哈希唯一）、
+p256dh/auth 公钥与 user agent；投递返回 410/404 时由应用自动清理。
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ depends_on = None
 
 
 def _set_version(value: str) -> None:
+    """更新 control_meta 中的 schema_version 标记。"""
     meta = sa.table(
         "control_meta",
         sa.column("key", sa.String(64)),
@@ -33,6 +37,7 @@ def _set_version(value: str) -> None:
 
 
 def upgrade() -> None:
+    """按现状创建 Web Push 订阅表（离线只回写版本号），版本号置 17。"""
     if op.get_context().as_sql:
         _set_version("17")
         return
@@ -52,6 +57,7 @@ def upgrade() -> None:
                 nullable=False,
                 server_default="",
             ),
+            # endpoint 可能超过 255 字符，用 Text 存原文，唯一性靠 endpoint_hash。
             sa.Column("endpoint", sa.Text(), nullable=False),
             sa.Column(
                 "p256dh",
@@ -80,6 +86,7 @@ def upgrade() -> None:
                 nullable=False,
                 server_default="",
             ),
+            # 同一租户下 endpoint 哈希唯一，防止同一浏览器重复订阅。
             sa.UniqueConstraint(
                 "tenant",
                 "endpoint_hash",
@@ -95,5 +102,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """删除订阅表，版本号回到 16。"""
     op.drop_table("control_push_subscriptions")
     _set_version("16")

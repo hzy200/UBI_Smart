@@ -4,10 +4,24 @@
 
 与 act 一样是 **async 节点**：收尾这次调用往往最长，若走同步 `invoke`，
 Ctrl-C 在它生成期间不生效（见 graph/nodes/act.py 的说明）。
+
+读写状态
+--------
+- 读：`messages`、`plan`/`plan_kinds`/`step_idx`、`dirty`/`run_dirty`/
+  `file_dirty`、`verification`/`last_verification`、`review`、steering 标志、
+  `contract_unknowns`/`plan_review_failed`、`workflow`/`worker_context` 等。
+- 写：向 `messages` 追加最终 AIMessage，置 `run_status="finished"`，并写
+  `grounding_evidence`/`grounding_judge`/`transient_retries`/`context_trim`。
+
+确定性护栏：验证失败、有改动却未验证、多步任务零文件改动、取消/中止、契约
+待澄清等事实，会直接追加到用户可见答复末尾，不依赖模型自觉（见
+`_apply_deterministic_notes`）。这是所有收尾路径的终点，也是唯一置
+`run_status=finished` 的节点。
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -16,7 +30,16 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 
-from ubismart.graph.grounding import answer_evidence, grounding_note
+from ubismart.graph.answer_checks import (
+    evidence_excerpt,
+    judge_answer,
+    judge_note,
+)
+from ubismart.graph.grounding import (
+    answer_evidence,
+    check_answer,
+    grounding_note,
+)
 from ubismart.graph.intent import (
     AnswerConstraints,
     constraints_met,
@@ -125,9 +148,26 @@ PLAN_REVIEW_NOTE = (
     "请在答复中说明计划存在的问题与建议的修改方向，不要声称已开始执行。"
 )
 
+PLAN_DEGRADED_NOTE = (
+    "注意：本次计划生成失败，已**降级为单步执行**；"
+    "可能没有充分拆分步骤，也缺少分步验证/检查点。"
+    "请在答复中如实说明这一点，不要把单步执行说成完整的多步方案。"
+)
+
+PLAN_DEGRADED_SUFFIX = (
+    "\n\n（系统提示：本次计划已降级为单步执行，"
+    "可能未充分拆分，分步验证覆盖有限。）"
+)
+
 
 @dataclass
 class _RespondDeps:
+    """构造时冻结的依赖与开关。
+
+    `answer_llm` 可选地用更强的问答模型重写纯问答草稿；`strict_grounding` 与
+    `answer_judge_enabled` 默认关闭，开启后只对最终答复做一次有界核对。
+    """
+
     llm: BaseChatModel
     answer_llm: BaseChatModel | None
     max_repair_rounds: int
@@ -138,9 +178,19 @@ class _RespondDeps:
     retry_base_delay: float
     retry_max_delay: float
     retry_max_total_wait: float
+    strict_grounding: bool = False
+    answer_judge_enabled: bool = False
+    answer_judge_llm: BaseChatModel | None = None
+    answer_judge_max_evidence_chars: int = 6_000
+    answer_judge_min_score: int = 0
 
 
 def _last_verification(state: AgentState) -> dict[str, Any]:
+    """取运行级验证快照：优先 `last_verification`，回退到 `verification`。
+
+    replan 会清空 `verification`（旧结论针对旧做法），但收尾需要真实结论，
+    所以 verify 会额外写一份运行级的 `last_verification`。
+    """
     # replan 会清空 verification（旧结论针对旧做法）；收尾要看运行级快照。
     return (
         state.get("last_verification")
@@ -159,6 +209,7 @@ def _current_run_messages(state: AgentState) -> list[Any]:
 
 
 def _last_answer_message(messages: list[Any]) -> AIMessage | None:
+    """最后一条有文本、且不带 tool_calls 的助手消息；没有则返回 None。"""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and not getattr(
             message, "tool_calls", None
@@ -205,6 +256,10 @@ def _pure_chat_answer(state: AgentState) -> AIMessage | None:
 def _verification_note(
     verification: dict[str, Any], state: AgentState, max_repair_rounds: int
 ) -> str:
+    """把验证失败/执行环境异常转成系统提示片段；通过或未验证返回空串。
+
+    修复额度耗尽时额外追加“别再试了”的说明，引导模型如实交代卡点。
+    """
     if verification.get("status") == "error":
         return "\n\n" + VERIFICATION_ERROR_NOTE.format(
             summary=str(verification.get("summary", "")).strip()
@@ -229,12 +284,49 @@ def _verification_note(
     )
 
 
-def _guard_notes(state: AgentState, *, verify_enabled: bool = True) -> str:
-    notes = ""
+def _clarify_note(state: AgentState) -> str:
+    """契约待澄清 / 计划评审失败 / 规划降级的系统提示（最多一条）。"""
     if state.get("contract_unknowns"):
-        notes += "\n\n" + CONTRACT_CLARIFY_NOTE
-    elif state.get("plan_review_failed"):
-        notes += "\n\n" + PLAN_REVIEW_NOTE
+        return "\n\n" + CONTRACT_CLARIFY_NOTE
+    if state.get("plan_review_failed"):
+        return "\n\n" + PLAN_REVIEW_NOTE
+    if state.get("plan_degraded"):
+        return "\n\n" + PLAN_DEGRADED_NOTE
+    return ""
+
+
+def _state_fact_notes(state: AgentState) -> list[str]:
+    """把契约/计划类“用户可见事实”渲染成确定性后缀。"""
+    notes: list[str] = []
+    unknowns = state.get("contract_unknowns") or []
+    if unknowns:
+        listed = "\n".join(f"- {item}" for item in unknowns[:10])
+        notes.append(
+            "\n\n（系统提示：任务尚未执行。请先确认以下未知项：\n"
+            f"{listed}\n）"
+        )
+    review = state.get("contract_review") or {}
+    if state.get("plan_review_failed") and review.get("reasons"):
+        listed = "\n".join(
+            f"- {item}" for item in (review.get("reasons") or [])[:10]
+        )
+        notes.append(
+            "\n\n（系统提示：计划评审未通过，任务尚未执行：\n"
+            f"{listed}\n）"
+        )
+    if state.get("plan_degraded"):
+        notes.append(PLAN_DEGRADED_SUFFIX)
+    return notes
+
+
+def _guard_notes(state: AgentState, *, verify_enabled: bool = True) -> str:
+    """汇总所有“不能声称完成”的提示，拼进收尾系统提示。
+
+    覆盖契约待澄清、计划评审失败、预算耗尽无改动、多步任务零文件改动、
+    有改动却未验证、取消/中止，以及较早上下文摘要。`file_dirty` 缺失时回退
+    到 `run_dirty` 以兼容旧 checkpoint。
+    """
+    notes = _clarify_note(state)
 
     # 与 routing 的判定对齐：预算耗尽且没改动，说明这一步没做成
     if state.get("budget_exhausted") and not state.get("dirty"):
@@ -304,6 +396,11 @@ def _respond_prompt(
     deps: _RespondDeps,
     constraints: Any | None = None,
 ) -> tuple[str, str]:
+    """选择工程任务或问答模板，并拼上格式要求、验证与确定性护栏提示。
+
+    返回 `(system_prompt, instruction)`；`instruction` 作为最后一条人类消息，
+    便于复用稳定前缀。
+    """
     if _is_task_mode(state):
         base, instruction = RESPOND_TASK_PROMPT, RESPOND_TASK_INSTRUCTION
     else:
@@ -338,6 +435,7 @@ async def _invoke_model(
     deps: _RespondDeps,
     retry_events: list[dict[str, Any]],
 ) -> Any:
+    """带瞬时错误重试地调用模型，并记录用量与重试事件。"""
     answer = await retry_async(
         lambda: model.ainvoke(messages, config),
         attempts=deps.retry_attempts,
@@ -360,6 +458,7 @@ async def _invoke_tighter(
     instruction: str,
     retry_events: list[dict[str, Any]],
 ) -> tuple[Any, Any]:
+    """上下文超长时的降级重试：用更紧预算裁剪历史后再调用一次。"""
     tighter = tighter_budget(deps.budget)
     tighter_history, tighter_report = trim_messages(
         state["messages"], tighter
@@ -376,9 +475,100 @@ async def _invoke_tighter(
 
 
 def _append_note(answer: Any, note: str) -> Any:
+    """在答复末尾追加一段确定性提示，返回新的消息副本（不改原对象）。"""
     return answer.model_copy(
         update={"content": text_of(answer).rstrip() + note}
     )
+
+
+def _grounding_counters(
+    grounding: dict[str, int],
+    rewritten: bool,
+    judge: dict[str, Any],
+) -> dict[str, int]:
+    """在 grounding 计数上补充重写与 judge 的不支持项数量。
+
+    没有发生重写与 judge 时原样返回，避免给指标引入恒为零的噪声键。
+    """
+    if not rewritten and not judge:
+        return grounding
+    return {
+        **grounding,
+        "rewritten": int(rewritten),
+        "judge_unsupported": len(judge.get("unsupported") or []),
+        "judge_contradicted": len(judge.get("contradicted") or []),
+    }
+
+
+async def _strict_reground(
+    answer: Any,
+    state: AgentState,
+    config: RunnableConfig,
+    deps: _RespondDeps,
+    model: Any,
+    retry_events: list[dict[str, Any]],
+) -> tuple[Any, bool]:
+    """严格证据模式：发现无证据引用时重写一次，最多一次。"""
+    if not deps.strict_grounding:
+        return answer, False
+    unverified = check_answer(text_of(answer), state)
+    if not unverified:
+        return answer, False
+    listed = "、".join(unverified)
+    instruction = (
+        "严格证据模式：你的答复引用了本轮工具结果/编排交接中没有证据的"
+        f"路径或任务：{listed}。请重写答复：删除这些引用，或明确标注“待核实”；"
+        "不要编造新的路径、任务或事实。其余内容尽量保留。"
+    )
+    outcomes = await asyncio.gather(
+        _invoke_model(
+            model,
+            [
+                SystemMessage(content="你是最终答复的证据校验器。"),
+                HumanMessage(content=f"原答复：\n{text_of(answer)}\n\n{instruction}"),
+            ],
+            config,
+            deps,
+            retry_events,
+        ),
+        return_exceptions=True,
+    )
+    revised = outcomes[0]
+    if isinstance(revised, BaseException) or not text_of(revised).strip():
+        return answer, False
+    return revised, True
+
+
+async def _maybe_judge(
+    answer: Any,
+    state: AgentState,
+    config: RunnableConfig,
+    deps: _RespondDeps,
+    model: Any,
+) -> tuple[Any, dict[str, Any]]:
+    """可选的语义核对；默认关闭，失败时什么都不附加。"""
+    if not deps.answer_judge_enabled:
+        return answer, {}
+    evidence = evidence_excerpt(
+        state, deps.answer_judge_max_evidence_chars
+    )
+    if not evidence:
+        return answer, {}
+    # 核对可以用独立模型：它只需要 chat + JSON，不需要长推理。
+    judge_model = deps.answer_judge_llm or model
+    result = await judge_answer(
+        judge_model,
+        text_of(answer),
+        evidence,
+        config,
+        question=request_text(state),
+        attempts=deps.retry_attempts,
+        base_delay=deps.retry_base_delay,
+        max_delay=deps.retry_max_delay,
+        max_total_wait=deps.retry_max_total_wait,
+    )
+    note = judge_note(result, min_score=deps.answer_judge_min_score)
+    return (_append_note(answer, note) if note else answer), result
 
 
 def _apply_deterministic_notes(
@@ -388,6 +578,13 @@ def _apply_deterministic_notes(
     *,
     verify_enabled: bool = True,
 ) -> tuple[Any, dict[str, int]]:
+    """把客观事实以确定性后缀追加到最终答复末尾。
+
+    不信任模型会遵守提示：验证失败/未执行、有改动未验证、多步任务零文件改动、
+    取消/中止、契约待澄清、计划评审失败都直接写进用户可见文本。最后再做零模型
+    成本的 grounding 标注：引用的路径/任务无证据时标“未验证”，不改写原文。
+    返回 `(answer, {"total": 引用数, "unverified": 未验证数})`。
+    """
     # 确定性护栏：模型可能忽略提示，仍然声称成功。验证失败是事实，
     # 直接追加到用户可见的答复里，不依赖模型自觉。
     if verification.get("status") == "failed":
@@ -437,24 +634,8 @@ def _apply_deterministic_notes(
         answer = _append_note(
             answer, "\n\n（系统提示：本次运行已按用户要求取消。）"
         )
-    unknowns = state.get("contract_unknowns") or []
-    if unknowns:
-        listed = "\n".join(f"- {item}" for item in unknowns[:10])
-        answer = _append_note(
-            answer,
-            "\n\n（系统提示：任务尚未执行。请先确认以下未知项：\n"
-            f"{listed}\n）",
-        )
-    review = state.get("contract_review") or {}
-    if state.get("plan_review_failed") and review.get("reasons"):
-        listed = "\n".join(
-            f"- {item}" for item in (review.get("reasons") or [])[:10]
-        )
-        answer = _append_note(
-            answer,
-            "\n\n（系统提示：计划评审未通过，任务尚未执行：\n"
-            f"{listed}\n）",
-        )
+    for note in _state_fact_notes(state):
+        answer = _append_note(answer, note)
     # 零模型成本的 grounding：答复里引用的路径/任务若在本轮证据里找不到，
     # 就在末尾明确标注“未验证”，不删改原文。
     total_refs, unverified_refs = answer_evidence(text_of(answer), state)
@@ -464,6 +645,7 @@ def _apply_deterministic_notes(
 
 
 def _merge_usage(*messages: Any) -> dict[str, int] | None:
+    """合并多条消息的 `usage_metadata`；都没有用量时返回 None。"""
     total = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     found = False
     for message in messages:
@@ -477,6 +659,7 @@ def _merge_usage(*messages: Any) -> dict[str, int] | None:
 
 
 def _needs_expansion(answer: Any, constraints: AnswerConstraints) -> bool:
+    """答复是否存在生效的硬约束且尚未满足（满足才需要扩写）。"""
     return constraints.active and not constraints_met(
         text_of(answer), constraints
     )
@@ -516,6 +699,12 @@ async def _expand_answer(
 async def _respond_impl(
     state: AgentState, config: RunnableConfig, deps: _RespondDeps
 ) -> dict[str, Any]:
+    """respond 的主体：选模型/模板 → 生成或透传草稿 → 扩写/重写/judge →
+    追加确定性护栏，最后返回 finished 状态与用量。
+
+    纯问答且无变化时可直接透传 act 的答案（见 `_pure_chat_answer`），省一次
+    模型调用并保住真正内容；任务模式则走工程收尾模板。
+    """
     task_mode = _is_task_mode(state)
     constraints = (
         AnswerConstraints()
@@ -533,46 +722,72 @@ async def _respond_impl(
         verification = _last_verification(state)
         retry_events: list[dict[str, Any]] = []
         if constraints_met(text_of(pure_answer), constraints):
+            answer, rewritten = await _strict_reground(
+                pure_answer, state, config, deps, model, retry_events
+            )
+            answer, judge = await _maybe_judge(
+                answer, state, config, deps, model
+            )
             answer, grounding = _apply_deterministic_notes(
-                pure_answer,
+                answer,
                 verification,
                 state,
                 verify_enabled=deps.verify_enabled,
             )
-            # act 的用量已经计过一次；透传的是同一条消息，不能重复计费。
-            answer = answer.model_copy(update={"usage_metadata": None})
+            grounding = _grounding_counters(grounding, rewritten, judge)
+            # act 的用量已经计过一次；只有真的重写了，才上报重写那一次。
+            answer = answer.model_copy(
+                update={
+                    "usage_metadata": (
+                        getattr(answer, "usage_metadata", None)
+                        if rewritten
+                        else None
+                    )
+                }
+            )
             return {
                 "messages": [answer],
                 "run_status": "finished",
-                "transient_retries": 0,
+                "transient_retries": len(retry_events),
                 "grounding_evidence": grounding,
+                "grounding_judge": judge,
             }
 
         expanded = await _expand_answer(
             state, config, deps, model, pure_answer, constraints, retry_events
         )
         answer = expanded or pure_answer
+        base_answer = answer
+        answer, rewritten = await _strict_reground(
+            answer, state, config, deps, model, retry_events
+        )
+        answer, judge = await _maybe_judge(
+            answer, state, config, deps, model
+        )
         answer, grounding = _apply_deterministic_notes(
             answer,
             verification,
             state,
             verify_enabled=deps.verify_enabled,
         )
-        # 草稿的用量已经计过；只上报扩写那一次。
-        answer = answer.model_copy(
-            update={
-                "usage_metadata": (
-                    getattr(expanded, "usage_metadata", None)
-                    if expanded is not None
-                    else None
-                )
-            }
+        grounding = _grounding_counters(grounding, rewritten, judge)
+        # 草稿的用量已经计过；重写时把扩写与重写两次都算上。
+        usage = (
+            _merge_usage(base_answer, answer)
+            if rewritten
+            else (
+                getattr(expanded, "usage_metadata", None)
+                if expanded is not None
+                else None
+            )
         )
+        answer = answer.model_copy(update={"usage_metadata": usage})
         return {
             "messages": [answer],
             "run_status": "finished",
             "transient_retries": len(retry_events),
             "grounding_evidence": grounding,
+            "grounding_judge": judge,
         }
 
     system, instruction = _respond_prompt(state, deps, constraints)
@@ -604,17 +819,29 @@ async def _respond_impl(
                 update={"usage_metadata": _merge_usage(answer, expanded)}
             )
 
+    base_answer = answer
+    answer, rewritten = await _strict_reground(
+        answer, state, config, deps, model, retry_events
+    )
+    if rewritten:
+        answer = answer.model_copy(
+            update={"usage_metadata": _merge_usage(base_answer, answer)}
+        )
+    answer, judge = await _maybe_judge(answer, state, config, deps, model)
+
     answer, grounding = _apply_deterministic_notes(
         answer,
         verification,
         state,
         verify_enabled=deps.verify_enabled,
     )
+    grounding = _grounding_counters(grounding, rewritten, judge)
     return {
         "messages": [answer],
         "run_status": "finished",
         "transient_retries": len(retry_events),
         "grounding_evidence": grounding,
+        "grounding_judge": judge,
         "context_trim": {
             **{
                 "trimmed": trim_report.trimmed,
@@ -635,6 +862,7 @@ def make_respond_node(
     llm: BaseChatModel,
     *,
     answer_llm: BaseChatModel | None = None,
+    answer_judge_llm: BaseChatModel | None = None,
     max_repair_rounds: int = 0,
     budget: ContextBudget | None = None,
     rich_text: bool = False,
@@ -643,7 +871,17 @@ def make_respond_node(
     retry_base_delay: float = 1.0,
     retry_max_delay: float = 30.0,
     retry_max_total_wait: float = 60.0,
+    strict_grounding: bool = False,
+    answer_judge_enabled: bool = False,
+    answer_judge_max_evidence_chars: int = 6_000,
+    answer_judge_min_score: int = 0,
 ) -> Callable[[AgentState, RunnableConfig], Awaitable[dict[str, Any]]]:
+    """构造 respond 节点。
+
+    `llm` 用于收尾生成；`answer_llm` 可选地用于纯问答；`verify_enabled` 决定
+    未验证提示的措辞；`strict_grounding`/`answer_judge_enabled` 是默认关闭的
+    可选核对；`retry_*` 控制模型调用的瞬时错误重试。返回 async 节点。
+    """
     deps = _RespondDeps(
         llm=llm,
         answer_llm=answer_llm,
@@ -655,9 +893,15 @@ def make_respond_node(
         retry_base_delay=retry_base_delay,
         retry_max_delay=retry_max_delay,
         retry_max_total_wait=retry_max_total_wait,
+        strict_grounding=strict_grounding,
+        answer_judge_enabled=answer_judge_enabled,
+        answer_judge_llm=answer_judge_llm,
+        answer_judge_max_evidence_chars=answer_judge_max_evidence_chars,
+        answer_judge_min_score=answer_judge_min_score,
     )
 
     async def respond(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+        """图节点入口：执行收尾生成并置 run_status=finished。"""
         return await _respond_impl(state, config, deps)
 
     return respond

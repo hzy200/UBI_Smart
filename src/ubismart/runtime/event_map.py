@@ -51,6 +51,7 @@ from ubismart.platform.observability import inc, set_gauge
 from ubismart.protocol.messages import reasoning_of, text_of
 from ubismart.sandbox.policy import classify
 from ubismart.sandbox.snapshots import ACTION_RESTORE
+from ubismart.security.lab_network import lab_network_from_settings
 from ubismart.tools.artifacts import (
     CallArtifact,
     FileArtifact,
@@ -65,6 +66,7 @@ from ubismart.tools.shell import SHELL_TOOL_NAME
 if TYPE_CHECKING:
     from ubismart.runtime.stream import _StreamCtx
 
+# 只有这些 action 才真正改动了文件；read 与空回滚等操作不发 FileChanged。
 MUTATING_FILE_ACTIONS = frozenset(
     {
         "create",
@@ -78,6 +80,7 @@ MUTATING_FILE_ACTIONS = frozenset(
     }
 )
 
+# 只有这两个节点的模型输出是给用户看的文本；planner 的结构化调用不流式渲染。
 STREAMING_NODES = frozenset({"act", "respond"})
 
 _PREVIEW_CHARS = 240
@@ -87,8 +90,10 @@ _MAX_ARG_CHARS = 2_000
 _MAX_ARGS_CHARS = 16_000
 _MAX_DIFF_CHARS = 64_000
 
+# 无 artifact 的工具只能从文本粗判成败时，用这些前缀识别失败。
 _FAILURE_MARKERS = ("工具执行异常：", "错误：")
 
+# 摘要优先取这些关键参数（命令/路径/模式/查询），没有时退回前几个参数。
 _SUMMARY_KEYS = ("command", "path", "pattern", "query")
 
 _PLAN_DEGRADED_DETAIL = "规划未解析，已退化为单步执行"
@@ -96,6 +101,7 @@ _PLAN_DEGRADED_DETAIL = "规划未解析，已退化为单步执行"
 _VERIFICATION_BLOCKING_STATUS = "failed"
 
 def _verification_passed(raw: dict[str, Any]) -> bool:
+    """**路由口径**的验证判定：只有 failed 需要拦截，其余都视为放行。"""
     return str(raw.get("status", "skipped")) != _VERIFICATION_BLOCKING_STATUS
 
 def _verification_verdict(raw: dict[str, Any]) -> bool | None:
@@ -118,9 +124,11 @@ def _verification_verdict(raw: dict[str, Any]) -> bool | None:
 _REVIEW_BLOCKING_STATUS = "blocked"
 
 def _review_blocked(raw: dict[str, Any]) -> bool:
+    """**路由口径**的审查判定：只有 blocked 改控制流，其余都只是记录。"""
     return str(raw.get("status", "skipped")) == _REVIEW_BLOCKING_STATUS
 
 def _last_message(update: dict[str, Any]) -> Any:
+    """取 update 消息列表的最后一条；为空返回 None。"""
     messages = update.get("messages") or []
     return messages[-1] if messages else None
 
@@ -132,6 +140,7 @@ def _worker_key(result: dict[str, Any]) -> str:
     )
 
 def _preview(text: str, limit: int = _PREVIEW_CHARS) -> str:
+    """截断到预览长度，超长以省略号收尾；用于事件里的短摘要。"""
     text = text.strip()
     return text if len(text) <= limit else f"{text[:limit]}…"
 
@@ -153,12 +162,14 @@ def _bounded_args(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _bounded_diff(diff: str) -> str:
+    """限制 diff 长度，避免大文件改动撑爆单帧事件。"""
     text = str(diff or "")
     if len(text) <= _MAX_DIFF_CHARS:
         return text
     return f"{text[:_MAX_DIFF_CHARS]}\n…（diff 已截断）"
 
 def _summarize_args(args: dict[str, Any]) -> str:
+    """从常见关键参数挑一个做一行摘要，供前端展示工具在做什么。"""
     for key in _SUMMARY_KEYS:
         if args.get(key):
             return str(args[key])
@@ -180,6 +191,7 @@ def _add_usage(message: Any, input_tokens: int, output_tokens: int) -> tuple[int
 class EventMapMixin:
     """`AgentRuntime` 的事件翻译职责。"""
 
+    # 节点名 → update 翻译处理器方法名；未登记的节点视为无需产出事件。
     _NODE_HANDLERS: dict[str, str] = {
         "planner": "_on_planner",
         "select_workflow": "_on_select_workflow",
@@ -270,6 +282,7 @@ class EventMapMixin:
     def _on_steering(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """steering 消费节点的统一翻译：应用结果、/add 改写计划、取消收口。"""
         version = update.get("plan_version")
         if version is not None:
             ctx.progress["plan_version"] = int(version or 0)
@@ -306,6 +319,7 @@ class EventMapMixin:
     def _on_planner(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """规划完成：记录计划并落审计，发 PlanCreated 并打开第 0 步。"""
         ctx.plan = [s for s in (update.get("plan") or []) if s]
         ctx.plan_kinds = [str(k) for k in (update.get("plan_kinds") or [])]
         ctx.step_idx = 0
@@ -340,6 +354,7 @@ class EventMapMixin:
     def _on_select_workflow(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """编排工作流选择结果 → WorkflowSelected + 审计；无选择时静默。"""
         if "workflow" not in update:
             return
         workflow = str(update.get("workflow", ""))
@@ -359,6 +374,7 @@ class EventMapMixin:
     def _on_plan_tasks(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """任务图生成：发 TaskGraphCreated，可选预估卡与工作流修订事件。"""
         tasks = update.get("tasks") or []
         if "tasks" not in update:
             return
@@ -402,6 +418,7 @@ class EventMapMixin:
     def _on_scheduler(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """scheduler 的 updates 分支：补齐 custom 流未覆盖的 worker/阻塞/扩展事件。"""
         results = update.get("worker_results") or []
         emitted = int(ctx.progress.get("workers_emitted", 0))
         fresh = results[emitted:]
@@ -612,6 +629,7 @@ class EventMapMixin:
     def _on_synthesize(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """fan-in 收尾：把聚合指标写成一条 ORCHESTRATION 审计并结束编排。"""
         completed = int(update.get("orchestrator_completed", 0))
         failed = int(update.get("orchestrator_failed", 0))
         summary = str(update.get("orchestrator_summary", ""))
@@ -652,6 +670,7 @@ class EventMapMixin:
     def _on_advance(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """步进到下一步：先收口旧步（带旧 index），再开新步。"""
         # 先收口再推进：补发的 StepFinished 必须带**旧**的 index，
         # 而 step_idx 下一行就要被改掉
         yield from self._close_step(ctx)
@@ -667,6 +686,7 @@ class EventMapMixin:
     def _on_replan(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """执行中重规划：只改写剩余步骤，必要时收口被砍掉的当前步。"""
         # 节点不修订时返回空更新，只有真改了才发事件
         if "plan" not in update:
             return
@@ -705,6 +725,7 @@ class EventMapMixin:
     def _on_act(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """act 节点：累加 token、为每个 tool_call 发 ToolCallStarted，无调用则收步。"""
         last = _last_message(update)
         ctx.input_tokens, ctx.output_tokens = _add_usage(
             last, ctx.input_tokens, ctx.output_tokens
@@ -741,6 +762,7 @@ class EventMapMixin:
     def _on_tools(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """tools 节点：把每条 ToolMessage 翻成收口事件、子智能体与文件改动事件。"""
         for message in update.get("messages") or []:
             finished = self._tool_finished(message)
             started = ctx.pending.pop(finished.call_id, None)
@@ -780,6 +802,7 @@ class EventMapMixin:
     def _on_verify(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """验证结果：作废上轮审查、记录结果并发 Verification；审计用三态 ok。"""
         raw = update.get("verification") or {}
         # 新的验证结果让上一次的审查结论作废：审查总是紧跟在验证
         # 之后，所以"当前卡在哪一关"只需要看最新的一对。
@@ -807,6 +830,7 @@ class EventMapMixin:
     def _on_review(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """审查结果：记录状态、落审计并发 ReviewFinished。"""
         raw = update.get("review") or {}
         if raw:
             ctx.last_review = raw
@@ -829,6 +853,7 @@ class EventMapMixin:
     def _on_nudge(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> None:
+        """空步骤打回重做的留痕：只写审计、不发事件（前端仍在同一步）。"""
         # 一步没产生任何改动被打回重做。**刻意不发事件**：
         # 它不是给用户看的结果，而是"这一步还没做完"的内部重试 ——
         # 前端时间线上会看到这一步继续在动。但审计必须留痕：
@@ -847,6 +872,7 @@ class EventMapMixin:
     def _on_repair(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> Iterator[Event]:
+        """修复轮开始：按阻断来源（审查/验证）取摘要并发 RepairStarted。"""
         attempt = int(update.get("retry", 0))
         limit = self.settings.max_repair_rounds
         # 摘要按**阻断来源**取：修的是谁就说什么。一味看
@@ -875,6 +901,7 @@ class EventMapMixin:
     def _on_respond(
         self, ctx: _StreamCtx, update: dict[str, Any]
     ) -> None:
+        """收尾答复：累加 token 并记录最终答复文本（事件由 stream 收尾发出）。"""
         last = _last_message(update)
         ctx.input_tokens, ctx.output_tokens = _add_usage(
             last, ctx.input_tokens, ctx.output_tokens
@@ -886,6 +913,11 @@ class EventMapMixin:
     def _custom_events(
         self, ctx: _StreamCtx, data: Any
     ) -> Iterator[Event]:
+        """翻译 scheduler 经 `get_stream_writer` 推送的 custom 事件。
+
+        与 updates 分支共用同一组去重键，确保实时进度与离线补齐不会重复
+        下发同一条 worker/阻塞/扩展事件。
+        """
         # Phase 4：dispatch 通过 get_stream_writer 实时推送 worker
         # 开始/结束；updates 分支只补齐没被流式发过的事件。
         payload_data = data if isinstance(data, dict) else {}
@@ -958,6 +990,7 @@ class EventMapMixin:
     def _message_events(
         self, ctx: _StreamCtx, data: Any
     ) -> Iterator[Event]:
+        """翻译 `messages` 流：只渲染 act/respond 的 token（含推理过程）。"""
         chunk, meta = data
         node = meta.get("langgraph_node", "")
         if node not in STREAMING_NODES:
@@ -975,6 +1008,10 @@ class EventMapMixin:
     def _interrupt_events(
         self, ctx: _StreamCtx, suspension: Any, seen: set[str]
     ) -> Iterator[Event]:
+        """翻译 `__interrupt__`：steering pause 发 SteeringApplied，其余按审批处理。
+
+        `seen` 按 interrupt id 去重，避免恢复后重放时重复提示。
+        """
         for item in suspension:
             key = str(getattr(item, "id", "") or "")
             if key:
@@ -1166,6 +1203,7 @@ class EventMapMixin:
             )
 
     def _tool_started(self, name: str, args: dict[str, Any], call_id: str = "") -> ToolCallStarted:
+        """发工具调用开始事件；shell 会重判等级，仅用于前端着色。"""
         # 这里重新判一次等级纯粹是为了给前端着色；真正的放行/拒绝在工具内部，
         # 不存在"UI 判定通过就执行"的路径。
         level = None
@@ -1173,6 +1211,7 @@ class EventMapMixin:
             level = classify(
                 str(args.get("command", "")),
                 read_deny_globs=self.settings.read_deny_globs,
+                lab_network=lab_network_from_settings(self.settings),
             ).level.label
         return ToolCallStarted(
             call_id=call_id,
@@ -1183,6 +1222,7 @@ class EventMapMixin:
         )
 
     def _tool_finished(self, message: Any) -> ToolCallFinished:
+        """按 artifact 类型翻译工具结果，尽量给出结构化成败、决策与等级。"""
         name = str(getattr(message, "name", "") or "")
         call_id = str(getattr(message, "tool_call_id", "") or "")
         content = str(getattr(message, "content", ""))
@@ -1265,6 +1305,7 @@ class EventMapMixin:
 
     @staticmethod
     def _subagent_finished(artifact: SubAgentArtifact) -> SubAgentFinished:
+        """把子智能体 artifact 直接映射成结束事件（含 token 与耗时）。"""
         return SubAgentFinished(
             agent_id=artifact.agent_id,
             status=artifact.status,
@@ -1278,6 +1319,7 @@ class EventMapMixin:
 
     @staticmethod
     def _review(raw: dict[str, Any]) -> ReviewFinished:
+        """把审查结果 dict 映射成 ReviewFinished，findings 归一化空白。"""
         findings = [
             " ".join(
                 f"[{f.get('severity', '')}] {f.get('location', '')} {f.get('message', '')}".split()
@@ -1293,6 +1335,7 @@ class EventMapMixin:
 
     @staticmethod
     def _verification(raw: dict[str, Any]) -> Verification:
+        """把验证结果 dict 映射成 Verification；ok 走与审计同源的三态口径。"""
         issues = [
             " ".join(f"{i.get('location', '')} {i.get('message', '')}".split())
             for i in (raw.get("issues") or [])
@@ -1309,6 +1352,7 @@ class EventMapMixin:
 
     @staticmethod
     def _file_changed(message: Any) -> FileChanged | None:
+        """从单文件 artifact 生成 FileChanged；非变更/失败操作返回 None。"""
         artifact = parse_artifact(getattr(message, "artifact", None))
         if not isinstance(artifact, FileArtifact):
             return None

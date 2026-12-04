@@ -21,27 +21,35 @@ THREAD = "t-sub"
 
 
 class _NullMemory:
+    """空记忆实现，避免 runtime 触达真实存储。"""
     def load(self) -> list[str]:
+        """返回空记忆列表。"""
         return []
 
     def search(self, query: str = "", limit: int = 8) -> list[str]:
+        """返回空检索结果。"""
         return []
 
 
 class FakeGraph:
+    """脚本化假图，按顺序回放 (mode, data) 帧。"""
     def __init__(self, script: list[tuple[str, Any]]) -> None:
+        """保存回放脚本。"""
         self.script = script
 
     async def astream(self, payload, config=None, stream_mode=None, subgraphs=None):  # noqa: ANN001
+        """依次 yield 脚本里的模式与数据。"""
         for mode, data in self.script:
             yield mode, data
 
 
 def _updates(**kwargs: Any) -> tuple[str, dict]:
+    """构造一个 updates 模式的流式帧。"""
     return ("updates", kwargs)
 
 
 def _runtime(tmp_path) -> AgentRuntime:
+    """构造带假记忆与临时审计目录的 runtime。"""
     settings = Settings(_env_file=None, audit_dir=str(tmp_path))
     runtime = AgentRuntime(
         settings, workspace="/mnt/d/proj", audit=AuditLogger(tmp_path)
@@ -58,6 +66,7 @@ def _artifact(
     input_tokens: int = 300,
     output_tokens: int = 40,
 ) -> SubAgentArtifact:
+    """构造子智能体成功产物，含 token 统计与工具调用。"""
     return SubAgentArtifact(
         agent_id=f"explore:{call_id}",
         parent_call_id=call_id,
@@ -83,6 +92,7 @@ def _artifact(
 
 
 def _delegate_call(call_id: str = "d1", goal: str = "找到入口") -> AIMessage:
+    """构造一次 delegate_explore 工具调用。"""
     return AIMessage(
         content="",
         tool_calls=[
@@ -98,6 +108,7 @@ def _delegate_call(call_id: str = "d1", goal: str = "找到入口") -> AIMessage
 def _delegate_result(
     artifact: SubAgentArtifact | None, *, call_id: str = "d1"
 ) -> ToolMessage:
+    """构造子智能体结果消息；artifact 为 None 时模拟执行异常。"""
     if artifact is None:
         return ToolMessage(
             content="工具执行异常：RuntimeError: boom",
@@ -114,14 +125,17 @@ def _delegate_result(
 
 
 def _collect(runtime: AgentRuntime) -> list[Any]:
+    """同步收集 run() 产出的全部事件。"""
     return asyncio.run(_collect_async(runtime))
 
 
 async def _collect_async(runtime: AgentRuntime) -> list[Any]:
+    """异步驱动 run() 并收集事件列表。"""
     return [event async for event in runtime.run("找入口", thread_id=THREAD)]
 
 
 def test_subagent_events_are_paired_and_tokens_are_counted(tmp_path) -> None:
+    """子智能体开始与结束事件按 call_id 配对，且 token 计入本轮总量。"""
     runtime = _runtime(tmp_path)
     runtime._graph = FakeGraph(
         [
@@ -252,6 +266,7 @@ def test_rejected_delegate_is_not_reported_as_a_subagent_failure(tmp_path) -> No
 
 
 def test_subagent_actions_are_audited_with_agent_id(tmp_path) -> None:
+    """子智能体及其工具调用在审计里带 agent_id 与 parent_call_id。"""
     runtime = _runtime(tmp_path)
     runtime._graph = FakeGraph(
         [
@@ -278,6 +293,7 @@ def test_subagent_actions_are_audited_with_agent_id(tmp_path) -> None:
 
 
 def test_failed_subagent_still_finishes_the_started_event(tmp_path) -> None:
+    """子智能体失败时仍发出配对的 finished 事件并带错误摘要。"""
     runtime = _runtime(tmp_path)
     runtime._graph = FakeGraph(
         [

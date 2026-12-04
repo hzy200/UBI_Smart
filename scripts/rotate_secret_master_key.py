@@ -30,10 +30,15 @@ from ubismart.control.write_guard import confirmed_writes  # noqa: E402
 
 
 def _key(raw: str, path: str) -> bytes:
+    """从内联值或文件加载主密钥；两者都空时由 load_master_key 决定行为。"""
     return load_master_key(raw, path)
 
 
 def main() -> int:
+    """轮换主密钥；缺 URL/密钥非法返回 2，轮换异常返回 1，成功返回 0。
+
+    `--dry-run` 只统计待轮换行数；真实轮换前建议加 `--backup`。
+    """
     parser = argparse.ArgumentParser(description="轮换 provider 主密钥")
     parser.add_argument(
         "--url", default=os.environ.get("AGENT_CONTROL_DB_URL", "")

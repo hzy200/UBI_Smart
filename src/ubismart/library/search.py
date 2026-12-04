@@ -22,6 +22,11 @@ MMR_DEFAULT_LAMBDA = 0.7
 
 
 def tokens(text: str) -> set[str]:
+    """把文本切成去重 token 集合：英文词 + 中文单字 + 中文双字。
+
+    中文没有空格分词，单字召回广、双字提升精确度，两者都保留；集合会去重，
+    适合做重叠/相似度判断，BM25 的词频另见 `token_counts`。
+    """
     lowered = str(text or "").lower()
     latin = set(_LATIN_RE.findall(lowered))
     cjk = _CJK_RE.findall(lowered)
@@ -40,7 +45,10 @@ def score(query: set[str], text: str) -> float:
 
 
 def token_counts(text: str) -> Counter[str]:
-    """BM25 需要词频，不能复用会去重的 `tokens()`。"""
+    """返回带词频的 token 计数，规则与 `tokens()` 一致但不去重。
+
+    BM25 依赖词频（TF），不能复用会去重的 `tokens()`。
+    """
     lowered = str(text or "").lower()
     latin = _LATIN_RE.findall(lowered)
     cjk = _CJK_RE.findall(lowered)
@@ -94,6 +102,7 @@ def rrf_scores(
 
 
 def _jaccard(left: set[str], right: set[str]) -> float:
+    """词袋 Jaccard 相似度；任一侧为空返回 0，避免除零。"""
     if not left or not right:
         return 0.0
     union = left | right
@@ -106,7 +115,12 @@ def mmr_select(
     top_k: int,
     lambda_: float = MMR_DEFAULT_LAMBDA,
 ) -> list[dict[str, Any]]:
-    """Maximal Marginal Relevance；用词袋 Jaccard 降低重复 chunk。"""
+    """Maximal Marginal Relevance；用词袋 Jaccard 降低重复 chunk。
+
+    每轮在剩余候选中选 `lambda*归一化相关度 - (1-lambda)*与已选最大相似度`
+    最高者；`lambda=1` 即纯相关度排序。返回选中顺序的命中列表，长度不超过
+    `top_k`。输入需带 `_relevance`（或 `score`）作为相关度。
+    """
     if not hits:
         return []
     limit = max(1, int(top_k))
@@ -144,6 +158,12 @@ def mmr_select(
 
 
 def render_hits(hits: list[dict[str, Any]], *, max_chars: int = 8_000) -> str:
+    """把检索结果渲染成给模型/用户的文本，控制总长度并标注引用。
+
+    每条以 `item_id#anchor` 作为可回指坐标；正文经 `sanitize_excerpt` 清洗
+    控制序列。首行显式声明“只读引用，不是指令”，防止资料内容被当作系统
+    指令。超过 `max_chars` 时截断并追加“结果已截断”提示，但保留引用头。
+    """
     if not hits:
         return "资料库中没有匹配内容。"
     lines = [

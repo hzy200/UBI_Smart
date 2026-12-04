@@ -1,4 +1,13 @@
-"""上下文压缩并分叉路由。"""
+"""上下文压缩并分叉路由。
+
+`POST /api/context/{thread_id}/compact`（`UserDep`，CSRF/来源校验由认证依赖
+强制）。压缩生成确定性摘要 + 最近纯文本轮次，创建**新 thread** 并沿用原
+workspace/权限/模型；原 thread 原样保留，不原地删消息。
+
+- 运行中的会话拒绝压缩（`reject_active` 抛错），避免与在飞 run 竞争状态。
+- 配置了 Agent 客户端时把请求代理给 A3；否则本地 `ops_runtime` 执行并关闭。
+- 压缩失败映射为 409；成功返回新 `thread_id` 与来源 `source_thread_id`。
+"""
 
 from __future__ import annotations
 
@@ -17,6 +26,12 @@ from ubismart.web.validation import check_thread_id
 
 @dataclass(frozen=True)
 class CompactDeps:
+    """压缩路由注入依赖。
+
+    `config_and_tenant` 解析并校验会话归属；`reject_active` 拒绝运行中会话；
+    `ops_runtime` 在本地模式下创建 runtime（调用方负责 `aclose`）。
+    """
+
     config_and_tenant: Callable[[AuthUser, str], tuple[WebTenant, Any]]
     reject_active: Callable[[AuthUser, str], None]
     agent_client: Any
@@ -27,13 +42,19 @@ class CompactDeps:
 
 
 def register_compact_routes(app: FastAPI, deps: CompactDeps) -> None:
+    """注册上下文压缩端点。"""
+
     @app.post("/api/context/{thread_id}/compact")
     async def compact_context(
         thread_id: str,
         request: CompactRequest,
         user: UserDep,
     ) -> dict:
-        """压缩并分叉；原 thread 保留，不原地删消息。"""
+        """压缩并分叉；原 thread 保留，不原地删消息。
+
+        `thread_id` 先经 `check_thread_id` 规范化以防越权/注入；运行中的
+        会话被拒绝。新线程配置写入后返回其 public id。
+        """
         public_thread = check_thread_id(thread_id)
         deps.reject_active(user, public_thread)
         tenant, config = deps.config_and_tenant(user, public_thread)
@@ -78,6 +99,7 @@ def register_compact_routes(app: FastAPI, deps: CompactDeps) -> None:
             ) from exc
         finally:
             await runtime.aclose()
+        # 对外只暴露去掉租户前缀的 public thread；内部 runtime 用带前缀的 id。
         target_public = tenant.public_thread(target_internal)
         deps.set_config(
             user,

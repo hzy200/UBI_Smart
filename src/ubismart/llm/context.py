@@ -25,6 +25,10 @@ from langchain_core.messages import (
 
 # 硬裁剪档位：先降到 SOFT，仍超预算再降到 HARD
 HARD_TOOL_CHARS = 300
+# 历史 assistant 的推理在发送副本里降为空格占位符：provider 只需要最近一条
+# assistant 的真实推理，旧推理是纯输入成本（与 deepseek 的 wire 处理一致）。
+_OLD_REASONING_PLACEHOLDER = " "
+_REASONING_TRIM_NOTE = "\n…（推理已裁剪）"
 
 # 角色级 token 上限；字符上限也按同一数值收紧（CJK 约 1 字/token）。
 ROLE_TOKEN_CAPS: dict[str, int] = {
@@ -62,9 +66,17 @@ class ContextBudget:
     max_tokens: int = 0
     # tool schema 等不在 messages 里的固定开销；只参与 token 预算判断。
     overhead_tokens: int = 0
+    # 最近一条 assistant 的推理内容上限；0 = 不裁剪推理。
+    # 历史推理在发送副本里本来就会降为占位符（见 `_strip_old_reasoning`），
+    # 这里兜住“最后一条推理本身就很长”的情况。
+    reasoning_chars: int = 8_000
+    # 检索类工具结果的字符上限；0 = 沿用 `tool_chars`。检索一次可能渲染
+    # 数千字证据，按普通工具压到 1.5k 会把支持结论的片段截掉。
+    retrieval_chars: int = 0
 
     @property
     def enabled(self) -> bool:
+        """是否启用上下文裁剪：有上限且保留最近消息与工具输出。"""
         return (
             (self.max_chars > 0 or self.max_tokens > 0)
             and self.keep_recent > 0
@@ -74,15 +86,24 @@ class ContextBudget:
 
 @dataclass(slots=True)
 class TrimReport:
+    """一次裁剪的结果度量。
+
+    `trimmed` 是被截断的消息条数（含降档阶段重复截断的计数）；`escalated`
+    表示进入了第二阶段的最近窗口降档。`changed` 供调用方判断是否需要更新。
+    """
+
     trimmed: int = 0
     before_chars: int = 0
     after_chars: int = 0
     before_tokens: int = 0
     after_tokens: int = 0
     escalated: bool = False
+    # 被降为占位符/截断的推理内容条数；不参与 `changed`（它只表示正文裁剪）。
+    reasoning_trimmed: int = 0
 
     @property
     def changed(self) -> bool:
+        """是否有内容被裁剪。"""
         return self.trimmed > 0
 
 
@@ -105,15 +126,39 @@ def _content_text_len(content: Any) -> int:
     return len(str(content))
 
 
+# 每消息指标缓存：`trim_messages` 在多档降级里会反复求总量，同一批消息
+# 可能被扫 5+ 次。按对象身份缓存并持有引用（防止 id 复用造成串味），
+# 达到上限整体清空，长会话不会无限增长。
+_MESSAGE_METRICS: dict[int, tuple[AnyMessage, int, int]] = {}
+_MESSAGE_METRICS_MAX = 2048
+
+
+def _message_metrics(message: AnyMessage) -> tuple[int, int]:
+    """返回 (字符数, token 估算)；同一消息对象只计算一次。"""
+    key = id(message)
+    cached = _MESSAGE_METRICS.get(key)
+    if cached is not None and cached[0] is message:
+        return cached[1], cached[2]
+    chars = _content_text_len(message.content)
+    tokens = _message_tokens_uncached(message)
+    if len(_MESSAGE_METRICS) >= _MESSAGE_METRICS_MAX:
+        _MESSAGE_METRICS.clear()
+    _MESSAGE_METRICS[key] = (message, chars, tokens)
+    return chars, tokens
+
+
 def message_chars(message: AnyMessage) -> int:
-    return _content_text_len(message.content)
+    """单条消息的真实文本字符数（走缓存）。"""
+    return _message_metrics(message)[0]
 
 
 def total_chars(messages: list[AnyMessage]) -> int:
+    """整批消息的字符总量。"""
     return sum(message_chars(m) for m in messages)
 
 
 def _raw_estimate_tokens(text: str) -> int:
+    """未校准的 token 估算：CJK 约 1 字/token，其余按 4 字符/token 上取整。"""
     if not text:
         return 0
     cjk = sum(
@@ -148,11 +193,13 @@ def reset_token_calibration() -> None:
 
 
 def calibration_ratio() -> float:
+    """当前 token 校准比例（供诊断/测试观察）。"""
     with _CALIBRATION_LOCK:
         return _CALIBRATION_RATIO
 
 
 def _usage_input_tokens(usage: Any) -> int:
+    """从 dict 或对象形态的 usage 中取 `input_tokens`；非法值归零。"""
     if isinstance(usage, dict):
         value = usage.get("input_tokens")
     else:
@@ -167,20 +214,19 @@ def observe_usage(messages: list[AnyMessage], usage: Any) -> None:
     """用一次真实调用的 input_tokens 校准字符估算。
 
     只统计 messages 本身的原始估算（不含 tool schema overhead），避免和
-    预算里的固定预留重复计算。比例夹在 [0.25, 4.0]，防止一次异常样本
-    把后续预算带偏。
+    预算里的固定预留重复计算。**只计入最后一条 assistant 的推理**：发送
+    载荷里更早的推理已被降为占位符，把本地全量推理算进去会让校准比例
+    虚高、进而把预算压得过紧。比例夹在 [0.25, 4.0]，防止异常样本带偏。
     """
     actual = _usage_input_tokens(usage)
     if actual <= 0 or not messages:
         return
+    last_reasoning = _last_reasoning_index(messages)
     raw = 0
-    for message in messages:
+    for index, message in enumerate(messages):
         raw += _raw_estimate_tokens(_content_text(message.content))
-        reasoning = (
-            getattr(message, "additional_kwargs", {}) or {}
-        ).get("reasoning_content")
-        if reasoning:
-            raw += _raw_estimate_tokens(str(reasoning))
+        if index == last_reasoning:
+            raw += _raw_estimate_tokens(_reasoning_text(message))
     if raw <= 0:
         return
     ratio = min(4.0, max(0.25, actual / raw))
@@ -210,10 +256,13 @@ def context_budget_for(settings: Any, role: str) -> ContextBudget:
         tool_chars=base.tool_chars,
         max_tokens=max_tokens,
         overhead_tokens=ROLE_SCHEMA_OVERHEAD.get(role, 0),
+        reasoning_chars=base.reasoning_chars,
+        retrieval_chars=base.retrieval_chars,
     )
 
 
 def _content_text(content: Any) -> str:
+    """把 content（字符串或 content blocks 列表）拼成纯文本，忽略非文本块。"""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -227,22 +276,97 @@ def _content_text(content: Any) -> str:
     return str(content)
 
 
-def message_tokens(message: AnyMessage) -> int:
-    total = estimate_tokens(_content_text(message.content))
-    # thinking 模型的推理内容不在 content 里，但确实占输入预算。
-    reasoning = (getattr(message, "additional_kwargs", {}) or {}).get(
+def _reasoning_text(message: AnyMessage) -> str:
+    """取消息里 provider 暴露的推理文本；没有则返回空串。"""
+    value = (getattr(message, "additional_kwargs", {}) or {}).get(
         "reasoning_content"
     )
+    return str(value) if isinstance(value, str) else ""
+
+
+def _with_reasoning(message: AnyMessage, text: str) -> AnyMessage:
+    """返回替换了 `reasoning_content` 的消息副本，不改原对象。"""
+    extra = dict(getattr(message, "additional_kwargs", {}) or {})
+    extra["reasoning_content"] = text
+    return message.model_copy(update={"additional_kwargs": extra})
+
+
+def _last_reasoning_index(messages: list[AnyMessage]) -> int:
+    """最后一条带推理的 assistant 下标；没有则返回 -1。"""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, AIMessage) and _reasoning_text(message):
+            return index
+    return -1
+
+
+def _strip_old_reasoning(
+    messages: list[AnyMessage],
+) -> tuple[list[AnyMessage], int]:
+    """把最近一条之前的 assistant 推理降为占位符。
+
+    带 `tool_calls` 的 assistant 也参与：它的正文结构敏感，但推理同样是
+    旧输入成本，不能因为它“不可截断正文”就整条保留推理。
+    """
+    last = _last_reasoning_index(messages)
+    if last < 0:
+        return list(messages), 0
+    out: list[AnyMessage] = []
+    changed = 0
+    for index, message in enumerate(messages):
+        if (
+            index < last
+            and isinstance(message, AIMessage)
+            and _reasoning_text(message)
+        ):
+            out.append(_with_reasoning(message, _OLD_REASONING_PLACEHOLDER))
+            changed += 1
+        else:
+            out.append(message)
+    return out, changed
+
+
+def _cap_reasoning(
+    messages: list[AnyMessage], limit: int
+) -> tuple[list[AnyMessage], bool]:
+    """把最近一条推理截断到 `limit` 字符；`limit<=0` 表示不限制。"""
+    if limit <= 0:
+        return messages, False
+    last = _last_reasoning_index(messages)
+    if last < 0:
+        return messages, False
+    text = _reasoning_text(messages[last])
+    if len(text) <= limit:
+        return messages, False
+    out = list(messages)
+    out[last] = _with_reasoning(
+        messages[last], text[:limit] + _REASONING_TRIM_NOTE
+    )
+    return out, True
+
+
+def _message_tokens_uncached(message: AnyMessage) -> int:
+    """单条消息的 token 估算，计入 thinking 模型的推理内容。"""
+    total = estimate_tokens(_content_text(message.content))
+    # thinking 模型的推理内容不在 content 里，但确实占输入预算。
+    reasoning = _reasoning_text(message)
     if reasoning:
-        total += estimate_tokens(str(reasoning))
+        total += estimate_tokens(reasoning)
     return total
 
 
+def message_tokens(message: AnyMessage) -> int:
+    """单条消息的估算 token 数（走缓存）。"""
+    return _message_metrics(message)[1]
+
+
 def total_tokens(messages: list[AnyMessage]) -> int:
+    """整批消息的估算 token 总量。"""
     return sum(message_tokens(m) for m in messages)
 
 
 def _over_budget(messages: list[AnyMessage], budget: ContextBudget) -> bool:
+    """判断是否任一维度超预算；token 维度额外计入固定 schema 开销。"""
     if budget.max_chars > 0 and total_chars(messages) > budget.max_chars:
         return True
     return (
@@ -253,6 +377,7 @@ def _over_budget(messages: list[AnyMessage], budget: ContextBudget) -> bool:
 
 
 def _omission_note(omitted: int) -> str:
+    """生成截断说明；告知模型被省略的字符数，避免它误以为内容缺失。"""
     return f"\n…（此处省略 {omitted} 字符，内容已裁剪以控制上下文长度）"
 
 
@@ -264,6 +389,7 @@ def _truncate_blocks(blocks: list[Any], limit: int) -> list[Any]:
     truncated_at: int | None = None
 
     def keep_text(text: str, is_block: bool, block: Any) -> None:
+        """按剩余预算追加文本或块，并累计省略长度。"""
         nonlocal remaining, omitted, truncated_at
         if remaining <= 0:
             omitted += len(text)
@@ -337,6 +463,37 @@ def _is_trimmable(message: AnyMessage) -> bool:
     return isinstance(message, AIMessage) and not getattr(message, "tool_calls", None)
 
 
+_RETRIEVAL_TOOL_NAMES = frozenset(
+    {
+        "search_code",
+        "find_files",
+        "memory_search",
+        "library_search",
+        "knowledge_read",
+        "knowledge_search",
+    }
+)
+
+
+def _is_retrieval(message: AnyMessage) -> bool:
+    """是否检索类工具结果；这类结果需要更宽的字符预算保留证据。"""
+    return (
+        isinstance(message, ToolMessage)
+        and str(getattr(message, "name", "") or "") in _RETRIEVAL_TOOL_NAMES
+    )
+
+
+def _limit_for(
+    index: int, message: AnyMessage, cutoff: int, budget: ContextBudget
+) -> int:
+    """单条消息本轮使用的字符上限。"""
+    if index >= cutoff:
+        return budget.max_chars
+    if budget.retrieval_chars > 0 and _is_retrieval(message):
+        return budget.retrieval_chars
+    return budget.tool_chars
+
+
 _CONTEXT_ERROR_HINTS = (
     "context length",
     "context_length_exceeded",
@@ -348,6 +505,11 @@ _CONTEXT_ERROR_HINTS = (
 
 
 def is_context_length_error(exc: BaseException) -> bool:
+    """识别 provider 的“上下文超长”类错误（用于触发降档重试）。
+
+    基于错误文本的启发式匹配，覆盖不同 provider 的措辞；不属于语义判定，
+    只用于选择 `tighter_budget` 的降档路径。
+    """
     text = f"{type(exc).__name__} {exc}".lower()
     return any(hint in text for hint in _CONTEXT_ERROR_HINTS)
 
@@ -364,6 +526,16 @@ def tighter_budget(budget: ContextBudget) -> ContextBudget:
         keep_recent=max(2, budget.keep_recent // 2),
         tool_chars=max(100, budget.tool_chars // 2),
         overhead_tokens=max(0, budget.overhead_tokens // 2),
+        reasoning_chars=(
+            max(500, budget.reasoning_chars // 2)
+            if budget.reasoning_chars > 0
+            else 0
+        ),
+        retrieval_chars=(
+            max(500, budget.retrieval_chars // 2)
+            if budget.retrieval_chars > 0
+            else 0
+        ),
     )
 
 
@@ -412,12 +584,36 @@ def summarize_messages(
     return summary
 
 
+def _escalate_trim(
+    trimmed: list[AnyMessage],
+    cutoff: int,
+    budget: ContextBudget,
+    report: TrimReport,
+) -> None:
+    """超预算时的第二阶段降档：从老到新依次压缩，直到回到预算内。"""
+    report.escalated = True
+    order = [*range(cutoff), *range(cutoff, len(trimmed))]
+    for limit in (HARD_TOOL_CHARS, 120, 40, 0):
+        for index in order:
+            message = trimmed[index]
+            if not _is_trimmable(message):
+                continue
+            new_message, changed = _shorten(message, limit)
+            if changed:
+                report.trimmed += 1
+                trimmed[index] = new_message
+        if not _over_budget(trimmed, budget):
+            break
+
+
 def trim_messages(
     messages: list[AnyMessage], budget: ContextBudget
 ) -> tuple[list[AnyMessage], TrimReport]:
     """返回裁剪后的消息列表与报告。原列表不会被就地修改。
 
-    两阶段：
+    三阶段：
+    0. 发送副本里把历史 assistant 的推理降为占位符，再给最近一条推理设上限
+       —— provider 的 wire 本来也只保留最近一条推理，本地预算要跟它对齐；
     1. 老的 trimmable 消息降到 `tool_chars`；最近窗口只做单条上限；
     2. 如果总字符/估算 token 仍超预算，**最近窗口也参与降档**，
        从老到新依次降到 HARD/120/40/占位说明。消息结构始终保留。
@@ -431,14 +627,18 @@ def trim_messages(
         report.after_tokens = report.before_tokens
         return list(messages), report
 
-    cutoff = max(0, len(messages) - budget.keep_recent)
+    working, stripped = _strip_old_reasoning(messages)
+    working, capped = _cap_reasoning(working, budget.reasoning_chars)
+    report.reasoning_trimmed = stripped + int(capped)
+
+    cutoff = max(0, len(working) - budget.keep_recent)
     trimmed: list[AnyMessage] = []
 
-    for index, message in enumerate(messages):
+    for index, message in enumerate(working):
         if not _is_trimmable(message):
             trimmed.append(message)
             continue
-        limit = budget.tool_chars if index < cutoff else budget.max_chars
+        limit = _limit_for(index, message, cutoff, budget)
         if limit <= 0:
             trimmed.append(message)
             continue
@@ -447,19 +647,7 @@ def trim_messages(
         trimmed.append(new_message)
 
     if _over_budget(trimmed, budget):
-        report.escalated = True
-        order = [*range(cutoff), *range(cutoff, len(trimmed))]
-        for limit in (HARD_TOOL_CHARS, 120, 40, 0):
-            for index in order:
-                message = trimmed[index]
-                if not _is_trimmable(message):
-                    continue
-                new_message, changed = _shorten(message, limit)
-                if changed:
-                    report.trimmed += 1
-                    trimmed[index] = new_message
-            if not _over_budget(trimmed, budget):
-                break
+        _escalate_trim(trimmed, cutoff, budget, report)
 
     report.after_chars = total_chars(trimmed)
     report.after_tokens = total_tokens(trimmed)

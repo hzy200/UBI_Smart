@@ -11,12 +11,14 @@ import argparse
 import sys
 from pathlib import Path
 
+# 复用 tests/eval 下的人工标注包逻辑，避免两处实现漂移。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "eval"))
 
 from judge_human_pack import export_pending  # noqa: E402
 
 
 def main() -> int:
+    """导出待人工审核样本到 JSONL；成功返回 0。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, help="输出 JSONL")
     parser.add_argument("--target", type=int, default=150)

@@ -21,10 +21,14 @@ from ubismart.tools.report import build_report_tools
 
 
 class _Structured:
+    """固定返回同一份 DocumentAnalysis 的结构化输出桩。"""
+
     def __init__(self, analysis: DocumentAnalysis) -> None:
+        """保存固定分析结果。"""
         self.analysis = analysis
 
     async def ainvoke(self, messages: Any, config: Any = None) -> DocumentAnalysis:
+        """直接返回预置的文档分析。"""
         return self.analysis
 
 
@@ -32,6 +36,7 @@ class _PipelineLLM:
     """文档抽取与报告撰写共用；不访问网络。"""
 
     def __init__(self) -> None:
+        """构造固定的文档分析与引用。"""
         self.analysis = DocumentAnalysis(
             summary="两份文档的汇总",
             points=[
@@ -53,10 +58,14 @@ class _PipelineLLM:
         )
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> _Structured:
+        """返回包装固定分析结果的结构化桩。"""
         return _Structured(self.analysis)
 
     async def ainvoke(self, messages: Any, config: Any = None) -> Any:
+        """返回固定报告文本与用量。"""
         class _Response:
+            """模拟带报告内容与用量元数据的响应。"""
+
             content = "# 综合报告\n\n## 结论\n\n- 要点 A\n- 要点 B"
             usage_metadata = {"input_tokens": 20, "output_tokens": 10}
 
@@ -64,6 +73,7 @@ class _PipelineLLM:
 
 
 def _settings() -> Settings:
+    """构造关闭文档缓存的测试配置。"""
     return Settings(
         _env_file=None,
         report_output_dir="reports",
@@ -72,6 +82,7 @@ def _settings() -> Settings:
 
 
 def test_scheduler_runs_multi_document_pipeline(tmp_path: Path) -> None:
+    """调度器跑通 document→author→review 全链，所有任务 success 并产出报告。"""
     from docx import Document
 
     (tmp_path / "a.md").write_text("# A\n\n正文 A", encoding="utf-8")
@@ -106,6 +117,7 @@ def test_scheduler_runs_multi_document_pipeline(tmp_path: Path) -> None:
     )
 
     async def runner(task: dict[str, Any], **kwargs: Any) -> Any:
+        """按任务角色分派到文档、作者或审查 runner。"""
         role = task.get("role")
         if role == "document":
             return await document_runner(
@@ -161,6 +173,7 @@ def test_scheduler_runs_multi_document_pipeline(tmp_path: Path) -> None:
 
 
 def test_scheduler_runs_explicit_multi_format_authors(tmp_path: Path) -> None:
+    """显式多格式请求会拆成多个 author 任务，分别产出 md 与 pdf。"""
     settings = _settings().model_copy(
         update={
             "orchestrator_document_checkpoint": False,
@@ -177,6 +190,7 @@ def test_scheduler_runs_explicit_multi_format_authors(tmp_path: Path) -> None:
     assert tasks is not None
 
     async def runner(task: dict[str, Any], **kwargs: Any) -> Any:
+        """为 author 写报告文件，其余角色返回成功结果。"""
         from ubismart.orchestrator.contracts import WorkerResult
 
         if task.get("role") == "author":
@@ -216,6 +230,7 @@ def test_scheduler_runs_explicit_multi_format_authors(tmp_path: Path) -> None:
 
 
 def test_scheduler_cancel_stops_document_pipeline(tmp_path: Path) -> None:
+    """steering 已取消时，所有待执行任务都标记 cancelled，不再启动。"""
     settings = _settings().model_copy(
         update={"orchestrator_run_deadline_s": 0}
     )
@@ -254,6 +269,7 @@ def test_scheduler_cancel_stops_document_pipeline(tmp_path: Path) -> None:
 
 
 def test_multi_document_pipeline_end_to_end(tmp_path: Path) -> None:
+    """不经调度器直接串联：报告含两点且带可核验的 path#anchor 引用。"""
     from docx import Document
 
     (tmp_path / "a.md").write_text("# A\n\n正文 A", encoding="utf-8")
@@ -282,6 +298,7 @@ def test_multi_document_pipeline_end_to_end(tmp_path: Path) -> None:
     )
 
     async def run() -> tuple[list[Any], Any, Any]:
+        """并发执行两份文档抽取，再串行作者与审查。"""
         documents = await asyncio.gather(
             document_runner(
                 {

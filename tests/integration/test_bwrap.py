@@ -14,6 +14,7 @@ pytestmark = pytest.mark.wsl
 
 @pytest.fixture
 def sandbox(require_wsl: WslSandbox, settings) -> WslSandbox:  # noqa: ANN001
+    """切换到 bwrap 隔离模式；沙箱内没有 bubblewrap 时跳过。"""
     scoped = settings.model_copy(update={"shell_sandbox": "bwrap"})
     sb = WslSandbox(scoped)
     if not sb.bwrap_available():
@@ -23,6 +24,7 @@ def sandbox(require_wsl: WslSandbox, settings) -> WslSandbox:  # noqa: ANN001
 
 @pytest.fixture
 def workspace(require_wsl: WslSandbox) -> str:
+    """在沙箱内建一个临时工作区，用例结束后删除。"""
     root = f"/tmp/bwrap-test-{uuid4().hex[:8]}"
     require_wsl.run(f"mkdir -p {shlex.quote(root)}")
     yield root
@@ -30,6 +32,7 @@ def workspace(require_wsl: WslSandbox) -> str:
 
 
 def test_workspace_is_writable(sandbox: WslSandbox, workspace: str) -> None:
+    """隔离视图里工作区仍可写，命令能正常落盘并读回。"""
     result = sandbox.run("echo hi > f.txt && cat f.txt", cwd=workspace)
     assert result.ok, result.render(500)
     assert "hi" in result.stdout
@@ -49,6 +52,7 @@ def test_real_home_is_hidden(
 
 
 def test_windows_drives_are_hidden(sandbox: WslSandbox, workspace: str) -> None:
+    """隔离视图里不挂载宿主 Windows 盘，/mnt 不可见。"""
     result = sandbox.run("test -e /mnt && echo YES || echo NO", cwd=workspace)
     assert result.stdout.strip() == "NO"
 

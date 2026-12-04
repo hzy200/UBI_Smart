@@ -26,27 +26,40 @@ class ScanUnavailable(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class ScanReport:
+    """一次扫描的结果：`status` 为 clean/warn/failed/skipped，`detail` 为摘要。"""
+
     status: str  # clean | warn | failed | skipped
     detail: str = ""
 
 
 class Scanner(Protocol):
-    def scan(self, root: str) -> ScanReport: ...
+    """扫描器接口：实现只需提供 `scan(root)`。"""
+
+    def scan(self, root: str) -> ScanReport:
+        """扫描 `root` 并返回结果；不可用时抛 `ScanUnavailable`。"""
+        ...
 
 
 class NoopScanner:
+    """空实现：总是返回 skipped，UI 必须明示「未扫描」。"""
+
     def scan(self, root: str) -> ScanReport:
+        """不做任何扫描，返回 skipped。"""
         return ScanReport(status="skipped", detail="scan disabled")
 
 
 class ClamavScanner:
+    """基于 clamscan 的扫描器；二进制缺失/执行失败时抛 ScanUnavailable。"""
+
     def __init__(
         self, *, binary: str = "clamscan", timeout_s: int = 300
     ) -> None:
+        """保存可执行名与超时；超时至少 1 秒。"""
         self.binary = binary
         self.timeout_s = max(1, int(timeout_s))
 
     def scan(self, root: str) -> ScanReport:
+        """递归扫描 `root`：0=clean，1=warn，其它/异常按不可用处理。"""
         binary = shutil.which(self.binary) or (
             self.binary if "/" in self.binary else ""
         )
@@ -77,6 +90,7 @@ class ClamavScanner:
 
 
 def build_scanner(settings: Settings) -> Scanner:
+    """按配置选择扫描器：`clamav` 用 ClamavScanner，其余一律空实现。"""
     provider = str(settings.workspace_scan_provider or "none").lower()
     if provider == "clamav":
         return ClamavScanner(

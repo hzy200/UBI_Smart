@@ -37,12 +37,18 @@ from ubismart.sandbox.fs import SandboxFs
 from ubismart.sandbox.wsl_exec import WslSandbox
 from ubismart.tools.testrun import run_verification
 
+# 统一的 worker 入口签名：吃任务字典与若干关键字上下文，返回结构化结果。
 WorkerRunner = Callable[..., Awaitable[WorkerResult]]
 
 
 def _make_instructions_loader(
-    sandbox: WslSandbox, root: str, trusted: bool
+    sandbox: WslSandbox, root: str, trusted: bool, settings: Settings
 ) -> Callable[..., str]:
+    """构造按 (路径集合, 步骤类型, 目标) 缓存的指令加载器。
+
+    指令加载要起一次 WSL `find`，延迟到第一次真正跑 worker 时才做；同时注入
+    技能索引。读取失败不阻断 worker，返回空串。
+    """
     # 指令加载要起一次 WSL `find`：延迟到第一次真正跑 worker 时再做，
     # 纯 direct 会话不为编排功能付启动成本。按任务路径/角色/目标缓存，
     # 避免每个 worker 重复注入整棵树的规则。
@@ -54,6 +60,7 @@ def _make_instructions_loader(
         step_kind: str = "",
         goal: str = "",
     ) -> str:
+        """按路径集合与步骤目标加载并缓存 worker 指令文本。"""
         key = (
             tuple(
                 sorted(
@@ -82,6 +89,23 @@ def _make_instructions_loader(
                     query=goal,
                     max_chars=3_000,
                 )
+                if settings.skills_enabled:
+                    from ubismart.skills.index import skill_index
+
+                    skills = skill_index(
+                        repo_root=(
+                            str(settings.skills_repo or "").strip() or None
+                        ),
+                        query=goal,
+                        step_kind=step_kind,
+                        max_skills=int(settings.skills_max_skills),
+                        max_chars=max(
+                            1_000,
+                            int(settings.skills_index_max_chars) // 2,
+                        ),
+                    )
+                    if skills:
+                        text = f"{text}\n\n{skills}" if text else skills
             except Exception:  # noqa: BLE001 - 指令读取失败不阻断 worker
                 text = ""
             cache[key] = text
@@ -106,6 +130,7 @@ _MEMORY_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 
 
 def _memory_tokens(text: Any) -> set[str]:
+    """把文本切成用于重叠打分的词元集合（ASCII 词 + 单个汉字）。"""
     return set(_MEMORY_TOKEN_RE.findall(str(text or "").lower()))
 
 
@@ -164,6 +189,7 @@ def _select_readonly_runner(
     explore_fallback_runner: DelegateRunner | None,
     review_fallback_runner: DelegateRunner | None,
 ) -> DelegateRunner | None:
+    """按角色选只读 runner；升级时优先用 fallback（更强模型）。"""
     runner = explore_runner if role == "explore" else review_runner
     fallback = (
         explore_fallback_runner
@@ -198,6 +224,12 @@ async def _run_readonly(
     report_review_runner: Callable[..., Awaitable[WorkerResult]] | None,
     instructions: Callable[..., str],
 ) -> WorkerResult:
+    """执行只读 explore/review worker，返回结构化结果。
+
+    当 review 的输入是报告类文件（.md/.docx/.pdf）且有专用报告复核 runner 时
+    走报告复核路径；否则用 Explore 子智能体。未配置 runner 时返回失败结果。
+    工具调用要透传，供 runtime 统计 `WorkerFinished.tool_calls`。
+    """
     report_inputs = any(
         str(item).lower().endswith((".md", ".docx", ".pdf"))
         for item in (task.get("inputs") or [])
@@ -298,6 +330,10 @@ async def _run_implement(
     implement_fallback_runner: ImplementRunner | None,
     instructions: Callable[..., str],
 ) -> WorkerResult:
+    """执行 implement worker（独立 worktree 改文件，导出 patch）。
+
+    升级时改用 fallback runner；两者都缺失时直接失败（写编排前置条件未满足）。
+    """
     active_runner = implement_runner
     if escalate and implement_fallback_runner is not None:
         active_runner = implement_fallback_runner
@@ -345,6 +381,7 @@ async def _run_document(
     author_runner: Callable[..., Awaitable[WorkerResult]] | None,
     instructions: Callable[..., str],
 ) -> WorkerResult:
+    """按角色（document/vision/author）分派文档类 worker；缺配则失败。"""
     runner = {
         "document": document_runner,
         "vision": vision_runner,
@@ -386,6 +423,11 @@ async def _run_test(
     root: str,
     cancel: Callable[[], bool] | None,
 ) -> WorkerResult:
+    """运行项目测试并映射成 WorkerResult。
+
+    三态映射：`ok→success`、`failed→failed`、其余（not_configured/skipped，
+    即没真跑）→`partial`。已在取消态时直接返回 cancelled。
+    """
     if cancel is not None and cancel():
         return WorkerResult(
             task_id=task_id,
@@ -450,6 +492,7 @@ async def _run_worker(
     memory_top_k: int,
     instructions: Callable[..., str],
 ) -> WorkerResult:
+    """按任务角色路由到对应 runner，并统一注入记忆、指令与重试上下文。"""
     task_id = str(task.get("id", ""))
     role = str(task.get("role", "explore"))
     goal = str(task.get("goal", ""))
@@ -562,6 +605,12 @@ def make_worker_runner(
     memory_top_k: int = 8,
     settings: Settings | None = None,
 ) -> WorkerRunner:
+    """构造编排 worker runner（供 scheduler 调用的统一入口）。
+
+    组装分层记忆、项目指令加载与 run 级记忆缓存，返回一个
+    `(task, parent_request=..., ...) -> WorkerResult` 的协程。所有并发 worker
+    共享同一份只读记忆缓存；runner 本身不持有业务状态。
+    """
     # 并发 worker 共享同一份记忆读取；只读文件，不持有业务状态。
     # 这里用**独立的** ReadCache：工作区与记忆根目录的相对路径可能同名
     # （例如都有一个 AGENTS.md），与主 agent 的 workspace cache 混用会串内容。
@@ -588,7 +637,7 @@ def make_worker_runner(
         LayeredMemory(project_memory, global_memory), effective
     )
     instructions = _make_instructions_loader(
-        sandbox, root, effective.trust_repo_instructions
+        sandbox, root, effective.trust_repo_instructions, settings
     )
     # run 级记忆检索缓存：同一请求下的多个 worker 复用一次检索结果，
     # 再按各自 task 目标做二级筛选。
@@ -604,6 +653,7 @@ def make_worker_runner(
         cancel: Callable[[], bool] | None = None,
         dependency_context: dict[str, Any] | None = None,
     ) -> WorkerResult:
+        """执行单个 worker 任务，返回含状态、摘要与产物的结构化结果。"""
         return await _run_worker(
             task,
             parent_request=parent_request,

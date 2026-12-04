@@ -38,6 +38,14 @@ STREAM_BUFFER_MAX_CHARS = 8 * 1024 * 1024
 
 
 class StreamManager:
+    """运行事件流的缓冲、订阅、跨进程重放与收尾管理。
+
+    设计要点：运行由后台 task 持有，HTTP 连接只是订阅者；断开不会取消运行。
+    每个 flat key=(user, public_thread) 维护一个 `StreamEntry`，事件带单调
+    `seq` 写入缓冲，支持 `after`/`Last-Event-ID` 重放；配置了共享传输时
+    还会发布到跨进程通道。它不创建/销毁 runtime，而是通过注入的回调完成。
+    """
+
     def __init__(
         self,
         *,
@@ -48,6 +56,7 @@ class StreamManager:
         lookup_runtime: Callable[[str, str], RuntimeEntry | None],
         drop_runtime: Callable[[tuple[str, str], Any], Awaitable[None]],
     ) -> None:
+        """保存传输、控制面与回调，初始化事件缓冲。"""
         self.transport = transport
         self.control_store = control_store
         self.push_service = push_service
@@ -61,6 +70,12 @@ class StreamManager:
         self._reserved: set[tuple[str, str]] = set()
 
     def append_event(self, entry: StreamEntry, event: Event) -> None:
+        """给事件分配递增 seq、写入缓冲并投递给在线订阅者。
+
+        缓冲受两道上限约束：字节数（`STREAM_BUFFER_MAX_CHARS`）与条数（5000），
+        超出从头部裁剪（序号仍连续，早于头部重连会得到一条 RunFailed）。
+        订阅者队列满时丢弃该帧但计数，客户端可凭 Last-Event-ID 重放补偿。
+        """
         entry.seq += 1
         entry.events.append((entry.seq, event))
         entry.chars += len(event.model_dump_json())
@@ -144,6 +159,12 @@ class StreamManager:
     async def _consume(
         self, entry: StreamEntry, events: AsyncIterator[Event]
     ) -> None:
+        """后台消费运行事件：追加缓冲、发布传输、写通知，异常转 RunFailed。
+
+        收尾时仅当“当前登记项仍是本 entry”且 runtime 未被另一流驱动才关闭，
+        防止后到者的 busy 流把胜者的共享 runtime 关掉。挂起（审批/暂停）不关闭，
+        以便后续 resume 复用。
+        """
         try:
             async for event in events:
                 if is_suspended(event):
@@ -205,6 +226,7 @@ class StreamManager:
         self._reserved.add(key)
 
     def release(self, key: tuple[str, str]) -> None:
+        """释放 `reserve` 占位（启动失败/异常时由调用方兜底调用）。"""
         self._reserved.discard(key)
 
     def guard(
@@ -237,6 +259,11 @@ class StreamManager:
         runtime: Any,
         events: AsyncIterator[Event],
     ) -> StreamEntry:
+        """登记新流并启动后台消费 task。
+
+        序号基线取旧 entry 与共享传输的 latest_seq 的最大值，保证跨 resume/
+        进程重启仍单调；同时按用户保留最近 8 个已完成流，避免缓冲无限增长。
+        """
         self._reserved.discard(key)
         old = self.streams.pop(key, None)
         # 序号跨 resume/进程重启保持单调；传输层可能保留旧进程的事件。
@@ -273,7 +300,13 @@ class StreamManager:
     def buffered_sse(
         self, entry: StreamEntry, *, after: int = 0
     ) -> StreamingResponse:
+        """本地缓冲模式 SSE：先重放 `after` 之后的事件，再实时订阅直到收尾。
+
+        重连起点早于缓冲头部时（`after+1 < 头部 seq`）发一条 RunFailed 提示
+        前端重新加载，而不是静默从尾部续上造成状态缺失。空闲 15s 发心跳。
+        """
         async def stream() -> AsyncIterator[str]:
+            """重放缓冲事件并转发实时事件，收尾后结束生成器。"""
             last = max(0, int(after))
             # 重连起点早于缓冲头部：静默从尾部继续会让前端缺一段状态。
             if last > 0 and entry.seq > 0 and (
@@ -332,6 +365,7 @@ class StreamManager:
         """没有本地 StreamEntry 时，从共享传输按 seq 重放并继续轮询。"""
 
         async def stream() -> AsyncIterator[str]:
+            """轮询共享传输的 replay 接口并转发新事件。"""
             last = max(0, int(after))
             idle = 0.0
             silent = 0.0
@@ -378,6 +412,7 @@ class StreamManager:
         )
 
     def get_entry(self, user: str, public_thread: str) -> RuntimeEntry | None:
+        """按 (user, thread) 查 runtime 并刷新其活跃时间（用于 TTL 回收）。"""
         entry = self.lookup_runtime(user, public_thread)
         if entry is not None:
             entry.last_active = time.monotonic()
@@ -390,7 +425,12 @@ class StreamManager:
         runtime: Any,
         events: AsyncIterator[Event],
     ) -> StreamingResponse:
+        """无缓冲（直连）模式 SSE：边消费边转发，收尾时释放 runtime。
+
+        挂起时不关闭 runtime（保留给 resume）；异常统一转成 RunFailed 帧。
+        """
         async def stream() -> AsyncIterator[str]:
+            """消费直连事件流并在完成时释放 runtime。"""
             suspended = False
             try:
                 async for event in events:

@@ -16,7 +16,12 @@ from .base import _LOG
 
 
 class AuditMixin:
-    """`ControlStore` 的审计索引的写入与查询。"""
+    """`ControlStore` 的审计索引的写入与查询。
+
+    可信源仍是 A3 本地 JSONL 哈希链；这里只是 A2 的**查询索引**，不重写链，
+    也不承担完整性校验。索引写入以 `record_hash` 幂等，重复拉取同一批审计
+    不会产生重复行。
+    """
 
     def index_audit(
         self,
@@ -31,6 +36,12 @@ class AuditMixin:
         只查询本批记录的 hash，不拉取该租户的全部历史。此前每次调用都会
         把整张索引表的 hash 读进内存，成本随累计审计量线性增长；审计查询
         和每次运行结束都会走到这里，长跑服务上会越来越慢。
+
+        事务边界：索引插入在**同一事务**内完成（整批提交或整体回滚）；用量
+        累加另起事务，计量失败只记 warning，不回滚已写入的审计索引——下一次
+        终态审计还会补记用量。
+
+        返回实际新增的行数（按 `record_hash` 去重后）。
         """
         added = 0
         hashes = {
@@ -99,6 +110,9 @@ class AuditMixin:
 
         索引里的 `tenant` 是用户名（与会话/用量作用域一致）；调用方必须先
         用组织成员列表收窄范围，不能把任意用户名传进来。
+
+        返回 `{"records", "total", "has_more"}`：`total` 是按过滤条件计数的
+        全量行数，`has_more` 表示还有下一页。只读查询，不开写事务。
         """
         scope = sorted({str(item) for item in tenants if str(item)})
         if user:

@@ -52,9 +52,25 @@ def make_scheduler_node(
     ) = None,
     sub_runner: Any = None,
 ) -> Callable[[dict[str, Any], RunnableConfig], Any]:
+    """装配 scheduler 节点：返回一个把状态交给 `SchedulerRun` 的协程。
+
+    参数（全部关键字）：
+        worker_runner：按任务角色分派的 worker runner。
+        settings：编排相关开关与超时。
+        sandbox / root：执行 git apply 与验证的工作区；缺省时合并降级。
+        steering：用户干预控制器；提供时主循环会轮询取消/暂停指令。
+        governor：共享并发池；缺省时按 settings 新建 worker 池。
+        patch_reviewer：合并前审查器；None 表示不审查。
+        sub_runner：嵌套子编排器；None 表示关闭嵌套。
+
+    返回的节点只负责实例化运行态并调用 `run()`，不在此处做任何调度判定。
+    """
+
     async def scheduler(
         state: dict[str, Any], config: RunnableConfig
     ) -> dict[str, Any]:
+        # 延迟导入：避免模块级 `scheduler ⇄ scheduler_run` 形成循环依赖。
+        """实例化 SchedulerRun 并执行本轮调度，返回状态增量。"""
         from ubismart.orchestrator.scheduler_run import SchedulerRun
 
         run = SchedulerRun(

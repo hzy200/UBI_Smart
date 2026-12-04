@@ -17,6 +17,7 @@ from ubismart.graph.plan import (
 
 
 def test_align_kinds_pads_missing_values_with_unknown() -> None:
+    """kinds 短于 plan 时，缺失位补 UNKNOWN 而不是猜类型。"""
     assert align_kinds(["甲", "乙", "丙"], ["explore"]) == [
         "explore",
         UNKNOWN,
@@ -25,25 +26,30 @@ def test_align_kinds_pads_missing_values_with_unknown() -> None:
 
 
 def test_align_kinds_truncates_extra_values() -> None:
+    """kinds 多于 plan 时截断，保持两者等长。"""
     assert align_kinds(["甲"], ["explore", "implement"]) == ["explore"]
 
 
 def test_align_kinds_normalizes_invalid_values() -> None:
+    """大小写被归一化，无法识别的值回落 UNKNOWN。"""
     assert align_kinds(["甲"], ["Implement", "nonsense"]) == [IMPLEMENT]
 
 
 def test_current_step_kind_falls_back_to_unknown() -> None:
+    """缺 kinds、越界或空状态都必须安全返回 UNKNOWN。"""
     assert current_step_kind({"plan": ["甲", "乙"], "step_idx": 1}) == UNKNOWN
     assert current_step_kind({"plan": ["甲"], "step_idx": 9}) == UNKNOWN
     assert current_step_kind({}) == UNKNOWN
 
 
 def test_plan_step_model_coerces_legacy_strings() -> None:
+    """旧格式的纯字符串步骤被兼容为 text + UNKNOWN。"""
     step = PlanStepModel.model_validate("读一下测试")
     assert step.text == "读一下测试"
     assert step.kind == UNKNOWN
 
 
 def test_plan_step_model_normalizes_kind_case() -> None:
+    """kind 大小写不敏感，最终归一为规范常量。"""
     step = PlanStepModel.model_validate({"text": "改文件", "kind": "IMPLEMENT"})
     assert step.kind == IMPLEMENT

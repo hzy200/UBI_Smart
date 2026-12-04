@@ -59,9 +59,11 @@ class AnswerConstraints:
 
     @property
     def active(self) -> bool:
+        """是否提出了至少一条有效约束。"""
         return bool(self.paragraphs or self.min_chars_per_paragraph)
 
     def describe(self) -> str:
+        """把约束渲染成可注入提示的中文描述；无约束时为空串。"""
         parts = []
         if self.paragraphs:
             parts.append(f"至少 {self.paragraphs} 段")
@@ -72,17 +74,18 @@ class AnswerConstraints:
         return "；".join(parts)
 
 
-def _cn_number(token: str) -> int | None:
-    if token.isdigit():
-        return int(token)
-    if token == "十":
+def _cn_number(part: str) -> int | None:
+    """把阿拉伯数字或常见中文数字（含“十”进位）转成整数；无法识别返回 None。"""
+    if part.isdigit():
+        return int(part)
+    if part == "十":
         return 10
-    if "十" in token:
-        tens, _, ones = token.partition("十")
+    if "十" in part:
+        tens, _, ones = part.partition("十")
         tens_value = _CN_DIGITS.get(tens, 1) if tens else 1
         ones_value = _CN_DIGITS.get(ones, 0) if ones else 0
         return tens_value * 10 + ones_value
-    return _CN_DIGITS.get(token)
+    return _CN_DIGITS.get(part)
 
 
 def parse_answer_constraints(text: str) -> AnswerConstraints:
@@ -115,6 +118,7 @@ def parse_answer_constraints(text: str) -> AnswerConstraints:
 
 
 def _paragraphs(text: str) -> list[str]:
+    """按空行切段；只有没有空行分段时才回退到逐非空行。"""
     blocks = [
         block.strip()
         for block in re.split(r"\n\s*\n", str(text or "").strip())
@@ -129,6 +133,7 @@ def _paragraphs(text: str) -> list[str]:
 
 
 def _char_count(text: str) -> int:
+    """统计去空白后的字符数（与“每段多少字”约束的口径一致）。"""
     return len(re.sub(r"\s+", "", text))
 
 
@@ -152,11 +157,13 @@ def constraints_met(text: str, constraints: AnswerConstraints) -> bool:
 
 
 def is_explanation_request(text: str) -> bool:
+    """请求是否带解释性意图（含解释/对比/原理/流程等提示词）。"""
     lowered = str(text or "").lower()
     return any(hint in lowered for hint in _EXPLANATION_HINTS)
 
 
 def request_text(state: Any) -> str:
+    """取本轮请求文本：优先 `request` 字段，缺失时回退到最近一条人类消息。"""
     request = str(state.get("request") or "").strip()
     if request:
         return request

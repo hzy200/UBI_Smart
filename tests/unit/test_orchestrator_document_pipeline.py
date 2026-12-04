@@ -11,6 +11,7 @@ from ubismart.orchestrator.workflow import rule_workflow
 
 
 def _settings() -> Settings:
+    """构造启用编排与报告目录的最小配置。"""
     return Settings(
         _env_file=None,
         orchestrator_enabled=True,
@@ -20,6 +21,7 @@ def _settings() -> Settings:
 
 
 def test_rule_selects_document_pipeline_for_uploads() -> None:
+    """带上传文件且提到报告/要点时，规则引擎应选文档流水线工作流。"""
     decision = rule_workflow(
         "提炼要点并写报告",
         {"uploads": [".agent/uploads/t/a.pdf"], "file_count": 2},
@@ -30,6 +32,7 @@ def test_rule_selects_document_pipeline_for_uploads() -> None:
 
 
 def test_rule_selects_document_pipeline_for_document_hint() -> None:
+    """即使无上传，提示词里出现 PDF/文档类线索也能触发文档流水线。"""
     decision = rule_workflow(
         "读一下这个 PDF 并总结",
         {"file_count": 2},
@@ -40,6 +43,7 @@ def test_rule_selects_document_pipeline_for_document_hint() -> None:
 
 
 def test_pipeline_switch_disables_document_workflow() -> None:
+    """总开关关闭后不能再选文档流水线（应回退到其他工作流或 None）。"""
     settings = _settings().model_copy(
         update={"document_pipeline_enabled": False}
     )
@@ -52,6 +56,7 @@ def test_pipeline_switch_disables_document_workflow() -> None:
 
 
 def test_default_document_tasks_are_a_staged_dag() -> None:
+    """默认任务图是分阶段 DAG：读/视觉→汇总→写作→评审，且能通过校验。"""
     tasks = _default_document_tasks(
         "总结并写 Word 报告",
         {
@@ -89,6 +94,7 @@ def test_default_document_tasks_are_a_staged_dag() -> None:
 
 
 def test_author_requires_write_permission() -> None:
+    """无写权限时不生成 author 任务；强行塞入也会在校验阶段被判降级。"""
     tasks = _default_document_tasks(
         "写报告",
         {"uploads": [".agent/uploads/t/a.pdf"]},
@@ -118,6 +124,7 @@ def test_author_requires_write_permission() -> None:
 
 
 def test_scheduler_gate_routes_cancel_and_replan() -> None:
+    """调度边界的路由：取消→synthesize、重规划→plan_tasks、尚有 pending→scheduler。"""
     from ubismart.orchestrator.subgraph import _route_after_scheduler_gate
 
     assert _route_after_scheduler_gate({"steering_cancelled": True}) == "synthesize"
@@ -131,6 +138,7 @@ def test_scheduler_gate_routes_cancel_and_replan() -> None:
 
 
 def test_pipeline_caps_documents_and_images() -> None:
+    """超量输入要按文档/图片上限裁剪，避免一个请求炸出几十个 worker。"""
     settings = _settings().model_copy(
         update={
             "orchestrator_max_tasks": 20,
@@ -153,6 +161,7 @@ def test_pipeline_caps_documents_and_images() -> None:
 
 
 def test_validate_rejects_too_many_documents() -> None:
+    """校验阶段独立于生成阶段再次检查文档数上限，防止绕过生成侧裁剪。"""
     tasks = [
         {"id": f"doc-{index}", "role": "document", "goal": "读", "inputs": []}
         for index in range(3)
@@ -169,6 +178,7 @@ def test_validate_rejects_too_many_documents() -> None:
 
 
 def test_document_checkpoint_boundary() -> None:
+    """只有 document 角色成功完成才算文档检查点边界；vision/失败都不算。"""
     run = object.__new__(SchedulerRun)
     run.settings = _settings()
     assert run.is_document_boundary(
@@ -183,6 +193,7 @@ def test_document_checkpoint_boundary() -> None:
 
 
 def test_author_tasks_allow_explicit_multi_format_but_cap_at_three() -> None:
+    """显式多格式写作允许并存，但超过 3 个 author 任务即判降级。"""
     tasks = [
         {
             "id": f"author-{index}",
@@ -206,6 +217,7 @@ def test_author_tasks_allow_explicit_multi_format_but_cap_at_three() -> None:
 
 
 def test_explicit_multi_format_creates_multiple_authors() -> None:
+    """要求“md 和 PDF”时生成多个 author，且 review 依赖全部 author。"""
     tasks = _default_document_tasks(
         "输出 md 和 PDF 报告",
         {"uploads": ["a.md"]},
@@ -230,12 +242,14 @@ def test_explicit_multi_format_creates_multiple_authors() -> None:
 
 
 def test_role_priority_orders_document_pipeline() -> None:
+    """角色优先级须 document > vision > author > review，保证读取先于写作。"""
     assert task_priority({"role": "document"}) > task_priority({"role": "vision"})
     assert task_priority({"role": "vision"}) > task_priority({"role": "author"})
     assert task_priority({"role": "author"}) > task_priority({"role": "review"})
 
 
 def test_role_concurrency_limits() -> None:
+    """按角色限并发：在飞数达到上限即不可再启动该角色，其他角色不受影响。"""
     run = object.__new__(SchedulerRun)
     run.settings = _settings().model_copy(
         update={
@@ -258,6 +272,7 @@ def test_role_concurrency_limits() -> None:
 
 
 def test_author_is_hard_single_instance() -> None:
+    """author 角色硬性单实例：配置写多大都收敛到 1，避免并发写同一份报告。"""
     run = object.__new__(SchedulerRun)
     run.settings = _settings().model_copy(
         update={"orchestrator_author_concurrency": 5}
@@ -266,6 +281,7 @@ def test_author_is_hard_single_instance() -> None:
 
 
 def test_role_token_budget_exhaustion() -> None:
+    """按角色累计 token（输入+输出），超过该角色预算后该角色视为耗尽。"""
     run = object.__new__(SchedulerRun)
     run.settings = _settings().model_copy(
         update={"orchestrator_document_token_budget": 100}
@@ -280,6 +296,7 @@ def test_role_token_budget_exhaustion() -> None:
 
 
 def test_stage_barrier_and_dependency_context() -> None:
+    """阶段屏障：前一阶段未完成时后一阶段不可启动；依赖上下文携带摘要与来源锚点。"""
     run = object.__new__(SchedulerRun)
     run.state = {"workflow": "document_pipeline"}
     run.tasks = [

@@ -79,6 +79,7 @@ class _LoopState:
 
 
 def _remaining_seconds(deadline_at: float) -> float | None:
+    """把绝对 deadline（monotonic）换算为剩余秒数；<=0 表示不限时，返回 None。"""
     if deadline_at <= 0:
         return None
     return max(0.0, deadline_at - time.monotonic())
@@ -117,6 +118,7 @@ class StreamMixin:
     """`AgentRuntime` 的流式输出职责。"""
 
     def _run_budget_alerts(self, budget: float, ratio: float) -> list[str]:
+        """按本次运行成本比例给出预算告警文案（超出/接近）；无预算返回空。"""
         if budget <= 0:
             return []
         if ratio >= 1.0:
@@ -126,6 +128,7 @@ class StreamMixin:
         return []
 
     def _session_budget_alerts(self, thread_id: str) -> list[str]:
+        """按会话累计成本比例给出预算告警文案。"""
         session_budget = float(
             self.settings.session_cost_budget_usd or 0.0
         )
@@ -144,6 +147,11 @@ class StreamMixin:
     async def _billing_summary(
         self, usage: dict[str, Any], run_started_at: float
     ) -> tuple[float, str, dict[str, dict[str, float]]]:
+        """对账 provider 账单：返回总金额、错误串与分 provider 用量。
+
+        仅在 `billing_enabled` 时查询；查询失败写入 `billing_error` 而不抛，
+        避免对账问题拖垮已经完成的一轮运行。
+        """
         billed_usd = 0.0
         billing_error = ""
         billing_providers: dict[str, dict[str, float]] = {}
@@ -174,6 +182,7 @@ class StreamMixin:
     async def _cost_summary(
         self, thread_id: str, run_started_at: float
     ) -> _CostSummary:
+        """汇总本轮用量、预算比例、本地估算与 provider 账单的偏差告警。"""
         settings = self.settings
         usage = GLOBAL_LIMITER.run_usage(thread_id)
         budget = float(settings.run_cost_budget_usd or 0.0)
@@ -238,6 +247,11 @@ class StreamMixin:
     async def _finish_events(
         self, ctx: _StreamCtx, run_started_at: float
     ) -> AsyncIterator[Event]:
+        """正常收尾：写并发/run_end 审计、排空审计、补发 StepFinished 与成本/完成事件。
+
+        副作用：`audit.flush` 失败会向上抛，由调用方转成 `RunFailed`；收尾后
+        轮转 checkpoint 并清理按 thread 累积的状态。
+        """
         final = ctx.answer or "".join(ctx.streamed)
         summary = await self._cost_summary(ctx.thread_id, run_started_at)
         usage = summary.usage
@@ -342,6 +356,11 @@ class StreamMixin:
         deadline_at: float,
         deadline_seconds: int,
     ) -> AsyncIterator[Event]:
+        """异常收尾：区分超时/递归上限/其他错误，写错误审计并补发终止事件。
+
+        审计与 flush 均尽力而为且不覆盖原始异常；最终产出 `RunFailed`，并补齐
+        未收口步骤的终止事件，避免前端把已中止的步骤显示成“仍在运行”。
+        """
         deadline_hit = (
             isinstance(exc, TimeoutError)
             and deadline_at > 0
@@ -420,6 +439,7 @@ class StreamMixin:
     def _session_budget_message(
         self, thread_id: str, fresh_run: bool
     ) -> str:
+        """会话硬预算检查：仅拦截全新 run，返回拒绝文案或空串。"""
         # 会话级硬预算：只拦全新 run；resume 必须放行，否则挂起的审批
         # 会被预算锁死，用户连拒绝/确认都做不了。
         session_budget = float(
@@ -439,6 +459,7 @@ class StreamMixin:
         )
 
     def _stream_config(self, thread_id: str) -> dict[str, Any]:
+        """构造 LangGraph 运行 config：thread 绑定、recursion_limit 与 trace 元数据。"""
         settings = self.settings
         return {
             "configurable": {"thread_id": thread_id},
@@ -472,6 +493,12 @@ class StreamMixin:
         progress: dict[str, Any],
         fresh_run: bool,
     ) -> AsyncIterator[ToolCallStarted]:
+        """准备本次流的起始状态，必要时从 checkpoint 恢复挂起的工具调用。
+
+        全新 run 清空 `pending`/`progress` 与 resume 计数；resume 时从 checkpoint
+        尾部未应答的 tool_calls 恢复参数，并逐条补发 `ToolCallStarted`，让恢复后的
+        工具调用仍能配对与审计。
+        """
         # 跨 run/resume 的状态；每次全新 run 清空，resume 时保留（见 __init__ 说明）
         if fresh_run:
             pending.clear()
@@ -534,6 +561,7 @@ class StreamMixin:
         pending: dict[str, ToolCallStarted],
         progress: dict[str, Any],
     ) -> _StreamCtx:
+        """用已恢复的 progress 构造本次流上下文（游标与共享 plan 引用）。"""
         # 模型回报的用量、计划、验证/审查结果与 step 配对状态都存 progress：
         # 挂起与恢复是两次 `_stream`，存局部会把挂起前的那一段整个丢掉。
         # provider 未提供用量时保持 0，收尾落成 None（0 与「未回报」必须能区分）。
@@ -557,6 +585,10 @@ class StreamMixin:
     def _stream_deadline(
         self, progress: dict[str, Any], fresh_run: bool
     ) -> tuple[int, float]:
+        """计算总墙钟时限，返回 `(deadline_seconds, deadline_at_monotonic)`。
+
+        全新 run 重设 deadline，resume 沿用累计值（跨挂起/恢复不重新计时）。
+        """
         # 总墙钟时限：跨 resume 累计，不能用“每次 _stream 重新计时”。
         deadline_seconds = int(self.settings.run_deadline_s or 0)
         if fresh_run:
@@ -574,6 +606,11 @@ class StreamMixin:
         seen_interrupts: set[str],
         loop_state: _LoopState,
     ) -> list[Event]:
+        """把一个原始 chunk 分派到 custom/messages/updates 翻译，返回领域事件。
+
+        `__interrupt__` 会置 `loop_state.interrupted` 供 `_stream` 判断挂起；子图
+        更新带 3 元组（含 namespace），父图更新为 2 元组。
+        """
         if len(chunk) == 3:
             _namespace, mode, data = chunk
         else:
@@ -600,6 +637,7 @@ class StreamMixin:
     def _audit_run_start(
         self, thread_id: str, ctx: _StreamCtx, prompt: str
     ) -> None:
+        """写 run_start 审计，附带场景画像、provider/model 与截断后的提示词。"""
         self._audit(
             AuditRecord(
                 ts=now_iso(),
@@ -609,6 +647,11 @@ class StreamMixin:
                 provider=self.provider_name,
                 model=self.model_override,
                 workspace=self.workspace,
+                scenario=str(ctx.progress.get("scenario") or "") or None,
+                scenario_source=str(
+                    ctx.progress.get("scenario_source") or ""
+                )
+                or None,
                 detail=truncate(prompt),
             )
         )
@@ -621,6 +664,7 @@ class StreamMixin:
         deadline_at: float,
         loop_state: _LoopState,
     ) -> AsyncIterator[Event]:
+        """驱动图并逐 chunk 翻译为事件；`seen_interrupts` 只在单次流内去重。"""
         graph = await self._ensure_graph()
         # 只在一个 stream 调用内去重：子图中断会同时在带 namespace 的
         # 更新和父图更新里出现一次，但跨 resume 的重复暂停不能被吞掉。
@@ -638,6 +682,11 @@ class StreamMixin:
         kind: str = "",
         reason: str = "",
     ) -> None:
+        """按编排指标把跑偏样本写入 `regression.jsonl`；观测失败不影响终态。
+
+        仅在 `regression_capture_enabled` 时生效；本条在 `RunFinished` 之后调用，
+        故任何异常都只计数、不再抛出，避免形成双终态。
+        """
         if not bool(
             getattr(self.settings, "regression_capture_enabled", False)
         ):
@@ -730,6 +779,12 @@ class StreamMixin:
     async def _stream(
         self, payload: Any, *, thread_id: str, fresh_run: bool, prompt: str = ""
     ) -> AsyncIterator[Event]:
+        """run/resume/steer 共用的驱动循环：发起点事件、驱动图、收尾或报错。
+
+        参数：`payload` 为图输入（dict 或 resume Command），`fresh_run` 区分全新
+        运行与挂起恢复，`prompt` 仅用于全新运行的审计。挂起时不发 RunFinished；
+        rollback 在流结束后执行并视为终态。
+        """
         run_started_at = time.time()
         ensure_event_loop_lag_watchdog(
             interval_s=float(
@@ -770,6 +825,15 @@ class StreamMixin:
         if fresh_run:
             # 计量幂等键：resume 复用同一 epoch，新的用户消息生成新 epoch。
             progress["run_epoch"] = uuid4().hex
+            # 场景画像由 runtime 在 inputs 中注入。必须放在
+            # `_prepare_stream_state` 的 `progress.clear()` 之后，否则全新 run
+            # 会把刚写入的值清掉；resume 的 payload 是 Command，没有这两项，
+            # 所以只在 fresh run 读取。
+            if isinstance(payload, dict):
+                progress["scenario"] = str(payload.get("scenario") or "")
+                progress["scenario_source"] = str(
+                    payload.get("scenario_source") or ""
+                )
         ctx = self._make_stream_ctx(self, thread_id, pending, progress)
         deadline_seconds, deadline_at = self._stream_deadline(
             progress, fresh_run

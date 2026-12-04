@@ -18,6 +18,11 @@ _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
 def parse_semver(value: str) -> tuple[int, int, int] | None:
+    """解析 `MAJOR.MINOR.PATCH`（可带前缀 v）为三元组。
+
+    只接受严格的三段数字；返回 None 表示参数缺失或非法，由调用方决定
+    是放行还是拒绝（版本握手用“非法即拒绝”的 fail-closed 语义）。
+    """
     match = _SEMVER_RE.match(str(value or "").strip())
     if not match:
         return None

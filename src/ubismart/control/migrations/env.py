@@ -8,10 +8,12 @@ from sqlalchemy import create_engine, pool
 from ubismart.control.schema import Base
 
 config = context.config
+# 迁移所需的表定义与 ORM 共用同一份元数据，避免两边漂移。
 target_metadata = Base.metadata
 
 
 def _url() -> str:
+    """解析迁移连接串：优先 Alembic 配置，回退到运行时 control_db_url。"""
     url = str(config.get_main_option("sqlalchemy.url") or "").strip()
     if url:
         return url
@@ -24,6 +26,7 @@ def _url() -> str:
 
 
 def run_migrations_offline() -> None:
+    """离线模式：不建立连接，只按 URL 方言渲染 SQL 脚本。"""
     context.configure(
         url=_url(),
         target_metadata=target_metadata,
@@ -35,6 +38,7 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    """在线模式：建短连接执行迁移；NullPool 保证用完即释放。"""
     engine = create_engine(_url(), poolclass=pool.NullPool, future=True)
     try:
         with engine.connect() as connection:

@@ -83,9 +83,11 @@ class RepoFiles:
     files: dict[str, str] = field(default_factory=dict)
 
     def __getitem__(self, path: str) -> str:
+        """按相对路径读文件内容；路径不存在时抛 KeyError。"""
         return self.files[path]
 
     def __setitem__(self, path: str, content: str) -> None:
+        """按相对路径写入或覆盖文件内容。"""
         self.files[path] = content
 
     def patch(self, path: str, old: str, new: str) -> None:
@@ -834,6 +836,13 @@ def is_valid_order_id(order_id: str) -> bool:
 # （模板不再补缩进，补了会叠加成 8 格 → IndentationError）。
 @dataclass(frozen=True, slots=True)
 class HandlerSpec:
+    """一个 handler 模块的生成规格。
+
+    `func` / `title` / `doc` 决定函数名、模块标题与函数 docstring；`imports` 与
+    `body` 原样嵌入模板，其中 `body` 每一行都自带 4 空格缩进（模板不再补缩进，
+    否则会叠成 8 格而触发 IndentationError）。
+    """
+
     func: str
     title: str
     doc: str
@@ -993,6 +1002,7 @@ _HANDLERS: dict[str, HandlerSpec] = {
 
 
 def _handler_module(spec: RepoSpec, topic: str) -> str:
+    """按主题从 `_HANDLERS` 取出规格并渲染成 handler 模块源码。"""
     handler = _HANDLERS[topic]
     # imports 里带 `{{package}}`：它要经过一次 .format，所以先在这里展开
     imports = handler.imports.format(package=spec.package) if handler.imports else ""
@@ -1007,6 +1017,7 @@ def _handler_module(spec: RepoSpec, topic: str) -> str:
 
 
 def _util_module(spec: RepoSpec, topic: str) -> str:
+    """把小工具正文包进模块模板；标题由主题名（下划线转空格）派生。"""
     return _UTIL.format(title=topic.replace("_", " ").capitalize(), body=_UTILS[topic])
 
 
@@ -1079,6 +1090,7 @@ def file_stats(files: RepoFiles) -> dict[str, int]:
 # 用 `patch()` 而不是给模板加开关：模板保持单一形态更好读，功能线在一处写全，
 # 而 patch 的"锚点必须恰好出现一次"会把"模板改了、功能线没跟着改"当场炸出来。
 
+# 功能增量函数的签名说明；这里存成字符串只作可读标注，运行时不参与类型检查。
 Feature = "Callable[[RepoFiles, str], None]"
 
 
@@ -1256,6 +1268,7 @@ def sources_only(files: RepoFiles) -> dict[str, str]:
 
 
 def tests_only(files: RepoFiles) -> dict[str, str]:
+    """只取 `tests/` 下的文件 —— `EvalTask.tests`（可见测试）的来源。"""
     return {path: content for path, content in files.files.items() if path.startswith("tests/")}
 
 
@@ -1273,6 +1286,7 @@ def changed_sources(seed: RepoFiles, target: RepoFiles) -> dict[str, str]:
 
 
 def repo_tests(files: RepoFiles) -> dict[str, str]:
+    """`tests_only` 的语义别名，强调这些是仓库自带的可见测试。"""
     return tests_only(files)
 
 

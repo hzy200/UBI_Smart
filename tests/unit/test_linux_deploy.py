@@ -16,10 +16,12 @@ SYSTEMD = ROOT / "packaging" / "systemd"
 
 
 def _unit(name: str) -> str:
+    """读取指定 systemd 单元文件内容。"""
     return (SYSTEMD / name).read_text(encoding="utf-8")
 
 
 def test_agent_unit_is_hardened_and_owns_state() -> None:
+    """agent 单元运行在专用账户下，状态目录 0700，且关键 systemd 加固项齐全。"""
     text = _unit("coding-agent-agent.service")
     assert "User=coding-agent" in text
     assert "Group=coding-agent" in text
@@ -33,6 +35,7 @@ def test_agent_unit_is_hardened_and_owns_state() -> None:
 
 
 def test_control_unit_orders_agent_and_runs_migration() -> None:
+    """control 单元声明对 agent 的依赖，启动前先跑 --migrate-only，并收窄权限。"""
     text = _unit("coding-agent-control.service")
     assert "coding-agent-agent.service" in text.split("[Service]")[0]
     assert "Wants=network-online.target coding-agent-agent.service" in text
@@ -47,6 +50,7 @@ def test_control_unit_orders_agent_and_runs_migration() -> None:
 
 
 def test_install_script_is_valid_shell() -> None:
+    """用 `bash -n` 做语法检查；脚本经 stdin 传入以规避 Windows 路径/换行问题。"""
     bash = shutil.which("bash")
     if not bash:
         pytest.skip("没有 bash")
@@ -68,6 +72,7 @@ def test_install_script_is_valid_shell() -> None:
 
 
 def test_install_script_creates_user_dirs_and_secrets() -> None:
+    """安装脚本要建系统用户、0700 目录、生成密钥清单，并支持卸载/不启动开关。"""
     text = (SYSTEMD / "install.sh").read_text(encoding="utf-8")
     assert "useradd --system" in text
     assert 'install -d -m 0700 -o "$USER_NAME"' in text
@@ -79,6 +84,7 @@ def test_install_script_creates_user_dirs_and_secrets() -> None:
 
 
 def test_migrate_only_skips_without_database(tmp_path, capsys) -> None:
+    """未配置数据库时 --migrate-only 返回 0 并打印 skipped，不给 systemd 报错退出。"""
     settings = Settings(
         _env_file=None,
         audit_dir=str(tmp_path / "audit"),
@@ -89,6 +95,7 @@ def test_migrate_only_skips_without_database(tmp_path, capsys) -> None:
 
 
 def test_migrate_only_creates_sqlite_schema(tmp_path) -> None:
+    """配置了 SQLite 时迁移会真正建表，control_meta 存在即视为成功。"""
     url = f"sqlite:///{tmp_path / 'control.db'}"
     settings = Settings(
         _env_file=None,

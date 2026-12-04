@@ -77,6 +77,7 @@ OK
 # ---------------- pytest ----------------
 
 def test_parses_pytest_failure_with_assertion_line() -> None:
+    """pytest 失败能定位到断言所在的行号，并带上断言内容。"""
     issues = parse_issues(PYTEST_FAILURE)
     locations = {i.location for i in issues}
     assert "tests/test_math.py:5" in locations
@@ -84,6 +85,7 @@ def test_parses_pytest_failure_with_assertion_line() -> None:
 
 
 def test_parses_pytest_failed_summary_line() -> None:
+    """short test summary 里的失败行也能被解析成 issue。"""
     issues = parse_issues(PYTEST_FAILURE)
     summary_hits = [i for i in issues if "test_add" in i.location]
     assert summary_hits
@@ -98,12 +100,14 @@ def test_does_not_duplicate_the_same_failure() -> None:
 
 
 def test_pytest_summary_is_extracted() -> None:
+    """从输出里抽出 pytest 的通过/失败计数摘要。"""
     assert "1 failed, 1 passed" in extract_summary(PYTEST_FAILURE)
 
 
 # ---------------- unittest / Python traceback ----------------
 
 def test_parses_unittest_traceback_location() -> None:
+    """unittest 回溯定位到源码行，并保留出错的那句源码。"""
     issues = parse_issues(UNITTEST_FAILURE)
     assert issues[0].location == "/tmp/verifyprobe/test_calc.py:6"
     # 源码行比「in test_add」有用得多 —— 模型据此知道是哪一句出错
@@ -111,34 +115,40 @@ def test_parses_unittest_traceback_location() -> None:
 
 
 def test_parses_unittest_exception_reason() -> None:
+    """异常类型与原因（如 AssertionError: 0 != 2）也作为消息的一部分。"""
     issues = parse_issues(UNITTEST_FAILURE)
     assert any("AssertionError: 0 != 2" in i.message for i in issues)
 
 
 def test_unittest_summary_is_extracted() -> None:
+    """unittest 的 OK / FAILED 结束行作为摘要。"""
     assert extract_summary(UNITTEST_FAILURE) == "FAILED (failures=1)"
     assert extract_summary(UNITTEST_OK) == "OK"
 
 
 def test_unittest_success_has_no_issues() -> None:
+    """全部通过时不应解析出任何问题。"""
     assert parse_issues(UNITTEST_OK) == []
 
 
 # ---------------- 编译器风格 ----------------
 
 def test_parses_located_errors() -> None:
+    """mypy/编译器风格的 `file:line:col: error:` 解析成带位置的 issue。"""
     issues = parse_issues(MYPY_OUTPUT)
     assert [i.location for i in issues] == ["src/app.py:12", "src/app.py:20"]
     assert "Incompatible return value" in issues[0].message
 
 
 def test_parses_c_error_with_column() -> None:
+    """带列号的 C 编译错误定位到 `file:line`（列号不进 location）。"""
     issues = parse_issues(GCC_OUTPUT)
     assert issues[0].location == "main.c:5"
     assert "undeclared" in issues[0].message
 
 
 def test_no_issues_on_clean_output() -> None:
+    """干净的成功输出不误报问题。"""
     assert parse_issues("3 passed in 0.01s\n") == []
 
 
@@ -150,16 +160,19 @@ def test_falls_back_to_assertion_lines_when_no_location() -> None:
 
 
 def test_issue_list_is_capped() -> None:
+    """问题数量有上限，避免把一屏之外的大量错误全塞进反馈。"""
     output = "\n".join(f"src/f{i}.py:1: error: problem {i}" for i in range(100))
     assert len(parse_issues(output)) <= 20
 
 
 def test_long_messages_are_truncated() -> None:
+    """单条消息过长时截断，防止单帧过大。"""
     issues = parse_issues(f"src/a.py:1: error: {'x' * 1000}")
     assert len(issues[0].message) <= 400
 
 
 def test_multiline_messages_are_collapsed() -> None:
+    """多行消息折叠成单行，便于回灌给模型时排版稳定。"""
     issues = parse_issues("src/a.py:1: error: 第一行\n  第二行\n")
     assert "\n" not in issues[0].message
 
@@ -167,6 +180,7 @@ def test_multiline_messages_are_collapsed() -> None:
 # ---------------- VerifyResult 渲染 ----------------
 
 def test_render_passed() -> None:
+    """通过时渲染出「验证通过」与所跑命令。"""
     result = VerifyResult(status="ok", command="pytest -q", exit_code=0, summary="2 passed")
     text = result.render()
     assert "验证通过" in text
@@ -174,6 +188,7 @@ def test_render_passed() -> None:
 
 
 def test_render_failed_lists_issues() -> None:
+    """失败时列出问题位置，方便模型直接定位。"""
     result = VerifyResult(status="failed", command="pytest -q", exit_code=1)
     result.issues = parse_issues(PYTEST_FAILURE)
     text = result.render()
@@ -182,10 +197,12 @@ def test_render_failed_lists_issues() -> None:
 
 
 def test_render_not_configured() -> None:
+    """没检测到测试命令时明确写「未检测到」，与通过区分开。"""
     assert "未检测到" in VerifyResult(status="not_configured").render()
 
 
 def test_ok_property_covers_non_failures() -> None:
+    """`ok` 把 skipped/not_configured 视为「非失败」，但仍不是 ran。"""
     assert VerifyResult(status="ok").ok
     assert VerifyResult(status="skipped").ok
     assert VerifyResult(status="not_configured").ok
@@ -193,6 +210,7 @@ def test_ok_property_covers_non_failures() -> None:
 
 
 def test_ran_property() -> None:
+    """只有真正执行过的 ok/failed 才算 ran。"""
     assert VerifyResult(status="ok").ran
     assert VerifyResult(status="failed").ran
     assert not VerifyResult(status="skipped").ran
@@ -202,8 +220,11 @@ def test_ran_property() -> None:
 # ---------------- 命令探测（不依赖沙箱的分支） ----------------
 
 def test_override_wins() -> None:
+    """显式给定测试命令时直接采用，不去探测沙箱。"""
     class _UnusedSandbox:
+        """有 override 时不应被探测的沙箱桩。"""
         def run(self, *args, **kwargs):  # pragma: no cover - 不该被调用
+            """一旦被调用就断言失败。"""
             raise AssertionError("有 override 时不该去探测")
 
     assert detect_test_command(_UnusedSandbox(), "/x", override="make check") == "make check"
@@ -212,19 +233,23 @@ def test_override_wins() -> None:
 def test_run_tests_without_a_command_is_skipped_not_success() -> None:
     """模型主动跑测试但项目没有测试命令：事件不能记成「成功」。"""
     class _NoTestsSandbox:
+        """不提供测试命令的沙箱桩。"""
         settings = Settings(_env_file=None, wsl_workspace="/ws")
 
         def run(  # noqa: ANN001
             self, command, *, cwd=None, timeout=None, capture_limit=None
         ):
+            """返回空输出的成功执行结果。"""
             return ExecResult(
                 command=command, exit_code=0, stdout="", stderr="", duration_ms=1
             )
 
         def cached_probe(self, key, producer):  # noqa: ANN001
+            """直接调用 producer，不缓存。"""
             return producer()
 
         def forget_probe(self, key):  # noqa: ANN001
+            """空操作，无缓存可清。"""
             return None
 
     sandbox = _NoTestsSandbox()
@@ -247,11 +272,13 @@ class _ProbeSandbox:
     """把探测脚本的输出换成固定内容；`run` 记录被调用次数。"""
 
     def __init__(self, lines: str) -> None:
+        """保存探测输出并初始化运行计数与缓存。"""
         self.lines = lines
         self.runs = 0
         self._cache: dict[str, object] = {}
 
     def run(self, command: str, *, cwd=None, timeout=None, capture_limit=None):
+        """计数并返回预设 stdout 的成功结果。"""
         from ubismart.sandbox.wsl_exec import ExecResult
 
         self.runs += 1
@@ -260,15 +287,18 @@ class _ProbeSandbox:
         )
 
     def cached_probe(self, key, producer):
+        """按 key 缓存 producer 结果。"""
         if key not in self._cache:
             self._cache[key] = producer()
         return self._cache[key]
 
     def forget_probe(self, key):
+        """移除指定 key 的缓存。"""
         self._cache.pop(key, None)
 
 
 def test_a_python_project_without_tests_falls_back_to_a_syntax_check() -> None:
+    """有 Python 但没测试命令时退化到语法检查，而不是判为无验证。"""
     from ubismart.tools.testrun import _SYNTAX_CHECK, detect_test_command
 
     sandbox = _ProbeSandbox("HAS python\n")
@@ -283,6 +313,7 @@ def test_syntax_fallback_uses_an_isolated_interpreter() -> None:
 
 
 def test_project_venv_python_is_used_for_pytest() -> None:
+    """项目自带 .venv 时优先用它跑 pytest，保证依赖与项目一致。"""
     from ubismart.tools.testrun import detect_test_command
 
     sandbox = _ProbeSandbox(
@@ -295,6 +326,7 @@ def test_project_venv_python_is_used_for_pytest() -> None:
 
 
 def test_project_pytest_command_can_rerun_selected_tests() -> None:
+    """在已有 pytest 命令后追加选中的测试节点。"""
     from ubismart.tools.testrun import _selected_command
 
     assert (
@@ -343,6 +375,7 @@ def test_the_audit_records_not_configured_as_unverified_not_passed() -> None:
 
 
 def test_selected_command_appends_a_safe_pytest_nodeid() -> None:
+    """合法节点 id 可安全追加到 pytest 命令后。"""
     assert (
         _selected_command("pytest", ("tests/test_x.py::test_y",))
         == "pytest tests/test_x.py::test_y"
@@ -350,5 +383,6 @@ def test_selected_command_appends_a_safe_pytest_nodeid() -> None:
 
 
 def test_selected_command_refuses_shell_like_selectors() -> None:
+    """选项式或非 pytest 命令的选择器被拒（返回空），防止注入。"""
     assert _selected_command("pytest", ("-k foo",)) == ""
     assert _selected_command("make test", ("tests/test_x.py",)) == ""

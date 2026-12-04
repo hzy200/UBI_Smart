@@ -13,6 +13,7 @@ STATIC = ROOT / "src" / "ubismart" / "web" / "static"
 
 
 def test_app_js_contains_workspace_flow() -> None:
+    """构建产物的 app.js 必须包含工作区注册/导入/回滚与会话等关键符号。"""
     text = (STATIC / "app.js").read_text(encoding="utf-8")
     for marker in (
         "loadProjects",
@@ -74,6 +75,7 @@ def test_app_js_contains_workspace_flow() -> None:
 
 
 def test_index_contains_registry_section() -> None:
+    """index.html 含项目注册表/导入/上传/登录等交互区块与 i18n 键。"""
     text = (STATIC / "index.html").read_text(encoding="utf-8")
     assert "i18n.settings.projectRegistry" in text
     assert "capabilities.workspace_registry" in text
@@ -109,6 +111,7 @@ def test_index_contains_registry_section() -> None:
 
 
 def test_style_has_narrow_layout_and_focus() -> None:
+    """样式含窄屏断点、键盘焦点可见与减少动画的适配。"""
     text = (STATIC / "style.css").read_text(encoding="utf-8")
     assert "@media (max-width: 760px)" in text
     assert "focus-visible" in text
@@ -125,6 +128,7 @@ def test_layout_can_shrink_so_composer_stays_visible() -> None:
 
 
 def test_ide_shell_and_command_palette_are_guarded() -> None:
+    """IDE 外壳（活动栏/状态栏/分栏）与命令面板的前后端/CSS 标记都在。"""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     for marker in (
         'class="activitybar"',
@@ -164,6 +168,7 @@ def test_ide_shell_and_command_palette_are_guarded() -> None:
 
 
 def test_m3_workspace_features_are_guarded() -> None:
+    """M3 文件/差异标签、通知面板与时间线等标记仍在产物中。"""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     for marker in (
         "mainTabFlags.file",
@@ -196,6 +201,7 @@ def test_m3_workspace_features_are_guarded() -> None:
 
 
 def test_m4_conversation_and_tools_are_guarded() -> None:
+    """M4 消息搜索/编辑/重生成、工具过滤与用量展示等标记仍在。"""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     for marker in (
         "messageSearchOpen",
@@ -233,6 +239,7 @@ def test_m4_conversation_and_tools_are_guarded() -> None:
 
 
 def test_m5_windowing_and_a11y_are_guarded() -> None:
+    """M5 虚拟滚动、ARIA 属性与前端测试文件都在，守卫可访问性。"""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     for marker in (
         "virtualMessageResults",
@@ -275,6 +282,7 @@ def test_m5_windowing_and_a11y_are_guarded() -> None:
 
 
 def test_m6_editor_tabs_tree_and_problems_are_guarded() -> None:
+    """M6 编辑器标签、文件树与 Problems 面板的标记仍在。"""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     for marker in (
         "editorTabs",
@@ -310,6 +318,7 @@ def test_m6_editor_tabs_tree_and_problems_are_guarded() -> None:
 
 
 def test_m7_session_management_is_guarded() -> None:
+    """M7 会话过滤/置顶/归档/标签/分组/补丁下载的标记仍在。"""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     for marker in (
         "sessionFilter",
@@ -353,6 +362,7 @@ def test_m7_session_management_is_guarded() -> None:
 
 
 def test_batch2_diff_quickopen_and_jump_are_guarded() -> None:
+    """分屏差异、Quick Open、跳转行与无障碍 skip-link 等标记仍在。"""
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     for marker in (
         "diffRowsData",

@@ -39,34 +39,40 @@ def repo(require_wsl: WslSandbox) -> str:
 
 @pytest.fixture
 def tools(require_wsl: WslSandbox, repo: str, settings) -> dict:
+    """按给定仓库构造 git 工具，返回「工具名 → 工具」映射。"""
     scoped = settings.model_copy(update={"wsl_workspace": repo})
     return {tool.name: tool for tool in build_git_tools(scoped, require_wsl)}
 
 
 def _invoke(tool, **args) -> tuple[str, ShellArtifact]:
+    """调用工具并解包文本与产物，断言产物非空后转成 ShellArtifact。"""
     text, artifact = unpack(tool.invoke(args))
     assert artifact is not None
     return text, ShellArtifact.model_validate(artifact)
 
 
 def _write(require_wsl: WslSandbox, repo: str, name: str, content: str) -> None:
+    """在仓库里按相对路径写文件，作为待提交的改动。"""
     target = shlex.quote(f"{repo}/{name}")
     require_wsl.run(f"printf %s {shlex.quote(content)} > {target}")
 
 
 def test_status_on_clean_repo(tools) -> None:
+    """干净仓库上 git_status 成功，输出带分支行。"""
     text, artifact = _invoke(tools[GIT_STATUS], reason="看状态")
     assert artifact.ok
     assert "##" in text  # --branch 会带上分支行
 
 
 def test_status_shows_untracked(tools, require_wsl, repo) -> None:
+    """未跟踪文件会出现在状态输出里。"""
     _write(require_wsl, repo, "a.txt", "hello")
     text, _ = _invoke(tools[GIT_STATUS], reason="看状态")
     assert "a.txt" in text
 
 
 def test_add_then_commit(tools, require_wsl, repo) -> None:
+    """暂存（L1）后提交（L2），提交信息出现在历史里。"""
     _write(require_wsl, repo, "a.txt", "hello")
 
     _, added = _invoke(tools[GIT_ADD], reason="暂存", paths=["a.txt"])
@@ -82,6 +88,7 @@ def test_add_then_commit(tools, require_wsl, repo) -> None:
 
 
 def test_diff_shows_changes(tools, require_wsl, repo) -> None:
+    """git_diff 显示工作区相对上次提交的改动。"""
     _write(require_wsl, repo, "a.txt", "hello")
     _invoke(tools[GIT_ADD], reason="暂存", paths=["a.txt"])
     _invoke(tools[GIT_COMMIT], reason="提交", message="first")
@@ -93,6 +100,7 @@ def test_diff_shows_changes(tools, require_wsl, repo) -> None:
 
 
 def test_diff_staged_only_shows_index(tools, require_wsl, repo) -> None:
+    """staged=True 只看暂存区，默认看工作区。"""
     _write(require_wsl, repo, "a.txt", "v1")
     _invoke(tools[GIT_ADD], reason="暂存", paths=["a.txt"])
     _invoke(tools[GIT_COMMIT], reason="提交", message="v1")
@@ -129,6 +137,7 @@ def test_commit_message_is_not_shell_interpreted(tools, require_wsl, repo) -> No
 
 
 def test_commit_message_with_newlines_is_preserved(tools, require_wsl, repo) -> None:
+    """多行提交信息（标题 + 正文）逐字保留。"""
     _write(require_wsl, repo, "a.txt", "x")
     _invoke(tools[GIT_ADD], reason="暂存", paths=["a.txt"])
     _, artifact = _invoke(tools[GIT_COMMIT], reason="提交", message="标题\n\n正文说明")
@@ -152,12 +161,14 @@ def test_paths_cannot_escape_workspace(tools, require_wsl, repo) -> None:
 
 
 def test_add_rejects_empty_paths(tools) -> None:
+    """git_add 的路径列表为空时失败并说明。"""
     text, artifact = _invoke(tools[GIT_ADD], reason="空的", paths=[])
     assert artifact.ok is False
     assert "不能为空" in text
 
 
 def test_commit_rejects_blank_message(tools) -> None:
+    """git_commit 的空/纯空白提交信息被拒绝。"""
     text, artifact = _invoke(tools[GIT_COMMIT], reason="空消息", message="   ")
     assert artifact.rejected is True
     assert "不能为空" in text
@@ -166,6 +177,7 @@ def test_commit_rejects_blank_message(tools) -> None:
 # ---------------- agent 自己的工作目录不许进版本控制 ----------------
 
 def test_add_refuses_agent_state_directory(tools, require_wsl, repo) -> None:
+    """git_add 拒绝暂存 `.agent/`（agent 自己的工作目录）并说明原因。"""
     require_wsl.run(f"mkdir -p {shlex.quote(repo + '/.agent/backups/x')}")
     require_wsl.run(f"touch {shlex.quote(repo + '/.agent/backups/x/a.py')}")
 
@@ -204,6 +216,7 @@ def test_commit_proceeds_when_agent_state_is_untracked(tools, require_wsl, repo)
 
 
 def test_cwd_outside_workspace_is_rejected(tools) -> None:
+    """git 工具的 cwd 越出工作区时被路径守卫拒绝。"""
     text, artifact = _invoke(tools[GIT_STATUS], reason="越界目录", cwd="/etc")
     assert artifact.rejected is True
     assert "工作目录非法" in text

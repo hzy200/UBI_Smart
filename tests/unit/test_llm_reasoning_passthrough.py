@@ -17,6 +17,7 @@ from ubismart.llm.deepseek import (
 
 
 def _model() -> DeepSeekChatOpenAI:
+    """构造使用假 base_url 的 thinking 模式模型，避免真实网络请求。"""
     return DeepSeekChatOpenAI(
         model="deepseek-flash",
         api_key="test-key",
@@ -25,6 +26,7 @@ def _model() -> DeepSeekChatOpenAI:
 
 
 def test_request_payload_includes_reasoning_content() -> None:
+    """thinking 模式下，历史助手的 reasoning_content 要随请求回传。"""
     model = _model()
     assistant = AIMessage(
         content="",
@@ -46,6 +48,7 @@ def test_request_payload_includes_reasoning_content() -> None:
 
 
 def test_older_reasoning_is_replaced_with_placeholder() -> None:
+    """较早轮次的推理用占位符替代，只保留最近一条的完整思考。"""
     model = _model()
     older = AIMessage(
         content="",
@@ -65,6 +68,7 @@ def test_older_reasoning_is_replaced_with_placeholder() -> None:
 
 
 def test_thinking_model_fills_placeholder_for_missing_reasoning() -> None:
+    """thinking 模式下缺推理字段的助手消息补占位符，保持字段契约。"""
     model = _model()
     payload = model._get_request_payload(
         [HumanMessage(content="hi"), AIMessage(content="短回答")]
@@ -73,6 +77,7 @@ def test_thinking_model_fills_placeholder_for_missing_reasoning() -> None:
 
 
 def test_non_thinking_model_does_not_add_reasoning() -> None:
+    """非 thinking 模型不应凭空添加 reasoning 字段。"""
     model = DeepSeekChatOpenAI(
         model="deepseek-chat",
         api_key="test-key",
@@ -85,6 +90,7 @@ def test_non_thinking_model_does_not_add_reasoning() -> None:
 
 
 def test_streaming_chunk_keeps_reasoning_for_ui() -> None:
+    """流式增量里的思考内容保留在 chunk 上，供前端实时展示。"""
     model = _model()
     chunk = model._convert_chunk_to_generation_chunk(
         {"choices": [{"delta": {"reasoning_content": "思考中"}}]},
@@ -96,6 +102,7 @@ def test_streaming_chunk_keeps_reasoning_for_ui() -> None:
 
 
 def test_create_chat_result_captures_reasoning() -> None:
+    """非流式响应里的 reasoning_content 被收进消息的 additional_kwargs。"""
     model = _model()
     result = model._create_chat_result(
         {
@@ -117,6 +124,7 @@ def test_create_chat_result_captures_reasoning() -> None:
 
 
 def test_stream_stamps_full_reasoning_on_last_chunk() -> None:
+    """流式结束时把拼接后的完整思考盖到最后一帧，便于落库。"""
     model = _model()
 
     def fake_stream(
@@ -128,6 +136,7 @@ def test_stream_stamps_full_reasoning_on_last_chunk() -> None:
         stream_usage: bool | None = None,
         **kwargs: Any,
     ) -> Iterator[ChatGenerationChunk]:
+        """以两段增量替换 _stream，模拟分片返回的思考内容。"""
         for text in ("甲", "乙"):
             yield ChatGenerationChunk(
                 message=AIMessageChunk(
@@ -143,6 +152,7 @@ def test_stream_stamps_full_reasoning_on_last_chunk() -> None:
 
 
 def test_promote_full_reasoning() -> None:
+    """把内部完整思考键提升为对外 reasoning_content，并清掉内部键。"""
     message = AIMessage(
         content="",
         additional_kwargs={
@@ -156,7 +166,9 @@ def test_promote_full_reasoning() -> None:
 
 
 def test_invoke_attaches_full_reasoning() -> None:
+    """同步 invoke 返回前也做一次完整思考提升，行为与流式一致。"""
     class _Fake(DeepSeekChatOpenAI):
+        """覆盖 _generate 返回带完整思考键的同步结果的模型桩。"""
         def _generate(
             self,
             messages: list[Any],
@@ -164,6 +176,7 @@ def test_invoke_attaches_full_reasoning() -> None:
             run_manager: Any = None,
             **kwargs: Any,
         ) -> ChatResult:
+            """返回单条带 _FULL_REASONING_KEY 的同步生成结果。"""
             return ChatResult(
                 generations=[
                     ChatGeneration(

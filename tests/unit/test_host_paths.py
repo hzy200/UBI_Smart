@@ -12,6 +12,7 @@ from ubismart.host_broker.protocol import INVALID_PATH, PATH_ESCAPE
 
 
 def _make_link(link, target) -> bool:
+    """创建目录 junction/symlink，失败返回 False。"""
     if os.name == "nt":
         proc = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link), str(target)],
@@ -26,12 +27,14 @@ def _make_link(link, target) -> bool:
 
 
 def test_validate_root_accepts_local_directory(tmp_path) -> None:
+    """本地目录可作为 host 工作区根。"""
     info = HostPathPolicy().validate_root(str(tmp_path))
     assert info.root
     assert info.filesystem in {"ntfs", "posix"}
 
 
 def test_validate_root_rejects_file_missing_and_home(tmp_path) -> None:
+    """文件/不存在/家目录/根目录被拒绝。"""
     policy = HostPathPolicy()
     file_path = tmp_path / "a.txt"
     file_path.write_text("x", encoding="utf-8")
@@ -46,6 +49,7 @@ def test_validate_root_rejects_file_missing_and_home(tmp_path) -> None:
 
 
 def test_lexical_rejects_unc_device_and_relative() -> None:
+    """UNC/设备/相对/盘符相对路径被拒绝。"""
     policy = HostPathPolicy()
     for bad in (
         r"\\server\share",
@@ -59,6 +63,7 @@ def test_lexical_rejects_unc_device_and_relative() -> None:
 
 
 def test_child_rejects_absolute_and_parent_escape(tmp_path) -> None:
+    """子路径拒绝绝对路径与 .. 逃逸。"""
     policy = HostPathPolicy()
     root = str(tmp_path)
     with pytest.raises(HostPathError):
@@ -70,6 +75,7 @@ def test_child_rejects_absolute_and_parent_escape(tmp_path) -> None:
 
 
 def test_child_rejects_windows_ads_and_reserved_names(tmp_path) -> None:
+    """Windows ADS 与保留名被拒绝。"""
     if os.name != "nt":
         pytest.skip("Windows-only path syntax")
     policy = HostPathPolicy()
@@ -81,6 +87,7 @@ def test_child_rejects_windows_ads_and_reserved_names(tmp_path) -> None:
 
 
 def test_child_and_root_reject_link_escape(tmp_path) -> None:
+    """通过 junction/symlink 逃逸被拒绝。"""
     root = tmp_path / "root"
     outside = tmp_path / "outside"
     root.mkdir()
@@ -101,6 +108,7 @@ def test_child_and_root_reject_link_escape(tmp_path) -> None:
 
 
 def test_relative_to_root_uses_posix_separator(tmp_path) -> None:
+    """相对路径用 POSIX 分隔符且拒绝根外路径。"""
     root = tmp_path / "root"
     child = root / "src" / "a.py"
     child.parent.mkdir(parents=True)

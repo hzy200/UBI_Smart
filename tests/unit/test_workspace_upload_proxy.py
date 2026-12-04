@@ -20,7 +20,9 @@ from ubismart.web.routes.workspaces import (
 
 
 class _Agent:
+    """A3 代理存根：记录上传/回滚/删除/恢复载荷并返回固定 revision。"""
     def __init__(self) -> None:
+        """初始化任务状态与各类代理调用记录。"""
         self.status = "active"
         self.upload_started: tuple | None = None
         self.rollback_payload: dict | None = None
@@ -31,6 +33,7 @@ class _Agent:
     async def workspace_upload_start(
         self, context, *, file_path, filename, **kwargs
     ):
+        """读取临时文件内容并记录上传载荷。"""
         data = Path(file_path).read_bytes()
         self.upload_started = (
             context,
@@ -48,6 +51,7 @@ class _Agent:
         }
 
     async def workspace_upload_status(self, context, job_id):
+        """返回固定任务状态与 revision 信息。"""
         return {
             "job_id": job_id,
             "workspace_id": context.workspace_id,
@@ -66,6 +70,7 @@ class _Agent:
         }
 
     async def workspace_upload_cancel(self, context, job_id):
+        """记录取消的 job 并返回 cancelled。"""
         self.cancelled.append(job_id)
         return {
             "job_id": job_id,
@@ -74,6 +79,7 @@ class _Agent:
         }
 
     async def workspace_rollback(self, context, **kwargs):
+        """记录回滚载荷并返回回滚前 revision。"""
         self.rollback_payload = kwargs
         return {
             "status": "active",
@@ -90,10 +96,12 @@ class _Agent:
         }
 
     async def workspace_archive_delete(self, context, archive_path):
+        """记录被删除的归档路径。"""
         self.deleted.append(archive_path)
         return {"ok": True}
 
     async def workspace_restore(self, context, **kwargs):
+        """记录恢复载荷并返回恢复前 revision。"""
         self.restored.append(kwargs)
         return {
             "status": "active",
@@ -111,6 +119,7 @@ class _Agent:
 
 
 def _store(tmp_path) -> WorkspaceStore:
+    """构造临时 SQLite 版 WorkspaceStore。"""
     engine = create_engine(
         f"sqlite:///{tmp_path / 'control.db'}", future=True
     )
@@ -124,6 +133,7 @@ def _app(
     agent: _Agent | None = None,
     upload_max: int = 1000,
 ) -> TestClient:
+    """注册工作区路由并覆盖当前用户，返回测试客户端。"""
     app = FastAPI()
     register_workspace_registry_routes(
         app,
@@ -149,6 +159,7 @@ def _app(
 
 
 def _workspace(client: TestClient) -> dict:
+    """创建一个 upload 来源的工作区并返回响应。"""
     return client.post(
         "/api/workspaces",
         json={"display_name": "Demo", "source": "upload"},
@@ -156,6 +167,7 @@ def _workspace(client: TestClient) -> dict:
 
 
 def test_upload_forwards_file(tmp_path) -> None:
+    """上传转交给 A3，传递临时文件路径并在请求后清理。"""
     agent = _Agent()
     client = _app(_store(tmp_path), agent=agent)
     row = _workspace(client)
@@ -175,6 +187,7 @@ def test_upload_forwards_file(tmp_path) -> None:
 
 
 def test_upload_size_limit_is_413(tmp_path) -> None:
+    """超过上传上限返回 413 且不启动任务。"""
     agent = _Agent()
     client = _app(_store(tmp_path), agent=agent, upload_max=3)
     row = _workspace(client)
@@ -192,6 +205,7 @@ def test_upload_size_limit_is_413(tmp_path) -> None:
 
 
 def test_active_status_records_revision_and_usage(tmp_path) -> None:
+    """任务完成后记录 revision 并更新工作区用量。"""
     agent = _Agent()
     store = _store(tmp_path)
     client = _app(store, agent=agent)
@@ -215,6 +229,7 @@ def test_active_status_records_revision_and_usage(tmp_path) -> None:
 
 
 def test_active_workspace_can_upload_again(tmp_path) -> None:
+    """已激活工作区允许再次上传且状态保持 active。"""
     agent = _Agent()
     store = _store(tmp_path)
     client = _app(store, agent=agent)
@@ -229,6 +244,7 @@ def test_active_workspace_can_upload_again(tmp_path) -> None:
 
 
 def test_failed_status_marks_workspace(tmp_path) -> None:
+    """任务失败时把工作区标记为 failed。"""
     agent = _Agent()
     agent.status = "failed"
     store = _store(tmp_path)
@@ -243,6 +259,7 @@ def test_failed_status_marks_workspace(tmp_path) -> None:
 
 
 def test_cancel_forwards(tmp_path) -> None:
+    """取消转交给 A3 并记录 job_id。"""
     agent = _Agent()
     client = _app(_store(tmp_path), agent=agent)
     row = _workspace(client)
@@ -254,6 +271,7 @@ def test_cancel_forwards(tmp_path) -> None:
 
 
 def test_rollback_records_pre_and_activates_target(tmp_path) -> None:
+    """回滚记录回滚前 revision 并激活目标 revision。"""
     agent = _Agent()
     store = _store(tmp_path)
     client = _app(store, agent=agent)
@@ -283,6 +301,7 @@ def test_rollback_records_pre_and_activates_target(tmp_path) -> None:
 
 
 def test_restore_from_archive_records_pre_and_activates(tmp_path) -> None:
+    """从归档恢复记录 pre 并激活目标 revision。"""
     agent = _Agent()
     store = _store(tmp_path)
     client = _app(store, agent=agent)
@@ -310,6 +329,7 @@ def test_restore_from_archive_records_pre_and_activates(tmp_path) -> None:
 
 
 def test_restore_requires_archive(tmp_path) -> None:
+    """无归档路径的 revision 恢复返回 409。"""
     agent = _Agent()
     store = _store(tmp_path)
     client = _app(store, agent=agent)
@@ -326,6 +346,7 @@ def test_restore_requires_archive(tmp_path) -> None:
 
 
 def test_pin_and_prune(tmp_path) -> None:
+    """prune 只删超出保留数的 revision，pin 可固定。"""
     agent = _Agent()
     store = _store(tmp_path)
     client = _app(store, agent=agent)
@@ -357,12 +378,14 @@ def test_pin_and_prune(tmp_path) -> None:
 
 
 def test_upload_job_from_other_workspace_is_404(tmp_path) -> None:
+    """查询其他工作区的上传任务返回 404，防越权。"""
     agent = _Agent()
     agent.status = "active"
     client = _app(_store(tmp_path), agent=agent)
     row = _workspace(client)
 
     async def wrong(context, job_id):
+        """返回属于其他工作区的任务，验证越权查询被拒。"""
         return {
             "job_id": job_id,
             "workspace_id": "other",

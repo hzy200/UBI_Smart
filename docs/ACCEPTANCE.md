@@ -4,7 +4,7 @@ doc_id: acceptance
 title: 需求对照与自检
 owner: 项目作者
 status: active
-last_reviewed: 2026-11-04
+last_reviewed: 2026-12-01
 review_cadence: 每次发版前
 note: |
   第 1 节是需求 → 落点 → 验证的对照表。
@@ -152,6 +152,8 @@ agent sandbox-init
 pytest -m wsl -q             # 沙箱链路
 
 # 5. Phase D 双平台故障演练（无需 API Key / WSL / MySQL）
+#    脚本会剥离宿主 DB/账号环境、注入仓库 src，并在临时目录启动子进程；
+#    无需手工清环境或设置 PYTHONPATH。
 python scripts/phase_d_smoke.py
 
 # 6. Linux systemd 安装验收（需要 root 与 Linux 主机）
@@ -174,12 +176,12 @@ python scripts/demo.py --list
 python scripts/demo.py --only 1
 ```
 
-当前状态（2026-10-29；WSL 全量未在本轮重跑）：
+当前状态（2026-12-01；WSL 全量未在本轮重跑）：
 
 | 项 | 结果 |
 |---|---|
-| 快反馈 | `pytest -m "not wsl and not wsl_env and not llm"` 选中 **3,002**（1 skip，其余通过）；MySQL 集成用例在无 `AGENT_TEST_MYSQL_URL` 时 skip |
-| 覆盖率 | **83.34%**（CI 子集，门槛 76）；P3 模块目标见 [COVERAGE.md](COVERAGE.md) |
+| 快反馈 | `pytest -m "not wsl and not wsl_env and not llm"`；用例数与通过率以 [METRICS.md](METRICS.md)（由 CI 覆盖率任务生成）为准；MySQL 集成用例在无 `AGENT_TEST_MYSQL_URL` 时 skip |
+| 覆盖率 | 以 [METRICS.md](METRICS.md) / [COVERAGE.md](COVERAGE.md) 为准（CI 子集，门槛 76） |
 | lint | 干净（`ruff check src tests`） |
 | 全量含 WSL | 本轮未重跑；旧 1561 passed / 87.5% 不再作为当前结论 |
 | 能力评测 | 常规短任务套件已饱和：`default` 29/29 ×2、`hard` 14/14 ×2、`real` 5/5 ×2、`real_advanced` 14/14 ×2、`blind` 5/5 ×3、LangSmith 158/158（均为历史实测，未在本轮重跑）。唯一未饱和档是 `long`：**2026-11-16 基线 5/6 = 83.3%**（两轮 6/6、4/6，spread 33.3pp，comparable=true，commit `8c8961f`）；历史 2/5（5 任务）不再作为当前结论。详见 [tests/eval/README](../tests/eval/README.md) |

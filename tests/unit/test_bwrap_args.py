@@ -12,6 +12,7 @@ from ubismart.sandbox.wsl_exec import WslSandbox, WslUnavailableError, build_bwr
 # ---------------- argv 构造 ----------------
 
 def test_script_wraps_command_with_bwrap() -> None:
+    """脚本以 bwrap 开头，用户命令作为 `bash -lc` 的单个参数原样传入。"""
     script = build_bwrap_script("ls -la", workdir="/ws", workspace="/ws")
     parts = shlex.split(script)
     assert parts[0] == "bwrap"
@@ -20,6 +21,7 @@ def test_script_wraps_command_with_bwrap() -> None:
 
 
 def test_script_hides_home_and_keeps_system_readonly() -> None:
+    """隔离参数：/etc 只读、home/root 用 tmpfs 覆盖，并 unshare 用户/PID/IPC 与能力。"""
     script = build_bwrap_script("true", workdir="/ws", workspace="/ws")
     assert "--ro-bind /etc /etc" in script
     assert "--tmpfs /home" in script
@@ -56,12 +58,14 @@ def test_wsl_argv_clears_the_host_environment(monkeypatch) -> None:
 
 
 def test_workspace_is_bound_readwrite_and_deduplicated() -> None:
+    """workspace 与 cwd 相同时只挂一次读写绑定，并把 cwd 切进去。"""
     script = build_bwrap_script("true", workdir="/ws", workspace="/ws")
     assert script.count("--bind /ws /ws") == 1
     assert "--chdir /ws" in script
 
 
 def test_binding_extra_workspace_when_cwd_is_a_subdir() -> None:
+    """cwd 是 workspace 子目录时，两者都需读写绑定，chdir 指向子目录。"""
     script = build_bwrap_script("true", workdir="/ws/sub", workspace="/ws")
     assert "--bind /ws /ws" in script
     assert "--bind /ws/sub /ws/sub" in script
@@ -80,6 +84,7 @@ def test_extra_binds_are_mounted_writable() -> None:
 
 
 def test_network_can_be_unshared() -> None:
+    """显式关闭网络时加 `--unshare-net`，把命令与外部网络隔离。"""
     script = build_bwrap_script(
         "curl https://example.invalid", workdir="/ws", network=False
     )
@@ -87,11 +92,13 @@ def test_network_can_be_unshared() -> None:
 
 
 def test_network_is_shared_by_default() -> None:
+    """默认不隔离网络：脚本里不出现 `--unshare-net`。"""
     script = build_bwrap_script("true", workdir="/ws")
     assert "--unshare-net" not in script
 
 
 def test_command_with_special_chars_survives_quoting() -> None:
+    """含引号与 `&&` 的命令作为一个参数原样保留，不被拆成多个参数。"""
     command = "echo 'a b' && grep -n \"x y\" f.txt"
     parts = shlex.split(build_bwrap_script(command, workdir="/ws"))
     assert parts[-1] == command  # 原样作为一个参数
@@ -100,6 +107,7 @@ def test_command_with_special_chars_survives_quoting() -> None:
 # ---------------- fail closed ----------------
 
 def test_bwrap_requested_but_unavailable_fails_closed() -> None:
+    """要求 bwrap 但沙箱内不可用时报错拒执行，绝不退化成无隔离运行。"""
     sandbox = WslSandbox(
         Settings(_env_file=None, shell_sandbox="bwrap", wsl_workspace="/ws")
     )
@@ -109,6 +117,7 @@ def test_bwrap_requested_but_unavailable_fails_closed() -> None:
 
 
 def test_bwrap_requires_a_workspace_path() -> None:
+    """bwrap 模式缺 workspace 无法构造绑定参数，同样 fail-closed。"""
     sandbox = WslSandbox(
         Settings(_env_file=None, shell_sandbox="bwrap", wsl_workspace="")
     )
@@ -118,4 +127,5 @@ def test_bwrap_requires_a_workspace_path() -> None:
 
 
 def test_default_mode_does_not_wrap() -> None:
+    """默认 shell_sandbox 为 off，不启用 bwrap 包装（兼容性优先）。"""
     assert Settings(_env_file=None).shell_sandbox == "off"

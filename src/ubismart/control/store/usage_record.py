@@ -22,11 +22,18 @@ from ubismart.control.schema import (
 
 from .base import _LOG, _today
 
+# 进程内串行化用量写入，缩小“两个线程同时读空游标”的窗口；跨进程的正确性
+# 另由 cursor 复合主键 + 事务回滚重试保证（见 record_usage 文档）。
 _USAGE_LOCK = threading.Lock()
 
 
 class UsageRecordMixin:
-    """`UsageMixin` 的用量记账：游标、日汇总与审计快照。"""
+    """`UsageMixin` 的用量记账：游标、日汇总与审计快照。
+
+    所有写方法都**不自行提交**：它们在一个由调用方（`record_usage`）开启的
+    事务里执行，失败时整体回滚。递增一律走方言 upsert / 条件 UPDATE，确保
+    SQLite 忽略行锁时也不会丢更新。
+    """
 
     def _daily_add(
         self,
@@ -194,6 +201,21 @@ class UsageRecordMixin:
         user: str,
         record: dict[str, Any],
     ) -> int:
+        """处理一条审计记录；真正计入返回 1，跳过/重复返回 0。
+
+        顺序语义（每一步都依赖前一步的结果）：
+
+        1. 过滤 `kind` 仅接受终态 `run_end/run_error`，缺 `hash`/`run_epoch`
+           直接跳过（旧版无 epoch 无法区分 resume 累计值，宁可少记不可多记）。
+        2. 以 `(tenant, record_hash)` 幂等插入用量快照；**插入成功才继续**，
+           重复终态到此为止，保证整条链路只生效一次。
+        3. 读同 `(tenant, user, thread)` 的游标（MySQL 加行锁）；同一
+           `run_epoch` 说明是 resume 的累计快照，按差值累加，否则按全量、
+           且 `runs` 记 1。
+        4. 通过 `_daily_add` 原子增量日汇总，最后覆盖游标。
+
+        全程在调用方事务内执行，任一步失败由外层整体回滚。
+        """
         if str(record.get("kind") or "") not in {"run_end", "run_error"}:
             return 0
         record_hash = str(record.get("hash") or "")

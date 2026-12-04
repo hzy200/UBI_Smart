@@ -14,10 +14,12 @@ from ubismart.memory.embeddings import HashEmbedder
 
 
 def _store(**kwargs) -> LibraryStore:
+    """在内存文件系统上构造资料库 store，可传覆盖参数。"""
     return LibraryStore(MemoryFs("/lib"), "/lib", **kwargs)
 
 
 def test_ingest_job_moves_from_queued_to_ready() -> None:
+    """入库先入队（queued），处理完成后 item ready、进度 100 且可被检索到。"""
     store = _store()
     started = store.start_ingest("a.md", b"# title\n\nneedle")
     assert started["item"]["status"] == "queued"
@@ -37,6 +39,7 @@ def test_ingest_job_moves_from_queued_to_ready() -> None:
 
 
 def test_cancel_queued_job_marks_item_cancelled() -> None:
+    """取消排队中的任务会把 item 一并标记 cancelled，且不会被后续处理复活。"""
     store = _store()
     started = store.start_ingest("a.md", b"# title\n\nneedle")
     job_id = started["job"]["job_id"]
@@ -51,6 +54,7 @@ def test_cancel_queued_job_marks_item_cancelled() -> None:
 
 
 def test_reindex_all_processes_every_item() -> None:
+    """批量重建会覆盖全部 item，done/total 相等且无错误。"""
     store = _store()
     first = store.ingest("a.md", b"# a\n\nalpha")
     second = store.ingest("b.md", b"# b\n\nbeta")
@@ -67,6 +71,7 @@ def test_reindex_all_processes_every_item() -> None:
 
 
 def test_orphan_queued_item_is_recovered_as_failed() -> None:
+    """jobs.json 丢失留下孤儿 queued item 时，恢复流程把它标成 failed 而非卡死。"""
     store = _store()
     started = store.start_ingest("a.md", b"# title\n\nneedle")
     item_id = started["item"]["item_id"]
@@ -78,6 +83,7 @@ def test_orphan_queued_item_is_recovered_as_failed() -> None:
 
 
 def test_vector_job_writes_vectors_outside_item_lock() -> None:
+    """向量模式处理完后写出 vectors.json，且检索命中带的 mode 为 vector。"""
     store = _store(
         search_mode="vector",
         embedder=HashEmbedder(32),

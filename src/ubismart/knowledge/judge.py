@@ -29,6 +29,8 @@ _BARE_REF_RE = re.compile(
 
 
 class DocumentJudgement(BaseModel):
+    """LLM judge 的结构化输出；仅作参考，最终 supported 还要叠确定性结果。"""
+
     score: int = Field(default=0, ge=0, le=100)
     supported: bool = False
     unsupported_claims: list[str] = Field(default_factory=list)
@@ -50,6 +52,7 @@ JUDGE_PROMPT = """\
 
 
 def _source_metrics(sources: list[dict[str, Any]]) -> dict[str, Any]:
+    """统计证据条数、带锚点比例、已验证 quote 比例与已知引用集合。"""
     items = [item for item in (sources or []) if isinstance(item, dict)]
     total = len(items)
     if not total:
@@ -97,6 +100,7 @@ def _source_metrics(sources: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _extract_refs(text: str) -> set[tuple[str, str]]:
+    """抽取答案中的引用 `(path, anchor)`：显式方括号与带扩展名的裸引用。"""
     refs: set[tuple[str, str]] = set()
     for path, anchor in _BRACKET_REF_RE.findall(str(text or "")):
         path, anchor = path.strip(), anchor.strip()
@@ -134,6 +138,11 @@ def deterministic_judgement(
     *,
     pass_score: int = 60,
 ) -> dict[str, Any]:
+    """不调用模型的确定性评分：证据质量 + 引用可对应性。
+
+    有证据但答案无内联引用时分数封顶 40；每个无法对应的引用扣分。达到
+    `pass_score` 且无未知引用才算 supported；不依赖网络或额外模型。
+    """
     metrics = _source_metrics(sources)
     ref_items = _extract_refs(str(answer or ""))
     refs = {f"{path}#{anchor}" for path, anchor in ref_items}
@@ -181,6 +190,12 @@ async def judge_document_answer(
     *,
     pass_score: int = 60,
 ) -> dict[str, Any]:
+    """先算确定性结果；再可选调用 LLM judge，并与之合并。
+
+    `llm=None` 直接返回确定性结果。LLM 失败或异常时也回退确定性结果，并在
+    `error` 标注原因，绝不把“judge 挂了”当成“答案很差”。最终 supported 以
+    LLM 分数达阈值且确定性无引用问题为准，避免 LLM 宽松放过坏引用。
+    """
     threshold = max(0, min(100, int(pass_score)))
     deterministic = deterministic_judgement(
         answer, sources, pass_score=threshold

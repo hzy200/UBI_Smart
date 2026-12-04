@@ -28,6 +28,7 @@ class _LazyRuntime:
     """延迟到真正创建 runtime 时才导入 A3（否则 A2 启动会连带加载 torch）。"""
 
     def __call__(self, *args: Any, **kwargs: Any) -> AgentRuntime:
+        """延迟导入并构造 AgentRuntime，返回新实例，避免导入即加载重依赖。"""
         from ubismart.runtime import AgentRuntime as runtime_cls
 
         return runtime_cls(*args, **kwargs)
@@ -38,6 +39,8 @@ AgentRuntime = _LazyRuntime()
 
 @dataclass
 class RuntimeEntry:
+    """注册表中的一条 runtime 记录；`last_active` 用于空闲 TTL 回收。"""
+
     runtime: AgentRuntime
     last_active: float = field(default_factory=time.monotonic)
 
@@ -57,6 +60,7 @@ class LocalRuntimeRegistry:
         runtime_ttl: float,
         secret_store_for: Callable[[WebTenant], Any],
     ) -> None:
+        """保存运行时配额、权限与凭据解析配置。"""
         self.allow_write = allow_write
         self.governor = governor
         self.default_access = default_access
@@ -80,10 +84,16 @@ class LocalRuntimeRegistry:
         return access
 
     def count_user(self, user: str) -> int:
+        """统计某用户名下已登记的 runtime 数量（用于展示/诊断）。"""
         with self.lock:
             return sum(1 for key in self.entries if key[0] == user)
 
     def new(self, tenant: WebTenant, config: Any | None = None) -> AgentRuntime:
+        """为会话创建 runtime；超过全局/单用户配额抛 429。
+
+        注意这里只做准入检查，不登记到 `entries`（由调用方 `put`）。Web 默认
+        逐条确认，但 production/deny 档不会被这里的 ask 覆盖。
+        """
         with self.lock:
             total = len(self.entries)
             per_user = sum(1 for key in self.entries if key[0] == tenant.user)
@@ -133,29 +143,37 @@ class LocalRuntimeRegistry:
         )
 
     def put(self, key: tuple[str, str], runtime: AgentRuntime) -> None:
+        """登记 (user, thread) → runtime。"""
         with self.lock:
             self.entries[key] = RuntimeEntry(runtime)
 
     def get(self, key: tuple[str, str]) -> RuntimeEntry | None:
+        """按 (user, thread) 取 runtime 记录；不存在返回 None。"""
         with self.lock:
             return self.entries.get(key)
 
     def contains(self, key: tuple[str, str]) -> bool:
+        """该 (user, thread) 是否已有登记的 runtime。"""
         with self.lock:
             return key in self.entries
 
     def items(self) -> list[tuple[tuple[str, str], RuntimeEntry]]:
+        """返回注册表快照（键值对列表）。"""
         with self.lock:
             return list(self.entries.items())
 
     def values(self) -> list[RuntimeEntry]:
+        """返回注册表全部 runtime 记录的快照。"""
         with self.lock:
             return list(self.entries.values())
 
     async def drop(self, key: tuple[str, str], runtime: AgentRuntime) -> None:
-        # 另一个请求的流可能仍在驱动这个 runtime。关闭它会让胜者写
-        # checkpoint/执行工具时落在已关闭的 saver 上；交给流的拥有者释放，
-        # 或由 sweep 在空闲 TTL 后回收。
+        """移除并关闭一条 runtime；正在流式执行时跳过。
+
+        另一个请求的流可能仍在驱动这个 runtime。关闭它会让胜者写
+        checkpoint/执行工具时落在已关闭的 saver 上；交给流的拥有者释放，
+        或由 sweep 在空闲 TTL 后回收。
+        """
         if getattr(runtime, "_stream_active", False):
             return
         with self.lock:
@@ -168,6 +186,10 @@ class LocalRuntimeRegistry:
             pass
 
     async def sweep(self, *, now: float | None = None) -> None:
+        """回收空闲超过 `runtime_ttl` 的 runtime；正在执行的跳过。
+
+        `runtime_ttl<=0` 表示禁用 TTL 回收。关闭失败只忽略，不影响后续请求。
+        """
         if self.runtime_ttl <= 0:
             return
         current = time.monotonic() if now is None else now

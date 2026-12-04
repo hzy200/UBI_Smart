@@ -37,6 +37,8 @@ from ubismart.host_broker.win_ctypes import (
 
 @dataclass(frozen=True, slots=True)
 class JobLimits:
+    """Job Object 的资源上限；默认值只做资源约束，不宣称为安全沙箱。"""
+
     max_processes: int = 32
     job_memory_mb: int = 2048
     process_memory_mb: int = 1024
@@ -45,6 +47,8 @@ class JobLimits:
 
 @dataclass(frozen=True, slots=True)
 class IsolationReport:
+    """隔离能力探测结果；必须如实标注 security_tier/threat_model，不夸大。"""
+
     job_object: bool = False
     low_integrity: bool = False
     appcontainer: bool = False
@@ -52,6 +56,8 @@ class IsolationReport:
     threat_model: str = "T1"
 
     def as_dict(self) -> dict[str, Any]:
+        """导出给 `agent doctor`/握手的可序列化结果。"""
+
         return {
             "job_object": self.job_object,
             "low_integrity": self.low_integrity,
@@ -65,12 +71,17 @@ class JobObject:
     """持有 Job 句柄；句柄关闭时根据标志杀死进程树。"""
 
     def __init__(self, limits: JobLimits | None = None) -> None:
+        """创建底层 Job 句柄；创建失败抛 `IsolationError`。"""
+
         self.limits = limits or JobLimits()
         self.handle: int | None = None
         self._self_assigned = False
         self._apply()
 
     def _apply(self) -> None:
+        """调用 `create_job` 建立句柄并保存。"""
+
+
         self.handle = create_job(
             max_processes=self.limits.max_processes,
             process_memory_mb=self.limits.process_memory_mb,
@@ -79,12 +90,16 @@ class JobObject:
         )
 
     def assign(self, process_handle: int | None = None) -> None:
+        """把进程加入 Job；不传句柄表示绑定当前进程，并记录以免关闭时自杀。"""
+
         self._self_assigned = process_handle is None
         if self.handle is None:
             raise IsolationError("Job 句柄已关闭")
         assign_job(self.handle, process_handle)
 
     def close(self, *, terminate: bool = False) -> None:
+        """关闭 Job；`terminate=True` 时连同进程树一起杀。重复调用安全。"""
+
         if not self.handle:
             return
         close_job(
@@ -107,6 +122,12 @@ class AppContainerRunner:
         profile_name: str = "",
         out_dir: str | Path | None = None,
     ) -> None:
+        """创建 AppContainer profile 并按 root 授予最小 ACL。
+
+        工作区/执行 root 授只读 RX；`write_roots` 额外授 M（修改）；
+        结果目录授写以便 helper 回写 JSON。任一步失败都会 `close()` 回滚。
+        """
+
         if not IS_WINDOWS:
             raise IsolationError("AppContainer 仅支持 Windows")
         self.profile_name = profile_name or (
@@ -155,14 +176,20 @@ class AppContainerRunner:
 
     @property
     def out_dir(self) -> str:
+        """helper 回写结果的目录（已授予容器写权限）。"""
+
         return str(self._out_dir)
 
     def _create_profile(self) -> None:
+        """创建 AppContainer profile 并缓存 SID。"""
+
         self._sid, self._sid_str = create_appcontainer_profile(
             self.profile_name
         )
 
     def _icacls(self, args: list[str]) -> None:
+        """执行 icacls；非 0 返回码转成 `IsolationError`（权限未落实即失败）。"""
+
         result = subprocess.run(
             ["icacls", *args],
             capture_output=True,
@@ -176,6 +203,8 @@ class AppContainerRunner:
             )
 
     def _grant_tree(self, path: str, *, read: bool) -> None:
+        """对整棵树给容器 SID 授权：只读 RX 或可修改 M；记录以便关闭时撤销。"""
+
         target = Path(path)
         if not target.exists():
             return
@@ -184,6 +213,8 @@ class AppContainerRunner:
         self._granted.append((str(target), read))
 
     def _revoke_tree(self, path: str) -> None:
+        """移除容器 SID 的授权；best-effort，失败不阻断关闭流程。"""
+
         try:
             subprocess.run(
                 [
@@ -210,6 +241,13 @@ class AppContainerRunner:
         *,
         timeout: float = 20.0,
     ) -> dict[str, Any]:
+        """在容器内执行一个只读 helper op（read/list/stat/find）。
+
+        参数与结果都经 base64 传递，避免 PowerShell 注入；返回 helper 的
+        JSON 结构，读取结果后立即删除临时文件。超时/启动失败抛
+        `IsolationError`，被操作系统拒绝的路径回 `ACCESS_DENIED`。
+        """
+
         result_path = self._out_dir / f"{uuid.uuid4().hex}.json"
         payload = {"op": op, **args}
         if op == "read":
@@ -385,6 +423,8 @@ try {{
         }
 
     def _spawn(self, command_line: str, *, timeout: float) -> None:
+        """用本实例的 SID 在 AppContainer 内启动 helper 并等待。"""
+
         spawn_in_appcontainer(
             exe=self.powershell_exe,
             command_line=command_line,
@@ -393,6 +433,8 @@ try {{
         )
 
     def close(self) -> None:
+        """撤销已授 ACL、删除 profile 并清理结果目录；重复调用安全。"""
+
         for path, _ in reversed(self._granted):
             self._revoke_tree(path)
         self._granted.clear()

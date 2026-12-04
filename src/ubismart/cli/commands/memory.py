@@ -11,6 +11,7 @@ from ubismart.cli.options import _WORKSPACE_OPTION
 
 
 def _print_vector_status(runtime: AgentRuntime, scope: str) -> None:
+    """打印向量检索的 provider/维度，以及各 scope 的事实/向量统计。"""
     status = runtime.memory.status(scope=scope)
     console.print(
         f"[bold]向量检索[/] {'启用' if status['enabled'] else '未启用'}"
@@ -32,6 +33,7 @@ def _print_vector_status(runtime: AgentRuntime, scope: str) -> None:
 
 
 def _run_reindex(runtime: AgentRuntime, scope: str, force: bool) -> None:
+    """重建指定 scope 的向量索引，逐 scope 报告索引/清理数量。"""
     result = runtime.memory.reindex(scope=scope, force=force)
     for name, info in result.items():
         console.print(
@@ -41,6 +43,7 @@ def _run_reindex(runtime: AgentRuntime, scope: str, force: bool) -> None:
 
 
 def _show_history(runtime: AgentRuntime, scope: str) -> None:
+    """列出最近的记忆备份，供 --restore 选择。"""
     entries = runtime.memory.history(limit=20, scope=scope)
     if not entries:
         console.print("[dim]还没有记忆备份。[/]")
@@ -54,6 +57,7 @@ def _show_history(runtime: AgentRuntime, scope: str) -> None:
 
 
 def _show_conflicts(runtime: AgentRuntime, scope: str) -> None:
+    """列出被标记为可能冲突/相关的记忆。"""
     conflicts = runtime.memory.conflicts(scope=scope)
     if not conflicts:
         console.print("[dim]没有标记为冲突的记忆。[/]")
@@ -66,6 +70,7 @@ def _show_conflicts(runtime: AgentRuntime, scope: str) -> None:
 
 
 def _parse_priority(priority: str) -> tuple[str, str, int, int]:
+    """解析 --priority 的 N=值 形式，返回原文与整数形式的序号/优先级。"""
     raw_index, sep, raw_value = priority.partition("=")
     if not sep:
         raise ValueError("--priority 格式应为 N=值")
@@ -87,6 +92,10 @@ def _apply_mutation(
     ttl_days: int,
     scope: str,
 ) -> None:
+    """执行一种记忆变更（恢复/清空/新增/删除/置顶/优先级）。
+
+    各分支互斥，调用方用 if/elif 保证同一时刻只命中一种操作。
+    """
     if restore:
         runtime.restore_memory(restore, thread_id=thread_id, scope=scope)
         console.print(f"[green]已恢复记忆备份 {escape(restore)}[/]")
@@ -137,6 +146,7 @@ def _apply_mutation(
 
 
 def _show_facts(runtime: AgentRuntime, scope: str) -> None:
+    """打印当前 scope 的记忆列表，并提示被跳过的疑似密钥条目。"""
     facts = runtime.memories(scope=scope)
     skipped = getattr(runtime.memory, "last_unsafe", [])
     if skipped:

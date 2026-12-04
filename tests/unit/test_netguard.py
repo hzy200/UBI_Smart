@@ -22,6 +22,7 @@ from ubismart.security.netguard import (
 
 
 def test_public_address_is_allowed() -> None:
+    """公网地址原样放行。"""
     assert check_outbound_url("https://1.1.1.1/v1/models") == (
         "https://1.1.1.1/v1/models"
     )
@@ -39,6 +40,7 @@ def test_public_address_is_allowed() -> None:
     ],
 )
 def test_private_and_metadata_targets_are_blocked(url: str) -> None:
+    """回环、内网与云元数据地址默认拒绝。"""
     with pytest.raises(OutboundBlocked):
         check_outbound_url(url)
 
@@ -52,6 +54,7 @@ def test_link_local_is_blocked_even_when_private_is_allowed() -> None:
 
 
 def test_private_target_is_allowed_only_with_opt_in() -> None:
+    """私有地址仅在显式 opt-in 时放行。"""
     with pytest.raises(OutboundBlocked):
         check_outbound_url("http://10.0.0.5/v1/models")
     assert (
@@ -73,6 +76,7 @@ def test_ipv4_mapped_ipv6_is_normalized_before_check() -> None:
 
 
 def test_ipv6_loopback_and_ula_are_blocked() -> None:
+    """IPv6 回环与 ULA 默认拒绝，opt-in 后 ULA 放行。"""
     assert _blocked_reason(ipaddress.ip_address("::1"), allow_private=False)
     assert _blocked_reason(
         ipaddress.ip_address("fd00::1"), allow_private=False
@@ -92,11 +96,13 @@ def test_ipv6_loopback_and_ula_are_blocked() -> None:
     ],
 )
 def test_scheme_and_userinfo_are_rejected(url: str) -> None:
+    """非 http(s)、带 userinfo 或缺少 host 的 URL 一律拒绝。"""
     with pytest.raises(OutboundBlocked):
         check_outbound_url(url)
 
 
 def test_host_allowlist_is_enforced_before_resolution() -> None:
+    """白名单按主机名后缀匹配，且不能靠前缀绕过。"""
     check_outbound_url("https://1.1.1.1/v1")
     with pytest.raises(OutboundBlocked):
         check_outbound_url(
@@ -125,7 +131,9 @@ def test_every_resolved_address_is_checked(monkeypatch) -> None:
 
 
 def test_unresolvable_host_is_rejected(monkeypatch) -> None:
+    """DNS 解析失败时按拒绝处理。"""
     def _fail(*args, **kwargs):
+        """模拟解析失败的 getaddrinfo。"""
         raise OSError("Name or service not known")
 
     monkeypatch.setattr(socket, "getaddrinfo", _fail)
@@ -134,6 +142,7 @@ def test_unresolvable_host_is_rejected(monkeypatch) -> None:
 
 
 def test_resolve_outbound_target_pins_first_valid_ip(monkeypatch) -> None:
+    """解析结果固定首个合法 IP，避免二次解析漂移。"""
     import socket
 
     from ubismart.security.netguard import resolve_outbound_target
