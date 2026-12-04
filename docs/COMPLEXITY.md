@@ -4,7 +4,7 @@ doc_id: complexity
 title: 项目复杂度分析
 owner: 项目作者
 status: active
-last_reviewed: 2026-12-01
+last_reviewed: 2026-12-04
 review_cadence: 每轮大改后重跑脚本
 note: |
   数字由 `scripts/measure_complexity.py` 从源码生成，不要再手抄。
@@ -17,17 +17,17 @@ note: |
 
 > 面向维护：用静态度量给出规模、复杂度分布与热点，并区分**本质复杂度**与**偶然复杂度**。
 > 度量口径：Python `ast` 静态分析；圈复杂度为 McCabe 近似（判定点 + 布尔项）。
-> 数据为 2026-12-01（scheduler / web 装配 / tools 节点拆分后）实测
+> 数据为 2026-12-04（全量注释与 P0–P2 加固后）实测
 > （`python scripts/measure_complexity.py`）。
 
 ## 1. 规模总览
 
 | 项 | 值 |
 | --- | --- |
-| 源文件 | **401** |
-| 源码行数 | **115,933** |
-| 函数/方法 | **4,469** |
-| 测试文件 / 行数 | **383 / 93,109** |
+| 源文件 | **414** |
+| 源码行数 | **128,584** |
+| 函数/方法 | **4,562** |
+| 测试文件 / 行数 | **395 / 102,337** |
 | 测试:源码 | **0.8 : 1** |
 | 快反馈用例 | 见 [METRICS.md](METRICS.md)（`pytest -m "not wsl and not wsl_env and not llm"`） |
 | 覆盖率 | 见 [COVERAGE.md](COVERAGE.md)（CI 生成快照） |
@@ -35,11 +35,11 @@ note: |
 测试体量已接近源码；但覆盖率只覆盖 CI 子集，真实 WSL/bwrap 与桌面入口
 不在其中，不能把全局数字当成所有子系统的健康度。
 
-## 2. 复杂度分布（4,469 个函数）
+## 2. 复杂度分布（4,562 个函数）
 
 | 指标 | 中位 | 均值 | 超阈值 |
 | --- | --- | --- | --- |
-| 函数长度 | **13 行** | 22.2 | >40 行：12.4% |
+| 函数长度 | **15 行** | 24.0 | >40 行：13.9% |
 | 圈复杂度 | **3** | 4.6 | >10：**8.5%**，最大 **75** |
 
 **结论：本轮把调度器、Web 装配与工具节点按职责拆开，最大 CC 从 80 降到 75。**
@@ -50,18 +50,18 @@ fan-in 汇总与执行契约分发 —— 都是规则或并发本身复杂，�
 
 | 函数 | 长度 | CC | 类型 | 评价 |
 | --- | --- | --- | --- | --- |
-| `web/app.py::create_app` | 969 | **75** | **装配** | 路由注册已拆到 `web/app_routes.py`；新增启动对账与技能服务装配 |
-| `orchestrator/scheduler_run.py::__init__` | 294 | **70** | **编排调度** | 调度器初始化；派发/结算/预算已拆到 mixin |
-| `orchestrator/plan.py::plan_tasks` | 379 | **59** | 任务图生成 | 规则拆解 + 校验/降级/预估 |
-| `runtime/cards.py::observe` | 305 | **55** | 通知投影 | 卡片事件分派；可按 kind 表驱动化 |
-| `orchestrator/scheduler_run.py::run` | 233 | **52** | **编排调度** | 主循环只负责时序 |
-| `execution/service.py::_dispatch` | 204 | **50** | 执行契约分发 | A4 契约的 kind 分支，可表驱动化 |
+| `web/app.py::create_app` | 1032 | **75** | **装配** | 路由注册已拆到 `web/app_routes.py`；新增启动对账与技能服务装配 |
+| `orchestrator/scheduler_run.py::__init__` | 295 | **70** | **编排调度** | 调度器初始化；派发/结算/预算已拆到 mixin |
+| `orchestrator/plan.py::plan_tasks` | 382 | **59** | 任务图生成 | 规则拆解 + 校验/降级/预估 |
+| `runtime/cards.py::observe` | 310 | **55** | 通知投影 | 卡片事件分派；可按 kind 表驱动化 |
+| `orchestrator/scheduler_run.py::run` | 239 | **52** | **编排调度** | 主循环只负责时序 |
+| `execution/service.py::_dispatch` | 210 | **50** | 执行契约分发 | A4 契约的 kind 分支，可表驱动化 |
 | `runtime/event_map.py::_worker_events` | 137 | **48** | 事件翻译 | worker 事件 → 主图事件 |
-| `agents/explore.py::run` | 294 | **46** | 子智能体循环 | 只读循环 + 报告 |
-| `orchestrator/document_workers.py::run` | 164 | **46** | 文档流水线 | 已从 948/127 拆到阶段函数，剩余归并逻辑 |
+| `orchestrator/document_workers.py::run` | 165 | **46** | 文档流水线 | 已从 948/127 拆到阶段函数，剩余归并逻辑 |
 | `runtime/event_map.py::_compute_orchestration_metrics` | 131 | **45** | 指标投影 | 四个核心指标与熔断位置 |
-| `graph/build.py::build_graph` | 520 | **39** | 图装配 | 节点/边装配；新增节点需同步 |
-| `tools/registry.py::build_tools` | 192 | **39** | 工具装配 | 按 group 构造工具；新增工具需同步等级与契约 |
+| `agents/explore.py::run` | 299 | **43** | 子智能体循环 | 只读循环 + 报告 |
+| `graph/build.py::build_graph` | 608 | **41** | 图装配 | 节点/边装配；新增节点需同步 |
+| `tools/registry.py::build_tools` | 193 | **39** | 工具装配 | 按 group 构造工具；新增工具需同步等级与契约 |
 
 P2 拆分后的关键分发函数：
 
@@ -83,16 +83,16 @@ P2 拆分后的关键分发函数：
 
 | 文件 | 行 | 备注 |
 | --- | --- | --- |
-| `orchestrator/document_workers.py` | **2,789** | 文档流水线 worker，拆函数后行数增加但复杂度下降 |
-| `config.py` | **1,841** | 配置模型与校验（约 400 个配置项） |
-| `library/store.py` | **1,807** | 资料库 catalog/摄取/检索 |
-| `orchestrator/implement.py` | **1,639** | worktree 写 worker |
-| `tui/app.py` | **1,619** | Textual 界面 + 表驱动事件映射 |
-| `servers/agent_server_routes/workspace_import.py` | **1,538** | A3 的工作区导入路由（上传/校验/落盘） |
-| `orchestrator/plan.py` | **1,437** | 任务图生成与校验 |
-| `tools/documents/extract.py` | **1,422** | 文档文本/结构抽取（已按格式拆函数） |
-| `runtime/event_map.py` | **1,357** | 事件翻译与指标投影 |
-| `tools/documents/tool.py` | **1,300** | 文档工具装配与读写 |
+| `orchestrator/document_workers.py` | **2,930** | 文档流水线 worker，拆函数后行数增加但复杂度下降 |
+| `config.py` | **2,019** | 配置模型与校验（约 400 个配置项） |
+| `library/store.py` | **1,998** | 资料库 catalog/摄取/检索 |
+| `orchestrator/implement.py` | **1,736** | worktree 写 worker |
+| `tui/app.py` | **1,713** | Textual 界面 + 表驱动事件映射 |
+| `servers/agent_server_routes/workspace_import.py` | **1,610** | A3 的工作区导入路由（上传/校验/落盘） |
+| `orchestrator/plan.py` | **1,532** | 任务图生成与校验 |
+| `tools/documents/extract.py` | **1,487** | 文档文本/结构抽取（已按格式拆函数） |
+| `runtime/event_map.py` | **1,401** | 事件翻译与指标投影 |
+| `tools/documents/tool.py` | **1,374** | 文档工具装配与读写 |
 
 ## 5. 耦合与依赖方向
 
